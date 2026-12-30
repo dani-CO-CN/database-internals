@@ -68,14 +68,14 @@ steps:
 
 @ thread-pools | Thread pools and queues | Cluster architecture
 sum: **Each kind of work has its own team of threads and its own waiting line.** When a line is full, new work is refused at once instead of slowing down everything. [[G|A saturated pool for one workload cannot starve another]] [[G|When the queue fills up, new tasks are rejected immediately]]
-src: G=g:DistributedArchitectureGuide T=e:elasticsearch/configuration-reference/thread-pool-settings I=d:deploy-manage/production-guidance/optimize-performance/indexing-speed R=d:troubleshoot/elasticsearch/rejected-requests P=e:elasticsearch/configuration-reference/indexing-pressure-settings
+src: G=g:DistributedArchitectureGuide T=e:elasticsearch/configuration-reference/thread-pool-settings J=j:threadpool/ThreadPool I=d:deploy-manage/production-guidance/optimize-performance/indexing-speed R=d:troubleshoot/elasticsearch/rejected-requests P=e:elasticsearch/configuration-reference/indexing-pressure-settings
 rel: transport, indexing-pressure, life-of-an-index, life-of-a-search
 par: node.processors
 # plain
 Think of a restaurant with separate cooks for starters and main courses. A rush of starters does not take the cooks away from the main courses, but all of them share one kitchen. Elasticsearch splits its threads in the same way: search, write, merge, snapshot and more. [[G|each workload needs its own resource isolation]]
 Two shapes exist. A **fixed** pool always has the same number of threads and a line for waiting work. A **scaling** pool grows and shrinks. [[G|A FIXED pool has a static number of threads]] [[G|grows on demand between a min and a max]]
 # ops
-- **Sizes for 8 processors.** `search` gets 8 × 3 / 2 + 1 = 13 threads. `write` gets 8. [[T|int((# of allocated processors * 3) / 2) + 1, and queue_size of 1000 * size]] [[T|Thread pool type is fixed with a size of # of allocated processors, queue_size of max(10000]]
+- **Sizes for 8 processors.** `search` gets ((8 × 3) / 2) + 1 = 13 threads. The division rounds down, so 5 processors give ((5 × 3) / 2) + 1 = 8 threads. `write` gets 8 threads for 8 processors. [[T|int((# of allocated processors * 3) / 2) + 1, and queue_size of 1000 * size]] [[J|return ((allocatedProcessors * 3) / 2) + 1;]] [[T|Thread pool type is fixed with a size of # of allocated processors, queue_size of max(10000]]
 - **Watch rejections, not only CPU.** `GET /_cat/thread_pool` shows active, queued and rejected tasks. [[R|_cat/thread_pool]]
 - **A rejected write returns 429.** Clients should wait and try again, with a randomized exponential backoff. [[I|TOO_MANY_REQUESTS (429)]] [[I|randomized exponential backoff]]
 - **Search queues grew in 9.0.** The search queue was fixed at 1,000 before and now scales with the pool size. [[T|Since 9.0 it scales with the pool size]]
