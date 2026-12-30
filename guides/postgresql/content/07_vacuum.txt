@@ -1,0 +1,229 @@
+@ hot-updates | HOT: updates that spare the indexes | Vacuum
+sum: **If an UPDATE changes no indexed column and the new version fits on the same page, no index has to be touched.** This is called HOT, "heap-only tuple", and it is the main reason to leave some room on each page. [[H|a new tuple placed on the same page and with all indexed columns the same as its parent row version does not get new index entries]] [[H|this requires no additional page fetches]]
+src: H=r:access/heap/README.HOT C=d:ref/create_table M=d:monitoring I=s:access/heap/hio.c A=d:ref/alter_table
+rel: mvcc, pruning, page-layout, brin, vacuum, btree
+par: fillfactor (table)
+# plain
+A new row version normally needs a new entry in every index of the table. With ten indexes, changing one small counter means ten more writes. [[H|Without HOT, every version of a row in an update chain has its own index entries, even if all indexed columns are the same]]
+Think of a street with house numbers. If a family moves to another room of the same house, the address stays the same. Only if they move to another house does the phone book need a change. With HOT, the index keeps the old address, and on the page there is a note: "now over there". [[H|there is only one index entry for the entire update chain on the heap page]]
+Two conditions must be met: [[H|If an update changes any column indexed by a non-summarizing indexes, or if there is not room on the same page for the new tuple, then the HOT chain ends]]
+- No column that an index uses has changed. [[H|where a tuple is repeatedly updated in ways that do not change its indexed columns]]
+- The page has room for the new version. [[H|if there is not room on the same page for the new tuple]]
+# ops
+- **Leave room.** `ALTER TABLE t SET (fillfactor = 85)` keeps 15% of each page free for updates. The default is 100, that is, full. Pages that are already full stay full until the table is rewritten. [[C|This gives UPDATE a chance to place the updated copy of a row on the same page as the original, which is more efficient than placing it on a different page]] [[C|100 (complete packing) is the default]] [[I|We don't fill existing pages further than the fillfactor, except for large tuples in nearly-empty pages.]] [[A|depending on the parameter you might need to rewrite the table to get the desired effects]]
+- **Think twice about an index** on a column that changes all the time, such as `updated_at`. It ends HOT for each of these updates. [[H|If any columns that are included by non-summarizing indexes are updated, the HOT optimization is not applied, and the new tuple is inserted into all indexes of the table]]
+- **Watch the share.** Compare `n_tup_hot_upd` with `n_tup_upd` in `pg_stat_user_tables`. [[M|n_tup_hot_upd]] [[M|n_tup_newpage_upd]]
+- **BRIN does not count.** A change of a column that only a {brin} index uses does not end HOT. [[H|Summarizing indexes (such as BRIN) are assumed to have no references to individual tuples and thus are ignored when checking HOT applicability]]
+```sql
+SELECT relname, n_tup_upd, n_tup_hot_upd
+FROM pg_stat_user_tables ORDER BY n_tup_upd DESC LIMIT 10;
+```
+# dev
+- **Two marks.** The old version gets `HEAP_HOT_UPDATED`, the new one `HEAP_ONLY_TUPLE`. [[H|An index-entry-less tuple is marked with the HEAP_ONLY_TUPLE flag]] [[H|The prior row version is marked HEAP_HOT_UPDATED]]
+- **How a search finds the new one.** The index leads to the first version. From there the search follows the chain on the same page. [[H|the index search proceeds forward to child tuples as long as it sees the HEAP_HOT_UPDATED flag set]]
+- **Never across pages.** Otherwise the page could not be cleaned on its own. [[H|this would destroy the desired property of being able to reclaim space with just page-local manipulations]]
+- **"Changed" means the bytes.** Old and new values are compared byte by byte, not with the `=` of the data type. [[H|We insist on bitwise equality rather than using datatype-specific equality routines]]
+# scene
+rows: ["u", "ix", "pg", "m"]
+nodes:
+  u: {t: "UPDATE", s: "", k: actor}
+  ix: {t: "Index", s: "42 points to place 1", c: disk}
+  pg: {t: "Table page, 5 places", k: strip, cells: "v1+|x+|y+|.|."}
+  m: {t: "New index entries", s: "0"}
+steps:
+- {t: "The index entry for customer 42 points to place 1 on the page. [[H|the index points to line pointer 1]]", on: "ix pg", fl: "ix>pg"}
+- {t: "An UPDATE changes a column without an index. The page has room, so the new version goes to place 4. The index stays as it is. [[H|the HOT optimization is applied and no indexes are updated]]", on: "u pg", fl: "u>pg", set: {u: {s: "points = 11"}, pg: {cells: "v1~|x+|y+|v2*|."}}}
+- {t: "A search comes through the index to place 1 and follows the chain to place 4. [[H|it can still be found by an index search]]", on: "ix pg", fl: "ix>pg"}
+- {t: "Now an UPDATE changes the indexed column. A new version and a new entry in every index are needed. [[H|the new tuple is inserted into all indexes of the table]]", on: "u pg ix m", fl: "u>pg u>ix", set: {u: {s: "customer = 43"}, pg: {cells: "v1~|x+|y+|v2~|v3*"}, ix: {s: "42 to place 1, 43 to place 5", c: dirty}, m: {s: "1 per index", c: dirty}}}
+
+@ pruning | Tidying up one page | Vacuum
+sum: **Even a plain SELECT may clean a page.** If a page is nearly full and contains old versions, whoever comes by removes them at once, without waiting for vacuum. [[H|allowing single-page vacuuming, also called "defragmentation" or "pruning"]] [[H|prune and defrag when first accessing a page that potentially has prunable tuples]]
+src: H=r:access/heap/README.HOT P=s:access/heap/pruneheap.c S=d:storage T=r:access/transam U=s:storage/bufpage.h E=s:access/heap/heapam.c
+rel: hot-updates, vacuum, page-layout, visibility-map, checkpoints
+par: fillfactor (table)
+# plain
+In a shared kitchen there is a cleaner who comes at night: that is {vacuum}. But whoever puts away a cup and sees that the shelf is full can throw away the broken ones on it right away. PostgreSQL calls this **pruning**. [[H|allows the re-use of space taken by DELETEd or obsoleted UPDATEd tuples without performing a table-wide vacuum]]
+It works on one page only, and it is quick. The indexes are not touched. For this reason a small stub must often stay behind, because an index still points to it. [[H|its line pointer cannot, since the index still links to that line pointer]]
+# ops
+- **Pruning needs a chance.** It helps most with {hot-updates|HOT updates}: the old versions on the page can go without the help of vacuum. [[H|This allows space reclamation in advance of running VACUUM for plain DELETEs as well as HOT updates]]
+- **Open transactions stop it too.** What somebody can still see must stay. [[H|when no transaction can see tuple 2 in its snapshot, tuple 2 and its line pointer can be pruned entirely]]
+- **Reading that writes.** Do not be surprised if a SELECT makes pages dirty. Pruning is one reason, {commit-log|hint bits} are another. [[P|Optionally prune and repair fragmentation in the specified page]] [[S|can be completely removed during normal operation, including SELECTs, instead of requiring periodic vacuum operations.]] [[T|When a hint is written we use MarkBufferDirtyHint() to mark the block dirty.]]
+# dev
+- **When it happens.** The page has a note with the oldest transaction whose change may allow a clean-up (`pd_prune_xid`). And its free space is below a limit: what `fillfactor` wants to keep free, but never less than 10% of the page. Or an update found no room lately. [[P|We prune when a previous UPDATE failed to find enough space on the page for a new tuple version, or when free space falls below the relation's fill-factor target (but not less than 10%)]] [[U|pd_prune_xid - oldest XID among potentially prunable tuples on page.]] [[E|Setting pd_prune_xid is also handy if the inserting transaction eventually aborts making this tuple DEAD and hence available for pruning.]]
+- **It never waits.** It needs a clean-up lock, that is, nobody else may use the page. If it does not get the lock at once, it leaves the page alone. [[P|only if the page heuristically looks like a candidate for pruning and we can acquire buffer cleanup lock without blocking]]
+- **What stays behind.** The first place of a chain becomes a pointer to the living version ("redirect"). A deleted row leaves a place marked "dead", until vacuum has cleaned the indexes. [[H|turning line pointer 1 into a "redirecting line pointer", which links to tuple 2 but has no actual tuple attached]] [[H|we can use a "dead" line pointer for any DELETEd tuple]]
+- **It can set the {visibility-map} too.** Then vacuum may later skip the page. [[P|If this prune newly set the page all-visible, VACUUM may later skip the page]]
+# scene
+rows: ["q", "ix", "lp", "pg"]
+nodes:
+  q: {t: "SELECT", k: actor}
+  ix: {t: "Index", s: "points to place 1", c: disk}
+  lp: {t: "Places on the page", k: strip, cells: "1|2|3|4"}
+  pg: {t: "Space of the page", k: strip, cells: "v1~|v2~|v3+|other+"}
+steps:
+- {t: "After two HOT updates, two old versions fill the page. The index still points to place 1. [[H|there is only one index entry for the entire update chain on the heap page]]", on: "ix lp pg", fl: "ix>lp"}
+- {t: "A SELECT comes by. The page is nearly full, and nobody else is using it. So it cleans up. [[P|we can acquire buffer cleanup lock without blocking]]", on: "q pg", fl: "q>pg"}
+- {t: "v1 and v2 are removed, and the rest is moved together. There is room again. [[H|the tuples they linked to are free space]]", on: "pg", set: {pg: {cells: ".|.|v3*|other*"}}}
+- {t: "Place 1 now only points to place 3. Place 2 can be used again. The index did not notice anything. [[H|no index entry points to line pointer 2]]", on: "ix lp", fl: "ix>lp", set: {lp: {cells: "1 to 3|.|3|4"}}}
+
+@ vacuum | How vacuum works | Vacuum
+sum: **Vacuum removes row versions that nobody can see any more and makes the space available again.** It goes through the table, then through the indexes, then through the table once more. [[M|removes dead row versions in tables and indexes and marks the space available for future reuse]] [[L|Heap relations are vacuumed in three main phases]]
+src: M=d:maintenance L=s:access/heap/vacuumlazy.c V=d:ref/vacuum C=d:config S=d:monitoring B=r:storage/buffer
+rel: autovacuum, freezing, pruning, visibility-map, free-space-map, rewriting, mvcc
+par: maintenance_work_mem, autovacuum_work_mem, vacuum_cost_delay, vacuum_cost_limit, vacuum_buffer_usage_limit, vacuum_truncate, max_parallel_maintenance_workers
+# plain
+Because an UPDATE leaves the old version behind, tables fill up with rubbish. Vacuum is the cleaner. It has three more jobs: [[M|PostgreSQL's VACUUM command has to process each table on a regular basis for several reasons]]
+- It marks old rows as frozen. See {freezing}. [[M|To protect against loss of very old data due to transaction ID wraparound or multixact ID wraparound]]
+- It keeps the {visibility-map}, which makes some queries faster. [[M|Vacuum maintains a visibility map for each table]]
+- Together with `ANALYZE` it renews the {statistics} for the planner. [[M|gathered by the ANALYZE command, which can be invoked by itself or as an optional step in VACUUM]]
+**Vacuum does not make the file smaller.** It gives the space free inside the file, like empty shelves in a warehouse. New rows go there. Only if whole pages at the very end are empty does it cut them off. [[M|it will not return the space to the operating system, except in the special case where one or more pages at the end of a table become entirely free]]
+Work goes on meanwhile. Reading and writing are allowed. [[V|This form of the command can operate in parallel with normal reading and writing of the table]]
+# ops
+- **Leave it to {autovacuum},** and make it run more often on busy tables. Many small runs are better than a big one. [[M|moderately-frequent standard VACUUM runs are a better approach than infrequent use of such operations]]
+- **It cannot remove what somebody may still see.** Usual culprits: a session that is "idle in transaction", an old {two-phase-commit|prepared transaction}, a {replication-slots|replication slot}, a replica with `hot_standby_feedback`. `VACUUM VERBOSE` tells how many rows it had to leave. [[M|the row version must not be deleted while it is still potentially visible to other transactions]] [[M|Resolve old prepared transactions]] [[M|Drop any old replication slots]] [[C|Even when no significant locks are held, an open transaction prevents vacuuming away recently-dead tuples that may be visible only to this transaction]] [[C|can cause database bloat on the primary for some workloads]] [[L|are dead but not yet removable]]
+- **Enough memory.** The list of dead places must fit into `maintenance_work_mem` (for autovacuum: `autovacuum_work_mem`, if it is set). If not, vacuum has to go through all indexes several times. [[L|If the TID store fills up in phase I, vacuum suspends phase I and proceeds to phases II and III]] [[L|We are willing to use at most maintenance_work_mem (or perhaps autovacuum_work_mem) memory space to keep track of dead TIDs.]]
+- **Deleting everything?** `TRUNCATE` is quicker than `DELETE` with vacuum after it. [[M|TRUNCATE removes the entire content of the table immediately, without requiring a subsequent VACUUM]]
+- **Watch it** in `pg_stat_progress_vacuum`. [[S|pg_stat_progress_vacuum]]
+```sql
+VACUUM (VERBOSE, ANALYZE) orders;
+SELECT relname, n_dead_tup, last_autovacuum FROM pg_stat_user_tables ORDER BY n_dead_tup DESC LIMIT 10;
+```
+# dev
+- **Phase 1:** go through the table, {pruning|tidy} each page, freeze rows, and collect the places of dead rows. Pages that the visibility map marks as clean can be skipped. [[L|vacuum scans relation pages, pruning and freezing tuples and saving dead tuples' TIDs in a TID store]] [[L|skipping pages as permitted by their visibility status]]
+- **Phase 2:** go through each index and remove the entries that point to these places. Several workers can share the indexes. [[L|Index vacuuming deletes the dead index entries referenced in the TID store]] [[L|Manually invoked VACUUMs may scan indexes during phase II in parallel]]
+- **Phase 3:** go to the places once more and give them free. Only now can no index point there any more. [[L|vacuum scans the blocks of the relation referred to by the TIDs in the TID store and reaps the corresponding dead items, freeing that space for future tuples]]
+- **Short cut.** With very few dead rows, phases 2 and 3 are left out. [[L|If phase I identified very few dead index entries]] [[L|vacuum may skip phases II and III]]
+- **A small ring of buffers.** So that vacuum does not push everything out of the cache, it uses only a small part of {shared-buffers}. [[C|vacuum_buffer_usage_limit]] [[V|this option is not specified, VACUUM uses the value from vacuum_buffer_usage_limit]] [[B|instead of running the normal clock-sweep algorithm and blowing out the entire buffer cache, a small ring of buffers is allocated]] [[B|VACUUM uses a ring like sequential scans, however, the size of this ring is controlled by the vacuum_buffer_usage_limit GUC.]]
+- **Cutting off the end** needs a strong lock for a short time. If others are waiting, vacuum gives up. `vacuum_truncate = off` forbids it. [[M|an exclusive table lock can be easily obtained]] [[V|unless vacuum_truncate is set to false]] [[L|If we can't get it, give up rather than waiting]]
+# scene
+rows: ["v", "ix", "pg", "mem"]
+nodes:
+  v: {t: "Vacuum", s: "phase 1", k: actor}
+  ix: {t: "Index", k: strip, cells: "to 1+|to 2+|to 3+|to 4+|to 5+"}
+  pg: {t: "Table, 5 rows", k: strip, cells: "a+|b~|c+|d~|e+"}
+  mem: {t: "List of dead places", s: "empty", c: mem}
+steps:
+- {t: "Phase 1: vacuum goes through the table. Rows b and d are dead for everybody. It notes places 2 and 4. [[L|saving dead tuples' TIDs in a TID store]]", on: "v pg mem", fl: "pg>mem", set: {mem: {s: "2, 4"}}}
+- {t: "It may not give the places free yet, because the index still points to them. [[L|the dead index entries referenced in the TID store]]", on: "ix pg", fl: "ix>pg"}
+- {t: "Phase 2: it goes through the index and removes both entries. [[L|Index vacuuming deletes the dead index entries]]", on: "v ix mem", fl: "mem>ix", set: {v: {s: "phase 2"}, ix: {cells: "to 1+|.|to 3+|.|to 5+"}}}
+- {t: "Phase 3: now the places are given free. The file has the same size as before, but room for two new rows. [[L|freeing that space for future tuples]] [[M|it will not return the space to the operating system]]", on: "v pg", fl: "v>pg", set: {v: {s: "phase 3"}, pg: {cells: "a+|.|c+|.|e+"}, mem: {s: "empty"}}}
+
+@ freezing | Freezing old rows | Vacuum
+sum: **A frozen row is visible to everyone until somebody deletes or changes it, no matter which number wrote it.** Freezing saves the data from the end of the circle of {transaction-ids}, and it lets vacuum skip whole pages later. [[M|such row versions will be valid until deleted, no matter how long that is]] [[M|which will freeze all eligible unfrozen XID and MXID values]] [[M|so such row versions will be valid until deleted, no matter how long that is]]
+src: M=d:maintenance L=s:access/heap/vacuumlazy.c P=s:access/heap/pruneheap.c C=d:config H=s:access/htup_details.h S=d:storage V=d:ref/vacuum
+rel: transaction-ids, vacuum, autovacuum, visibility-map, multixacts
+par: vacuum_freeze_min_age, vacuum_freeze_table_age, autovacuum_freeze_max_age, vacuum_failsafe_age, vacuum_max_eager_freeze_failure_rate
+# plain
+A letter in a museum does not need its delivery date any more. Everybody knows: it is old. In the same way vacuum puts a mark on old rows: "older than everything". From then on nobody compares the number. [[M|Frozen row versions are treated as if the inserting XID were FrozenTransactionId, so that they will appear to be "in the past" to all normal transactions]]
+If all rows on a page are frozen, vacuum notes this in the {visibility-map} and never needs to visit the page again, until somebody changes it. [[M|any pages successfully eager frozen may be skipped during an aggressive vacuum]] [[S|The second bit, if set, means that all tuples on the page have been frozen.]] [[S|That means that even an anti-wraparound vacuum need not revisit the page.]]
+Why not freeze at once? Because it is wasted work if the row changes soon. [[M|freezing a row version is a waste of time if the row is modified soon thereafter]]
+# ops
+- **Two kinds of vacuum.** The normal one skips clean pages. The **aggressive** one visits every page that is not all frozen. It is due when the table is older than `vacuum_freeze_table_age` (150 million by default). [[L|Vacuums are either aggressive or normal]] [[L|Aggressive vacuums must scan every unfrozen tuple in order to advance relfrozenxid and avoid transaction ID wraparound]] [[C|Default is 150 million transactions]]
+- **A big table that only grows** used to be a time bomb: nothing was ever cleaned, and then everything had to be frozen at once. Now inserts trigger vacuum too, and normal runs freeze a part in advance. [[M|Such vacuums may allow portions of the table to be marked as all visible and also allow tuples to be frozen]] [[M|a normal vacuum may choose to scan skippable pages in an effort to freeze them]]
+- **After a big load** that will not change, run `VACUUM (FREEZE)` in a quiet hour. [[M|when VACUUM's FREEZE option is used]] [[V|Selects aggressive "freezing" of tuples.]]
+- **"To prevent wraparound"** in the list of processes is no alarm. It means that a table reached `autovacuum_freeze_max_age`. But this run does not give way to your `ALTER TABLE`. [[M|autovacuum is invoked on any table that might contain unfrozen rows with XIDs older than the age specified]] [[M|the autovacuum is not automatically interrupted]]
+```sql
+SELECT relname, age(relfrozenxid) FROM pg_class WHERE relkind = 'r' ORDER BY 2 DESC LIMIT 10;
+```
+# dev
+- **How it is marked.** Two bits that could never be set together otherwise: "created by a committed" and "created by an aborted transaction". The old number stays readable. [[M|In PostgreSQL versions before 9.4, freezing was implemented by actually replacing a row's insertion XID with FrozenTransactionId]] [[H|#define HEAP_XMIN_FROZEN (HEAP_XMIN_COMMITTED]] [[M|Newer versions just set a flag bit, preserving the row's original xmin for possible forensic use.]]
+- **When a row must be frozen:** when its number is older than `vacuum_freeze_min_age` (50 million). [[M|vacuum_freeze_min_age controls how old an XID value has to be before rows bearing that XID will be frozen]] [[P|Must freeze to advance relfrozenxid/relminmxid]] [[C|The default is 50 million transactions.]]
+- **When it may be frozen earlier:** when the whole page can be frozen and a copy of the page goes into the log anyway. [[P|Opportunistically freeze the page if we are generating an FPI anyway and if doing so means that we can set the page all-frozen afterwards]]
+- **Eager runs have limits.** A normal vacuum stops freezing in advance when it has had enough success, or too many failures in a region. [[L|normal vacuums cap the number of successful eager freezes]] [[L|normal vacuums use a localized eager freeze failure cap]]
+- **The emergency mode.** At 1.6 billion, vacuum drops all pauses and leaves out the indexes, just to freeze in time. [[C|When the failsafe is triggered, any cost-based delay that is in effect will no longer be applied, further non-essential maintenance tasks (such as index vacuuming) are bypassed]] [[C|The default is 1.6 billion transactions]]
+- **`relfrozenxid`** in `pg_class` moves on only when every page that might have unfrozen rows was visited. [[M|the relfrozenxid will only be advanced when every page of the table that might contain unfrozen XIDs is scanned]]
+# scene
+rows: ["v", "pg", "vm", "age"]
+nodes:
+  v: {t: "Vacuum", s: "", k: actor}
+  pg: {t: "Pages of a table that only grows", k: strip, cells: "old+|old+|old+|new+|new+"}
+  vm: {t: "Visibility map, bit all-frozen", k: strip, cells: ".|.|.|.|."}
+  age: {t: "Age of the table (relfrozenxid)", k: gauge, v: 70, tone: dirty, m: {75: "vacuum is forced"}}
+steps:
+- {t: "The oldest rows of the table have almost reached the limit. [[M|autovacuum will be invoked on it approximately once every autovacuum_freeze_max_age minus vacuum_freeze_min_age transactions]]", on: "pg age"}
+- {t: "An aggressive vacuum visits every page that is not frozen. It marks the old rows. [[L|Aggressive vacuums must scan every unfrozen tuple]]", on: "v pg", fl: "v>pg", set: {v: {s: "aggressive"}, pg: {cells: "frozen*|frozen*|frozen*|new+|new+"}}}
+- {t: "Pages with only frozen rows get a bit in the map. The age of the table drops. [[L|pages that are newly all-visible and all-frozen are marked as such in the visibility map]]", on: "pg vm age", fl: "pg>vm", set: {pg: {cells: "frozen+|frozen+|frozen+|new+|new+"}, vm: {cells: "yes*|yes*|yes*|.|."}, age: {v: 20, tone: mem}}}
+- {t: "The next run skips these pages. It has only two pages left to look at. [[M|may be skipped during an aggressive vacuum]]", on: "v vm pg", fl: "vm>v", set: {v: {s: "next run"}, vm: {cells: "yes+|yes+|yes+|.|."}, pg: {cells: "frozen|frozen|frozen|new^|new^"}}}
+
+@ autovacuum | Autovacuum: when and how fast | Vacuum
+sum: **A background process looks after all tables and starts vacuum where enough has changed.** Leave it on. If tables get bloated, check first whether it is too slow or is being held up. [[M|an optional but highly recommended feature called autovacuum]] [[M|It is unwise to disable the daemon completely unless you have an extremely predictable workload]] [[M|Regularly running commands that acquire locks conflicting with a SHARE UPDATE EXCLUSIVE lock (e.g., ANALYZE) can effectively prevent autovacuums from ever completing.]]
+src: M=d:maintenance C=d:config A=s:postmaster/autovacuum.c
+rel: vacuum, freezing, statistics, processes, monitoring
+par: autovacuum, autovacuum_max_workers, autovacuum_naptime, autovacuum_vacuum_scale_factor, autovacuum_vacuum_threshold, autovacuum_vacuum_max_threshold, autovacuum_vacuum_cost_delay, autovacuum_vacuum_cost_limit, autovacuum_analyze_scale_factor, autovacuum_vacuum_insert_scale_factor, autovacuum_max_parallel_workers
+# plain
+Imagine a caretaker with three cleaners. The caretaker (launcher) makes the rounds and sends the cleaners (workers) into the houses. By default at most three work at the same time in the whole server. [[M|a persistent daemon process, called the autovacuum launcher, which is in charge of starting autovacuum worker processes for all databases]] [[C|Specifies the maximum number of autovacuum processes (other than the autovacuum launcher) that may be running at any one time]] [[C|The default is 3.]]
+A table is due when about a fifth of its rows, plus 50, have been changed or deleted. For a table of 1,000 rows that is 250 changes, for one of 10 million it is 2 million. But never more than 100 million. [[M|vacuum threshold = Minimum(vacuum max threshold, vacuum base threshold + vacuum scale factor * number of tuples)]] [[C|The default is 0.2 (20% of table size)]] [[C|The default is 100,000,000 tuples]] [[C@autovacuum_vacuum_threshold|The default is 50 tuples.]]
+So that the cleaners do not disturb, they take short breaks: after a certain amount of work, 2 milliseconds. [[C|When the accumulated cost reaches a limit (specified by vacuum_cost_limit), the process performing the operation will sleep for a short period of time]] [[C|The default value is 2 milliseconds]]
+# ops
+- **Busy big tables need their own values.** With 100 million rows, 20% is 20 million dead rows. Set a smaller share for this table. [[M|it is possible to override them (and many other autovacuum control parameters) on a per-table basis]]
+- **More workers do not mean more speed.** They share one limit for their work. Only workers on tables with a cost limit or delay of their own are not counted. If vacuum is too slow, raise `autovacuum_vacuum_cost_limit`. [[C|the value is distributed proportionally among the running autovacuum workers]] [[M|the total I/O impact on the system is the same regardless of the number of workers actually running]] [[M|per-table autovacuum_vacuum_cost_delay or autovacuum_vacuum_cost_limit storage parameters have been set are not considered in the balancing algorithm]]
+- **If a worker never gets finished:** it stops when another command wants a lock that collides with its own. A script that runs `ANALYZE` or `ALTER TABLE` every few minutes can keep it from ever finishing. [[M|lock acquisition will interrupt the autovacuum]] [[M|can effectively prevent autovacuums from ever completing]]
+- **Partitioned tables:** their partitions are looked after, but the parent never gets `ANALYZE`. Do that yourself. [[M|autovacuum does not run ANALYZE on partitioned tables]]
+- **Temporary tables** are out of its reach. Run `ANALYZE` yourself after filling them. [[M|Temporary tables cannot be accessed by autovacuum]]
+- **Write it down.** `log_autovacuum_min_duration` writes into the log what a run did. By default only runs of 10 minutes or more are logged; with 0 it is every run. [[M|can be set to monitor autovacuum workers' activity]] [[C|Causes vacuum action executed by autovacuum to be logged if it ran for at least the specified amount of time.]] [[C|Setting this to zero logs all vacuum actions by autovacuum.]] [[C@log_autovacuum_min_duration|The default is 10min.]]
+```sql
+ALTER TABLE orders SET (autovacuum_vacuum_scale_factor = 0.02, autovacuum_vacuum_cost_limit = 2000);
+```
+# dev
+- **The round.** Each database in use gets a visit about every `autovacuum_naptime`, one minute by default. With 60 databases, a worker starts every second. [[M|if the installation has N databases, a new worker will be launched every autovacuum_naptime/N seconds]] [[C|The default is one minute (1min)]] [[M|As an exception, it skips databases with no connections or no activity since the last statistics reset, unless at risk of wraparound.]]
+- **Three reasons for vacuum:** dead rows, inserted rows, age. For `ANALYZE` the server counts inserted, changed and deleted rows in the same way; the limit is at 10%. [[M|The table is also vacuumed if the number of tuples inserted since the last vacuum has exceeded the defined insert threshold]] [[M|Tables whose relfrozenxid value is more than autovacuum_freeze_max_age transactions old are always vacuumed]] [[C|The default is 0.1 (10% of table size)]] [[M|is compared to the total number of tuples inserted, updated, or deleted since the last ANALYZE]]
+- **Who comes first?** Each table gets points: how far is it above its limit? The highest score goes first. Tables whose age has passed `vacuum_failsafe_age` climb steeply. [[M|sorts them using a scoring system]] [[A|The autovacuum table score is calculated as the maximum of the ratios of each of the table's relevant values to its threshold]] [[A|scaled aggressively so that the table has a decent chance of sorting to the front of the list]] [[M|Furthermore, this component increases greatly once the age surpasses]]
+- **The scores can be weighted** with the `autovacuum_*_score_weight` settings. [[M|can be adjusted via autovacuum_vacuum_score_weight]]
+- **Where the numbers come from.** Counters of the statistics system. They arrive with a short delay. Without `track_counts` there is no autovacuum. [[M|it is an eventually-consistent count updated by each UPDATE, DELETE and INSERT operation]] [[M|autovacuum cannot be used unless track_counts is set to true]]
+- **Several workers for the indexes of one table** are possible, but off by default. [[C|Setting this value to 0 disables parallel vacuum during autovacuum]] [[C@autovacuum_max_parallel_workers|The default is 0.]]
+# scene
+rows: ["la", "w1", "big small", "db ds"]
+nodes:
+  la: {t: "Launcher", s: "every minute per database", k: actor}
+  w1: {t: "Worker", s: "", k: actor}
+  big: {t: "orders", s: "1,000,000 rows"}
+  small: {t: "carts", s: "1,000 rows"}
+  db: {t: "Dead rows", k: gauge, v: 10, tone: mem, m: {60: "200,050"}}
+  ds: {t: "Dead rows", k: gauge, v: 15, tone: mem, m: {60: "250"}}
+steps:
+- {t: "Two tables, two limits: 50 rows plus 20% of the table. [[M|vacuum base threshold + vacuum scale factor * number of tuples]]", on: "big small db ds"}
+- {t: "The small table is changed a lot. It passes its limit first. [[M|if the number of tuples obsoleted since the last VACUUM exceeds the \"vacuum threshold\", the table is vacuumed]]", on: "small ds", set: {ds: {v: 85, tone: dirty}, db: {v: 40}}}
+- {t: "The launcher starts a worker. It makes a list, gives points and begins with the highest score. [[M|builds a list of tables that require vacuum or analyze and sorts them using a scoring system]]", on: "la w1", fl: "la>w1 w1>small", set: {w1: {s: "carts: 340% of the limit"}}}
+- {t: "It cleans the table with small breaks, so that others can work. [[C|the process performing the operation will sleep for a short period of time]]", on: "w1 small ds", set: {ds: {v: 0, tone: mem}, w1: {s: "done"}}}
+- {t: "The big table is below its limit, although it has 130,000 dead rows. For such tables a smaller share is better. [[M|it is possible to override them (and many other autovacuum control parameters) on a per-table basis]]", on: "big db"}
+
+@ rewriting | Making a table small again: REPACK | Vacuum
+sum: **If a table is full of holes, only writing it anew makes the file smaller.** `REPACK` does that. With `CONCURRENTLY`, others can go on reading and writing almost all the time. [[R|rewriting the entire contents of the table specified by table_name into a new disk file with no extra space]] [[M|the ACCESS EXCLUSIVE lock is held only while swapping the table and index files]]
+src: R=d:ref/repack M=d:maintenance E=s:commands/repack.c
+rel: vacuum, relation-files, heavyweight-locks, logical-decoding, index-builds
+par: maintenance_work_mem, fillfactor (table)
+# plain
+{vacuum|Vacuum} empties the shelves, but it does not give back the warehouse. If you deleted 90% of a table, the file stays big. To shrink it, you move the remaining goods into a smaller building and tear down the old one. [[M|actively compact tables by writing a complete new version of the table file without the dead space left by old row versions]]
+In PostgreSQL 19 the command for this is `REPACK`. The older commands `VACUUM FULL` and `CLUSTER` do the same job. [[M|table-rewriting commands such as VACUUM FULL, CLUSTER, and REPACK]]
+During the move you need space for both buildings. [[R|you need free disk space at least equal to the sum of the table size and the index sizes]]
+# ops
+- **First ask: is it needed?** If the table will grow again anyway, the free space inside is no loss. [[M|there is not much point in this if the table will just grow again in the future]]
+- **Without `CONCURRENTLY`** nobody can use the table, not even for reading. [[R|When a table is being repacked, an ACCESS EXCLUSIVE lock is acquired on it, unless the CONCURRENTLY option is given]] [[R|an ACCESS EXCLUSIVE lock is acquired at the beginning and remains held throughout the operation]] [[M|and therefore cannot be done in parallel with other use of the table.]]
+- **With `CONCURRENTLY`** the table stays usable until a short moment at the end. The table needs a primary key or an index that is set as its replica identity (`FULL` is not enough), and it may not be partitioned. [[R|the ACCESS EXCLUSIVE lock is only acquired during the final phase to swap the table and index files]] [[R|The table lacks a primary key and index-based replica identity]] [[R|The table is partitioned]] [[E|With NOTHING, WAL does not contain the old tuple; FULL is not yet supported.]]
+- **It holds up vacuum elsewhere.** For the whole time it counts as one long transaction. [[R|considered a single long-running transaction, which prevents VACUUM from cleaning up dead rows from other tables]]
+- **With `CONCURRENTLY`, beware of old snapshots.** For a transaction that began before, the table seems to be empty after the exchange. [[R|the table will appear empty to concurrent transactions, if they are using a snapshot taken before repacking started]] [[R|REPACK with the CONCURRENTLY option is not MVCC-safe.]]
+- **Sort at the same time.** `USING INDEX` puts the rows in the order of an index. That speeds up reading ranges. New rows are not kept in this order. [[R|the rows are physically reordered based on information from an index]] [[R|Clustering is a one-time operation: when the table is subsequently updated, the changes are not clustered]]
+```sql
+REPACK (CONCURRENTLY) orders;
+SELECT * FROM pg_stat_progress_repack;
+```
+# dev
+- **How it works.** New files for the table and all its indexes are written, then the file numbers are exchanged. [[R|It then swaps the old and new files for the table and all the indexes, and deletes the old files]]
+- **How the changes in between are caught.** With {logical-decoding|logical decoding}: they are read from the {wal|write-ahead log} and applied to the copy. [[R|are captured using logical decoding (see Logical Decoding) and applied before the ACCESS EXCLUSIVE lock is requested]]
+- **There is a limit.** With more than about 104 million changed or deleted rows during the run, it fails. [[R|if more than about 104 million rows are concurrently updated or deleted during the execution of REPACK, the command fails]]
+- **Order by index scan or by sort.** For a B-tree index the server tries to choose what is quicker. For other kinds it always uses the index. [[R|either an index scan on the specified index, or a sequential scan followed by sorting]] [[R|It will attempt to choose the method that will be faster, based on planner cost parameters and available statistical information.]] [[R|When clustering on an index of an access method other than B-Tree, REPACK always uses an index scan.]]
+- **Not a cure for age.** It does renew `relfrozenxid`, but plain vacuum is quicker and safer for that. [[R|it is not a good way to prevent transaction ID or multixact ID wraparound]]
+# scene
+rows: ["w r", "old", "new", "log"]
+nodes:
+  w: {t: "Application", s: "reads and writes", k: actor}
+  r: {t: "REPACK", s: "concurrently", k: actor}
+  old: {t: "Old file, mostly holes", k: strip, cells: "a+|.|.|b+|.|.|c+|."}
+  new: {t: "New file", k: strip, cells: ".|.|.|."}
+  log: {t: "Changes meanwhile", s: "none", c: idle}
+steps:
+- {t: "The table has three rows left, but its file is as big as ever. [[M|it will not return the space to the operating system]]", on: "old"}
+- {t: "REPACK copies the living rows into a new file. The application goes on working. [[R|copies the contents of the table (ignoring dead tuples) into a new file]]", on: "r old new w", fl: "old>new w>old", set: {new: {cells: "a*|b*|c*|."}}}
+- {t: "A new row d arrives in the old file. The change is caught from the write-ahead log. [[R|The data changes that took place during the creation of the new table and index files are captured using logical decoding]]", on: "w old log", fl: "w>old old>log", set: {old: {cells: "a+|d*|.|b+|.|.|c+|."}, log: {s: "+ d", c: dirty}}}
+- {t: "It is applied to the new file. Then the table is locked for a moment, and the last changes are added. [[R|a final pass over any remaining captured concurrent data changes is done and the files are swapped]]", on: "log new r", fl: "log>new", set: {new: {cells: "a+|b+|c+|d+"}, log: {s: "none", c: idle}, w: {s: "waits a moment"}}}
+- {t: "The new file takes the place of the old one, which is deleted. The space is back. [[R|swaps the old and new files for the table and all the indexes, and deletes the old files]]", on: "w new", fl: "w>new", set: {old: {t: "deleted", cells: ".|.|.|.|.|.|.|."}, w: {s: "reads and writes"}}}

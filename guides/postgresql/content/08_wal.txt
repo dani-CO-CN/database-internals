@@ -1,0 +1,348 @@
+@ wal | The write-ahead log | Durability and recovery
+sum: **Before PostgreSQL changes a data file, it writes down in a log what it is going to change.** This log is the write-ahead log, WAL for short. After a crash the log is read again and everything missing is repeated. [[W|changes to data files (where tables and indexes reside) must be written only after those changes have been logged]] [[W|any changes that have not been applied to the data pages can be redone from the WAL records]]
+src: W=d:wal A=r:access/transam H=s:access/xlogrecord.h X=s:access/transam/xlog.c G=d:config S=d:monitoring E=d:ref/explain P=d:ref/pg_waldump M=s:access/heap/heapam.c
+rel: commit, checkpoints, crash-recovery, wal-segments, torn-pages, shared-buffers, streaming-replication, fsync
+par: wal_level, wal_buffers, full_page_writes, wal_compression, wal_sync_method, fsync
+# plain
+A shopkeeper has a shelf with a thousand folders, one for each customer. A purchase would mean: get up, find the folder, write, put it back. With a queue at the counter, that takes too long. So there is one notebook on the counter. Every purchase is written there, line after line. The folders are updated later, when it is quiet. [[W|The WAL file is written sequentially, and so the cost of syncing the WAL is much less than the cost of flushing the data pages]]
+If the lights go out, nothing is lost. The shopkeeper opens the notebook, looks for the last line that is already in the folders, and copies everything after it. [[W|we will be able to recover the database using the log]]
+The one rule that must never be broken: **first the notebook, then the folder.** Otherwise there could be something in a folder that nobody can explain or complete later. [[A|Before the bufmgr can write out a dirty page, it must ensure that xlog has been flushed to disk at least up to the page's LSN]]
+The log is good for more than crashes: [[W|WAL also makes it possible to support on-line backup and point-in-time recovery]]
+- A copy of the log plus an old {backup} brings back any moment in between. [[W|we can support reverting to any time instant covered by the available WAL data]]
+- A second server that reads along stays an exact copy: {streaming-replication}. [[G|replica, which writes enough data to support WAL archiving and replication, including running read-only queries on a standby server]]
+# ops
+- **Three levels.** `wal_level = minimal` writes only what is needed after a crash. `replica` (default) is enough for backups and standby servers. `logical` adds what {logical-decoding} needs. New in version 19: with `replica` the server switches to `logical` by itself as long as there is a logical replication slot. [[G|minimal removes all logging except the information required to recover from a crash or immediate shutdown]] [[G|logical adds information necessary to support logical decoding]] [[G|The system automatically increases the effective WAL level to logical when creating the first logical replication slot]]
+- **How much is written?** Look at `pg_stat_wal`: number of records, number of full pages, bytes. For a single statement: `EXPLAIN (ANALYZE, WAL)`. [[S|One row only, showing statistics about WAL activity]] [[E|Include information on WAL record generation]]
+- **What is in it?** `pg_waldump --stats` shows which part of PostgreSQL wrote how much. [[P|Display summary statistics (number and size of records and full-page images) instead of individual records]]
+- **`wal_buffers`** is the space for log records that are not written yet. Default: 1/32 of `shared_buffers`, at most one log file (16 MB). [[G|selects a size equal to 1/32nd (about 3%) of shared_buffers, but not less than 64kB nor more than the size of one WAL segment, typically 16MB]]
+- **`fsync = off`** removes the ground under all of this. After a power failure the database may be unusable. [[G|this can result in unrecoverable data corruption in the event of a power failure or system crash]]
+```sql
+SELECT wal_records, wal_fpi, pg_size_pretty(wal_bytes) FROM pg_stat_wal;
+```
+# dev
+- **One record** has a fixed header and then the data: length, transaction number, address of the previous record, kind, checksum. [[H|total len of entire record]] [[H|ptr to previous record in log]] [[H|TransactionId xl_xid; /* xact id */]] [[H|RmgrId xl_rmid; /* resource manager for this record */]]
+- **Writing takes two steps.** First a process reserves space. That is a very short step under one lock. Then it copies its record there. Up to eight processes copy at the same time. [[X|Reserve the right amount of space from the WAL]] [[X|Copy the record to the reserved WAL space]] [[X|There is a small fixed number of insertion locks]] [[X|#define NUM_XLOGINSERT_LOCKS 8]]
+- **The order in the code** is always the same: lock the page, change it in memory, mark it dirty, insert the record, write the record's address (LSN) on the page, unlock. From change to LSN, no error is allowed; it would stop the whole server. [[A|Pin and exclusive-lock the shared buffer(s) containing the data page(s) to be modified]] [[A|START_CRIT_SECTION() (Any error during the next three steps must cause a PANIC]] [[A|update the page's LSN using the returned XLOG location]]
+- **The LSN on the page** does two jobs. It tells how far the log must be on disk before the page may be written. And during recovery it tells whether a change is already in the page. [[A|it must ensure that xlog has been flushed to disk at least up to the page's LSN]] [[A|to detect whether the change recorded by the current log entry is already applied]]
+- **The first change of a page after a {checkpoints|checkpoint}** puts the whole page into the log. The reason is explained in {torn-pages}. [[A|The first WAL record affecting a given page after a checkpoint is made to contain a copy of the entire page]]
+- **No undo.** The log knows only "redo". An aborted transaction stays in the table as a dead row version, see {mvcc}. [[W|roll-forward recovery, also known as REDO]] [[M|Setting pd_prune_xid is also handy if the inserting transaction eventually aborts making this tuple DEAD and hence available for pruning.]]
+# scene
+rows: ["u", "wb sb", "wd dd"]
+nodes:
+  u: {t: "Transaction", s: "UPDATE", k: actor}
+  wb: {t: "Log in memory", s: "wal_buffers", k: strip, cells: "r1+|r2+|.|."}
+  sb: {t: "Page in memory", s: "shared_buffers", c: mem, k: strip, cells: "old+"}
+  wd: {t: "Log on disk", s: "pg_wal", c: disk, k: strip, cells: "r1+|r2+|.|."}
+  dd: {t: "Table on disk", s: "base/", c: disk, k: strip, cells: "old+"}
+steps:
+- {t: "A transaction changes a row. The page is changed only in memory. [[A|Apply the required changes to the shared buffer(s)]]", on: "u sb", fl: "u>sb", set: {sb: {cells: "new*"}}}
+- {t: "A record of this change goes into the log, for now also in memory. [[W|XLogInsertRecord is used to place a new record into the WAL buffers in shared memory]]", on: "u wb", fl: "u>wb", set: {wb: {cells: "r1+|r2+|r3*|."}}}
+- {t: "COMMIT: the commit record joins in, and the log is written to disk and confirmed. [[W|the server waits for the transaction's WAL records to be flushed to permanent storage]]", on: "wb wd", fl: "wb>wd", set: {u: {s: "COMMIT, waiting"}, wb: {cells: "r1+|r2+|r3+|C+"}, wd: {cells: "r1+|r2+|r3+|C+"}}}
+- {t: "Only now does the user hear: done. The table on disk is still old, and that is fine. [[W|only the WAL file needs to be flushed to disk to guarantee that a transaction is committed, rather than every data file changed by the transaction]]", on: "u wd dd", set: {u: {s: "COMMIT confirmed"}}}
+- {t: "Much later the page is written to its place, together with many others. [[W|At checkpoint time, all dirty data pages are flushed to disk]]", on: "sb dd", fl: "sb>dd", set: {u: {s: ""}, sb: {cells: "new+"}, dd: {cells: "new+"}}}
+- {t: "Had the power failed before that, the record r3 in the log would have been enough to change the page again. [[W|any changes that have not been applied to the data pages can be redone from the WAL records]]", on: "wd dd", fl: "wd>dd"}
+
+@ wal-segments | Log files and positions | Durability and recovery
+sum: **The log is one endless line of bytes, cut into files of 16 MB.** Every place in it has an address, the LSN. Old files are renamed and written again, as many as will probably be needed. The rest is deleted. [[W|a set of segment files, normally each 16 MB in size]] [[W|a byte offset into the WAL, increasing monotonically with each new record]] [[W|Below that limit, the system recycles enough WAL files to cover the estimated need until the next checkpoint, and removes the rest.]]
+src: W=d:wal X=s:access/transam/xlog.c B=d:backup G=d:config I=d:ref/initdb L=s:access/xlog_internal.h P=d:ref/pg_resetwal
+rel: wal, checkpoints, backup, replication-slots, fs-zfs, fsync
+par: min_wal_size, max_wal_size, wal_keep_size, max_slot_wal_keep_size, wal_recycle, wal_init_zero, wal_segment_size
+# plain
+Think of notebooks with a fixed number of pages. When one is full, the next one is opened. The notebooks are numbered, and the numbers only go up. [[W|Segment files are given ever-increasing numbers as names]]
+A notebook whose content is no longer needed is mostly not burned. It gets a new number on its cover and goes to the end of the pile. That is quicker than buying a new one. Only if there are too many are some thrown away. [[W|renamed to become future segments in the numbered sequence]] [[W|Below that limit, the system recycles enough WAL files to cover the estimated need until the next checkpoint, and removes the rest.]]
+The address of a line, the **LSN**, says how many bytes were written before it. If you subtract two addresses, you know how much log lies between them. This is how to tell how far a second server is behind. [[W|Values can be compared to calculate the volume of WAL data that separates them, so they are used to measure the progress of replication and recovery]]
+# ops
+- **Where?** In the directory `pg_wal`. It can lie on its own disk: stop the server, move the directory, put a symbolic link in its place. [[W|It is advantageous if the WAL is located on a different disk from the main database files]] [[W|creating a symbolic link from the original location in the main data directory to the new location]]
+- **How many files?** Between `min_wal_size` (80 MB) and `max_wal_size` (1 GB) the server estimates how much it will need until the next checkpoint. [[W|the system recycles enough WAL files to cover the estimated need until the next checkpoint, and removes the rest]] [[W|The estimate is based on a moving average of the number of WAL files used in previous checkpoint cycles]] [[G|The default is 80 MB.]] [[G|The default is 1 GB.]]
+- **`max_wal_size` is not a hard limit.** Under heavy load the log can grow beyond it. And some things keep old files for as long as they need them, above all these three: [[W|max_wal_size is never a hard limit anyway, so you should always leave plenty of headroom to avoid running out of disk space]] [[W|Similarly, if WAL summarization is enabled, old segments are kept until they are summarized.]] [[G|This is a soft limit; WAL size can exceed max_wal_size under special circumstances, such as heavy load]]
+  - an archive command that fails again and again, see {backup} [[W|if archive_command or archive_library fails repeatedly, old WAL files will accumulate in pg_wal until the situation is resolved]]
+  - a {replication-slots|replication slot} that nobody reads from any more [[W|A slow or failed standby server that uses a replication slot will have the same effect]]
+  - `wal_keep_size` [[W|the most recent wal_keep_size megabytes of WAL files plus one additional WAL file are kept at all times]]
+- **A full disk under `pg_wal`** stops the server. It stays down until you make room. Never delete files there by hand. [[B|If the file system containing pg_wal/ fills up, PostgreSQL will do a PANIC shutdown]] [[B|No committed transactions will be lost, but the database will remain offline until you free some space.]]
+- **The file size** is chosen when the cluster is created: `initdb --wal-segsize`. Later it can only be changed while the server is stopped, with `pg_resetwal --wal-segsize`. [[I|Set the WAL segment size, in megabytes]] [[P|This option can also be used to change the WAL segment size of an existing database cluster, avoiding the need to re-initdb.]]
+```sql
+SELECT pg_current_wal_lsn(), pg_walfile_name(pg_current_wal_lsn());
+SELECT count(*), pg_size_pretty(sum(size)) FROM pg_ls_waldir();
+```
+# dev
+- **The file name has 24 characters,** three times eight in hexadecimal: the {failover|timeline} and the number of the file in two parts. The first is `000000010000000000000001`. [[W|starting at 000000010000000000000001]] [[L|snprintf(fname, MAXFNAMELEN, "%08X%08X%08X", tli,]]
+- **Pages of 8 kB** cut each file into pieces, independent of the data pages. [[W|Each segment is divided into pages, normally 8 kB each]]
+- **A new file is filled with zeros first** and confirmed with {fsync}. Then a later write does not make the file larger, and `fdatasync` has less to do. [[X|A full segment worth of data is written when using wal_init_zero]] [[X|ensure that all the file space has really been allocated]]
+- **Reuse is a rename.** If the file cannot be used for the future, it is deleted. [[X|Before deleting the file, see if it can be recycled as a future log segment]]
+- **On file systems that write every change to a new place,** such as {fs-zfs|ZFS} and {fs-btrfs|Btrfs}, zeros and reuse may bring nothing. Both can be switched off (`wal_init_zero`, `wal_recycle`). [[G|If set to on (the default), this option causes new WAL files to be filled with zeroes]] [[G|On COW file systems, it may be faster to create new ones, so the option is given to disable this behavior]] [[G|However, Copy-On-Write (COW) file systems may not benefit from this technique, so the option is given to skip the unnecessary work.]]
+# scene
+rows: ["w", "s", "g"]
+nodes:
+  w: {t: "Writing here", s: "LSN 0/3A00000", k: actor}
+  s: {t: "Files in pg_wal", k: strip, cells: "1+|2+|3*|4|5"}
+  g: {t: "Needed after a crash", s: "from file 1"}
+steps:
+- {t: "The server writes into file 3. Files 4 and 5 are ready and empty. [[X|Preallocate log files beyond the specified log endpoint]]", on: "w s", fl: "w>s"}
+- {t: "File 3 is full, and writing goes on in file 4. [[W|appended to the WAL files as each new record is written]]", on: "w s", fl: "w>s", set: {w: {s: "LSN 0/4200000"}, s: {cells: "1+|2+|3+|4*|5"}}}
+- {t: "A checkpoint is finished. After a crash, reading would now start in file 3. Files 1 and 2 are no longer needed. [[W|WAL segments preceding the one containing the redo record are no longer needed and can be recycled or removed]]", on: "g s", fl: "g>s", set: {g: {s: "from file 3"}, s: {cells: "1~|2~|3+|4*|5"}}}
+- {t: "They get new names and become files 6 and 7. [[W|renamed to become future segments in the numbered sequence]]", on: "s", set: {s: {cells: "3+|4*|5|6|7"}}}
+
+@ commit | What happens at COMMIT | Durability and recovery
+sum: **COMMIT is one more record in the log, and then waiting until the disk has confirmed it.** You decide for each transaction whether it should wait. [[W|the server waits for the transaction's WAL records to be flushed to permanent storage before returning a success indication to the client]] [[W|The user can select the commit mode of each transaction]]
+src: W=d:wal X=s:access/transam/xlog.c T=s:access/transam/xact.c A=r:access/transam G=d:config
+rel: wal, commit-log, fsync, synchronous-replication, snapshots, life-of-a-write
+par: synchronous_commit, commit_delay, commit_siblings, wal_writer_delay, wal_writer_flush_after, wal_sync_method
+# plain
+A letter counts as delivered when you hold the receipt in your hand. COMMIT works the same way: the server writes "transaction 812 is valid" in the log, hands the log to the disk and waits for the receipt ({fsync}). Only then does it answer. [[W|The client is therefore guaranteed that a transaction reported to be committed will be preserved, even in the event of a server crash immediately after]]
+The walk to the post office takes time, no matter whether you carry one letter or fifty. So whoever goes takes the letters of the others along. This is called **group commit**, and it happens by itself. [[W|one fsync of the WAL file may suffice to commit many transactions]]
+If losing the last moment does no harm, you need not wait for the receipt: `synchronous_commit = off`. After a crash the last transactions may be missing. But the data is never damaged. [[W|The risk that is taken by using asynchronous commit is of data loss, not data corruption]]
+# ops
+- **`synchronous_commit = off`** pays off with many small transactions, for example when recording events. Up to about 0.6 seconds can be lost, three times `wal_writer_delay` (200 ms). [[W|This can provide a significant boost in throughput for small transactions]] [[W|The actual maximum duration of the risk window is three times wal_writer_delay]] [[G@wal_writer_delay|The default value is 200 milliseconds (200ms).]]
+- **Set it where it fits.** `SET LOCAL synchronous_commit = off` applies to one transaction only. Payments wait, page views do not. [[G|It is therefore possible, and useful, to have some transactions commit synchronously and others asynchronously]] [[G|For example, to make a single multistatement transaction commit asynchronously when the default is the opposite, issue SET LOCAL synchronous_commit TO OFF within the transaction.]]
+- **Do not mix it up with `fsync = off`.** That one can destroy the whole database. [[W|could result in arbitrarily bad corruption of the database state]]
+- **How fast is my disk?** `pg_test_fsync` measures it. [[W|The pg_test_fsync program can be used to measure the average time in microseconds that a single WAL flush operation takes]]
+- **`commit_delay`** makes the first one wait a little so that more can join. Default 0. It only helps when many commit at the same time and the disk is the limit. [[W|in the hope that a single flush executed by one such transaction can also serve other transactions committing at about the same time]] [[W|Setting commit_delay can only help when (1) there are some concurrently committing transactions, and (2) throughput is limited to some degree by commit rate]] [[G|The default commit_delay is zero (no delay).]]
+- **With standby servers** the setting has more values: `remote_write`, `on`, `remote_apply`, `local`. See {synchronous-replication}. [[G|Valid values are remote_apply, on (the default), remote_write, local, and off]]
+# dev
+1. **The commit record** goes into the log. [[T|Insert the commit XLOG record]]
+2. **Flush.** `XLogFlush` looks whether somebody else has already done it. If not, it takes the write lock and takes along everything that has arrived in the meantime. [[X|recheck if we still need to do the flush or if the backend that held the lock did it for us already]] [[X|we try to piggyback as much data as we can on each fsync]]
+3. **The note in {commit-log|pg_xact}**: transaction committed. A checkpoint waits for this step, so that the note cannot get lost between two checkpoints. [[T|Now we may update the CLOG, if we wrote a COMMIT record above]] [[T|This forces any concurrent checkpoint to wait until we've updated pg_xact]]
+4. **With a synchronous standby** wait for its answer. [[T|Wait for synchronous replication, if required]]
+5. **Now the others can see it.** The transaction is removed from the list of running ones. See {snapshots}. [[T|Let others know about no transaction in progress by me]]
+- **Without waiting,** the server only notes the address. The process `walwriter` brings it to disk soon after. [[A|Instead of performing an XLogFlush() up to the LSN of the commit, we merely note the LSN in shared memory]] [[W|a background process (the "WAL writer") flushes unwritten WAL records to disk every wal_writer_delay milliseconds]]
+- **Some commands always wait,** such as DROP TABLE and PREPARE TRANSACTION. [[W|are forced to commit synchronously regardless of the setting of synchronous_commit]] [[W|such as PREPARE TRANSACTION, are also always synchronous]]
+- **Nothing written, nothing waited for.** A transaction that only reads writes no commit record. [[T|If we haven't been assigned an XID yet, we neither can, nor do we want to write a COMMIT record]]
+# scene
+rows: ["a b c", "l", "d"]
+nodes:
+  a: {t: "Session A", s: "COMMIT", k: actor}
+  b: {t: "Session B", s: "working", k: actor}
+  c: {t: "Session C", s: "working", k: actor}
+  l: {t: "Log in memory", k: strip, cells: "A*|.|."}
+  d: {t: "Log on disk", c: disk, k: strip, cells: ".|.|."}
+steps:
+- {t: "A commits first and starts to write the log to disk. [[X|Got the lock]]", on: "a l d", fl: "l>d", set: {a: {s: "writing"}}}
+- {t: "Meanwhile B and C commit too. Their records are in memory, and they must wait for the write lock. [[X|If we can't get it immediately, wait until it's released]]", on: "b c l", fl: "b>l c>l", set: {b: {s: "waiting"}, c: {s: "waiting"}, l: {cells: "A*|B*|C*"}}}
+- {t: "A is done. B gets the lock and takes the record of C along. [[X|if we see any more data entered into the xlog buffer, we'll write and fsync that too]]", on: "b l d", fl: "l>d", set: {a: {s: "done"}, b: {s: "writing for two"}, l: {cells: "A+|B*|C*"}, d: {cells: "A+|.|."}}}
+- {t: "C looks again and finds: already on disk. Three transactions, two trips. [[X|check if someone else flushed the record for us already]]", on: "b c d", set: {b: {s: "done"}, c: {s: "done"}, l: {cells: "A+|B+|C+"}, d: {cells: "A+|B+|C+"}}}
+
+@ checkpoints | Checkpoints | Durability and recovery
+sum: **A checkpoint writes all changed pages from memory to the data files.** After it the older part of the log is no longer needed, and a restart after a crash is quicker. [[W|At checkpoint time, all dirty data pages are flushed to disk and a special checkpoint record is written to the WAL file]] [[W|after a checkpoint, WAL segments preceding the one containing the redo record are no longer needed]]
+src: W=d:wal X=s:access/transam/xlog.c G=d:config B=s:storage/buffer/bufmgr.c Y=s:storage/sync/sync.c K=d:ref/checkpoint M=d:monitoring C=s:postmaster/checkpointer.c R=d:release-19
+rel: wal, writing-pages, crash-recovery, torn-pages, fsync, control-file, page-cache
+par: checkpoint_timeout, max_wal_size, checkpoint_completion_target, checkpoint_flush_after, checkpoint_warning, log_checkpoints
+# plain
+In the evening the shopkeeper takes the notebook and brings all folders up to date. Then a thick line goes under the last entry: "up to here, everything is in the folders". That is a checkpoint. If something happens tomorrow, only the lines below need to be read. [[W|Any changes made to data files before that point are guaranteed to be already on disk]]
+The shop stays open during this. New purchases still go into the notebook. That is why the line that counts is the one drawn at the **beginning** of the work, not at the end. [[X|it is from this point that WAL replay will begin in the case of a recovery from this checkpoint]] [[X|This mechanism allows other write-ahead log records to be written while the checkpoint is in progress]]
+If all folders were put away at once, nobody would get served. So PostgreSQL spreads the work: a few pages, a short break, a few pages. By default it takes 90% of the time until the next checkpoint. [[W|writing dirty buffers during a checkpoint is spread over a period of time]] [[G|The default is 0.9, which spreads the checkpoint across almost all of the available interval]]
+# ops
+- **When?** Every 5 minutes (`checkpoint_timeout`), or earlier if the log threatens to grow beyond 1 GB (`max_wal_size`). Without any writes it is skipped. [[W|The default settings are 5 minutes and 1 GB, respectively]] [[W|If no WAL has been written since the previous checkpoint, new checkpoints will be skipped]]
+- **Too often is expensive.** After each checkpoint the first change of every page puts the whole page into the log. More checkpoints mean more log. [[W|the first modification of a data page after each checkpoint results in logging the entire page content]] [[W|a smaller checkpoint interval increases the volume of output to the WAL]]
+- **Rule of thumb:** checkpoints should come from the clock, not from a full log. In `pg_stat_checkpointer` compare `num_timed` with `num_requested`. If many are requested, raise `max_wal_size`. The server also warns if they come less than 30 seconds apart. [[M|num_timed]] [[M|num_requested]] [[W|a message will be output to the server log recommending increasing max_wal_size]] [[G|The default is 30 seconds (30s)]]
+- **The price of large distances:** recovery after a crash takes longer. [[G|Increasing this parameter can increase the amount of time needed for crash recovery]]
+- **Slow answers at the end of a checkpoint** come from {fsync}: Linux may have collected a lot of data by then. `checkpoint_flush_after` (256 kB on Linux) asks it to start writing earlier. See {page-cache}. [[W|these pages may be kept in the OS's page cache, inducing a stall when fsync is issued at the end of a checkpoint]] [[G|The default is 256kB on Linux, 0 elsewhere]]
+- **By hand:** `CHECKPOINT`. New in version 19: `CHECKPOINT (MODE SPREAD)` takes its time instead of rushing. [[K|To request the checkpoint be spread over a longer interval, set the MODE option to SPREAD]] [[R|Allow CHECKPOINT to accept a list of options]] [[R|Supported options are MODE and FLUSH_UNLOGGED.]]
+```sql
+SELECT num_timed, num_requested, write_time, sync_time, buffers_written
+FROM pg_stat_checkpointer;
+```
+# dev
+1. **Draw the line.** A record `XLOG_CHECKPOINT_REDO` goes into the log. Its address is the point where recovery will start. [[X|An XLOG_CHECKPOINT_REDO record is inserted into WAL at the logical location of the checkpoint, before flushing anything to disk]]
+2. **Wait for commits in progress,** so that their notes in {commit-log|pg_xact} are included. [[X|we must wait for any transactions that are currently in commit critical sections]]
+3. **Mark.** All pages that are dirty now get a mark, except those of {unlogged-tables|unlogged tables}. Pages that become dirty later do not count. [[B|Loop over all buffers, and mark the ones that need to be written with BM_CHECKPOINT_NEEDED]] [[B|Unless this is a shutdown checkpoint or we have been explicitly told, we write only permanent, dirty buffers.]] [[B|This allows us to write only those pages that were dirty when the checkpoint began, and not those that get dirtied while it proceeds.]]
+4. **Sort and write.** The pages are sorted by file and position, and the tablespaces take turns. [[B|Sort buffers that need to be written to reduce the likelihood of random IO]] [[B|The sorting is also important for the implementation of balancing writes between tablespaces]]
+5. **Take breaks.** After each page the process compares its progress with the clock and with the growth of the log. If it is ahead, it sleeps. [[C|This function is called after each page write performed by BufferSync()]] [[C|take a nap, unless we're behind schedule]]
+6. **{fsync} for every changed file.** Up to here part of it may still be only in the memory of Linux. [[Y|we need to remember all relation segments that have been written since the last checkpoint, so that we can fsync them down to disk before completing the next checkpoint]] [[W|Otherwise, these pages may be kept in the OS's page cache, inducing a stall when fsync is issued at the end of a checkpoint.]]
+7. **Write the checkpoint record** to the log, then its address into {control-file|pg_control}. [[X|Once everything is written to disk, an XLOG_CHECKPOINT_ONLINE record is written to complete the checkpoint]] [[W|the checkpoint's position is saved in the file pg_control]]
+8. **Clean up the log.** Old files are renamed or deleted. [[X|Recycle or remove all log files older or equal to passed segno]]
+# scene
+rows: ["w", "l", "m", "d"]
+nodes:
+  w: {t: "Checkpointer", k: actor}
+  l: {t: "Log", k: strip, cells: "1+|2+|3+|.|.|."}
+  m: {t: "Pages in memory", k: strip, cells: "A*|B|C*|D|E*"}
+  d: {t: "Data files", c: disk, k: strip, cells: "A|B|C|D|E"}
+steps:
+- {t: "Three pages are dirty. The checkpoint starts and first puts a mark into the log: R. [[X|before flushing anything to disk]]", on: "w l", fl: "w>l", set: {l: {cells: "1+|2+|3+|R^|.|."}}}
+- {t: "It writes the dirty pages, one after the other, with breaks. [[W|checkpoint activity is throttled]]", on: "w m d", fl: "m>d", set: {m: {cells: "A+|B|C+|D|E*"}, d: {cells: "A+|B|C+|D|E"}}}
+- {t: "Work goes on in the meantime. Change 4 makes page B dirty. That one is left for the next checkpoint. [[X|must assume that their buffer changes are not included in the checkpoint]]", on: "l m", set: {l: {cells: "1+|2+|3+|R^|4+|."}, m: {cells: "A+|B*|C+|D|E*"}}}
+- {t: "The last page is written, then fsync confirms all files. [[Y|we can fsync them down to disk before completing the next checkpoint]]", on: "m d", fl: "m>d", set: {m: {cells: "A+|B*|C+|D|E+"}, d: {cells: "A+|B|C+|D|E+"}}}
+- {t: "Now the final record F goes into the log. It points back to R. After a crash, reading starts at R: change 4 is repeated, 1 to 3 are not needed. [[X|points back to the earlier XLOG_CHECKPOINT_REDO record]]", on: "w l", fl: "w>l", set: {l: {cells: "1~|2~|3~|R^|4+|F+"}}}
+
+@ control-file | The control file | Durability and recovery
+sum: **A tiny file, `global/pg_control`, tells the server at the start where to begin reading the log.** Without it PostgreSQL does not start. [[W|at the start of recovery, the server first reads pg_control and then the checkpoint record]] [[P|could not find the database system]] [[P|but could not open file]]
+src: W=d:wal H=s:catalog/pg_control.h X=s:access/transam/xlog.c R=d:ref/pg_resetwal C=d:ref/pg_controldata V=s:access/transam/xlogrecovery.c P=s:postmaster/postmaster.c G=s:bin/pg_controldata/pg_controldata.c A=s:replication/walreceiver.c
+rel: checkpoints, crash-recovery, checksums, wal, data-directory
+# plain
+A thick book is of little use after a fire alarm if nobody knows where the bookmark is. The control file is the bookmark: "the last complete checkpoint is at this address of the log". [[W|the checkpoint's position is saved in the file pg_control]]
+It also holds the state of the cluster, such as "running" or "properly shut down". If it says "running" at a start, the server knows: there was a crash. [[H|DB_IN_PRODUCTION]] [[H|DB_SHUTDOWNED]] [[V|database system was not properly shut down]]
+# ops
+- **Look at it** with `pg_controldata`. The command only reads. You see the state, the last checkpoint, the timeline and whether checksums are on. [[C|It also shows information about write-ahead logging and checkpoint processing]] [[G|Database cluster state:]] [[G|Latest checkpoint's TimeLineID:]] [[G|Data page checksum version:]]
+- **`pg_resetwal` is the last resort** if the log or this file is damaged. The server starts again, but the data may contradict itself. Afterwards: dump everything, create a new cluster, load it there. Better: restore a {backup}. [[R|It should be used only as a last resort, when the server will not start due to such corruption]] [[R|the database might contain inconsistent data due to partially-committed transactions]] [[R|You should immediately dump your data, run initdb, and restore.]]
+- **Every cluster has its own number,** the system identifier. A standby server only accepts log from the server with the same number. [[H|to ensure we match up xlog files with the installation that produced them]] [[A|database system identifier differs between the primary and standby]]
+```
+$ pg_controldata $PGDATA | grep -E 'state|REDO|TimeLine|checksum'
+```
+# dev
+- **The file is 8 kB, the content under 512 bytes.** A disk writes 512 bytes in one go. So the file cannot be torn in the middle. [[H|it's critical that pg_control updates be atomic writes]] [[H|the active data can't be more than one disk sector, which is 512 bytes on common hardware]] [[H|#define PG_CONTROL_FILE_SIZE 8192]]
+- **A checksum** over the content is checked at every reading. [[H|CRC of all above]] [[X|Now check the CRC]]
+- **A copy of the last checkpoint record** is in it as well. [[H|we keep a copy of the latest one in pg_control for possible disaster recovery]]
+- **`minRecoveryPoint`** matters for standby servers and restored backups: as long as this address is not reached, the data is not consistent. [[H|determine the minimum point we must recover up to before starting up]]
+- **The control file is written after the checkpoint record is on disk,** never before. [[W|After a checkpoint has been made and the WAL flushed, the checkpoint's position is saved in the file pg_control]]
+# scene
+rows: ["s", "c", "l"]
+nodes:
+  s: {t: "Server starts", k: actor}
+  c: {t: "global/pg_control", s: "in production, checkpoint at F", c: disk}
+  l: {t: "Log", k: strip, cells: "1|2|R|4|F|5|6"}
+steps:
+- {t: "At the start the server reads the control file. It says \"in production\". So the server was not shut down properly. [[V|database system was not properly shut down]]", on: "s c", fl: "s>c"}
+- {t: "The file names the last checkpoint record, F. [[W|first reads pg_control and then the checkpoint record]]", on: "c l", fl: "c>l", set: {l: {cells: "1|2|R|4|F^|5|6"}}}
+- {t: "F says where the checkpoint began: at R. From there on everything is read. [[W|scanning forward from the WAL location indicated in the checkpoint record]]", on: "l", set: {l: {cells: "1|2|R^|4^|F^|5^|6^"}}}
+
+@ crash-recovery | Restart after a crash | Durability and recovery
+sum: **After a crash the server reads the log from the last checkpoint and repeats every change that is missing in the files.** Afterwards every transaction is there whose commit had reached the disk. [[W|the crash recovery procedure looks at the latest checkpoint record to determine the point in the WAL (known as the redo record) from which it should start the REDO operation]] [[W|a transaction reported to be committed will be preserved, even in the event of a server crash immediately after]] [[W|any transactions that were not yet flushed to disk will not be reflected in that state]]
+src: W=d:wal V=s:access/transam/xlogrecovery.c A=r:access/transam X=s:access/transam/xlog.c P=s:postmaster/postmaster.c F=s:access/transam/xlogprefetcher.c G=d:config T=d:ref/create_table I=s:storage/file/reinit.c R=s:access/transam/xlogreader.c H=s:access/heap/heapam_visibility.c B=s:tcop/backend_startup.c O=s:tcop/postgres.c
+rel: wal, checkpoints, control-file, startup-shutdown, commit-log, torn-pages, hot-standby
+par: recovery_prefetch, checkpoint_timeout, max_wal_size, log_startup_progress_interval, restart_after_crash, recovery_init_sync_method
+# plain
+The shop was without electricity. The shopkeeper opens the notebook at the thick line and goes through it line by line. Is this purchase already in the customer's folder? Then go on. Is it missing? Then write it in. At the end the folders are exactly as they would have been. [[A|it has been, if the page LSN is >= the log entry's WAL location]]
+What about a transaction that was not finished? Its changes are repeated too. But its commit record is missing, so nobody will ever see its rows. {vacuum|Vacuum} removes them some day. [[A|the presumption after a crash would be that the transaction aborted]] [[H|If the inserting transaction aborted, then the tuple was never visible to any other transaction, so we can delete it immediately.]] [[H|it must have aborted or crashed]]
+During this time no one can connect. How long it takes depends on how much log there is since the last checkpoint. [[W|This allows faster after-crash recovery, since less work will need to be redone]] [[B|the database system is starting up]]
+# ops
+- **It happens by itself.** Read the server log: `database system was not properly shut down; automatic recovery in progress`, then `redo starts at …`, `redo done at …`. [[V|database system was not properly shut down]] [[V|redo starts at]] [[V|redo done at]]
+- **Be patient.** Do not kill the server because it "hangs". Every 10 seconds it reports how far it is. After a kill it starts again from the same checkpoint. [[G|a messages will be logged for syncing the data directory after it has been in progress for 10 seconds]] [[V|redo in progress, elapsed time: %ld.%02d s, current LSN: %X/%08X]] [[W|In the event of a crash, the crash recovery procedure looks at the latest checkpoint record to determine the point in the WAL]]
+- **Shorter recovery** costs more writing in daily work: lower `checkpoint_timeout` or `max_wal_size`. [[W|Reducing checkpoint_timeout and/or max_wal_size causes checkpoints to occur more often]]
+- **One crashed process is enough.** If one server process dies hard (kill -9, out of memory), the main process ends all others and starts a recovery. Memory that all share might be damaged. [[P|If a backend dies in an ugly way then we must signal all other backends to quickdie]] [[G|PostgreSQL will automatically reinitialize after a backend crash]] [[O|server process exited abnormally and possibly corrupted]]
+- **Unlogged tables are empty afterwards.** [[T|an unlogged table is automatically truncated after a crash or unclean shutdown]]
+# dev
+1. **Read {control-file|pg_control}**, find the checkpoint record and its start address. [[W|the server first reads pg_control and then the checkpoint record]]
+2. **Make sure that everything is on disk** that the dead server left in the memory of the operating system: fsync for the whole data directory. [[X|fsync the entire data directory]] [[G|PostgreSQL will recursively open and synchronize all files in the data directory before crash recovery begins]]
+3. **Empty the unlogged tables.** [[I|Reset unlogged relations from before the last restart]]
+4. **Repeat record by record.** A whole page in the record is simply copied. Otherwise the page is read, and the change is made only if the page's LSN is smaller. [[A|we implement replay by restoring that page copy instead of redoing the update]] [[A|A REDO routine uses the data and page references included in the WAL record to reconstruct the new state of the page]]
+5. **Find the end of the log.** It is where a record is no longer valid, for example because its checksum is wrong. [[R|invalid record length at]] [[R|incorrect resource manager data checksum in record at]]
+6. **Checkpoint at the end,** then open the doors. [[X|Emit checkpoint or end-of-recovery record in XLOG, if required]]
+- **Read ahead.** While one record is processed, the pages for the next ones are already being fetched. [[F|tries to minimize I/O stalls by looking ahead in the WAL]]
+- **Only one process does the work.** [[A|Only Startup process may modify data blocks during recovery]]
+# scene
+rows: ["s", "l", "d"]
+nodes:
+  s: {t: "Startup process", k: actor}
+  l: {t: "Log since the checkpoint", k: strip, cells: "A=5|B=2|commit 1|A=9"}
+  d: {t: "Pages in the files", c: disk, k: strip, cells: "A=5+|B=1+"}
+steps:
+- {t: "The server has crashed. Page A was written in time, page B was not. [[W|any changes that have not been applied to the data pages can be redone from the WAL records]]", on: "d"}
+- {t: "Record 1 changes page A to 5. The LSN on the page says: already in there. Go on. [[A|the page LSN is >= the log entry's WAL location]]", on: "s l d", fl: "l>d", set: {l: {cells: "A=5^|B=2|commit 1|A=9"}}}
+- {t: "Record 2 changes B to 2. It is missing, so it is repeated. [[A|reconstruct the new state of the page]]", on: "s l d", fl: "l>d", set: {l: {cells: "A=5|B=2^|commit 1|A=9"}, d: {cells: "A=5+|B=2*"}}}
+- {t: "Record 3: transaction 1 is committed. Its changes count from now on. [[W|a transaction reported to be committed will be preserved]]", on: "s l", set: {l: {cells: "A=5|B=2|commit 1^|A=9"}}}
+- {t: "Record 4 belongs to transaction 2. It is repeated too, as a new row version. But there is no commit for it, so nobody sees it. [[A|the presumption after a crash would be that the transaction aborted]]", on: "l d", fl: "l>d", set: {l: {cells: "A=5|B=2|commit 1|A=9^"}, d: {cells: "A=5+, 9~|B=2*"}}}
+
+@ unlogged-tables | Tables without a log | Durability and recovery
+sum: **An unlogged table is much faster to write, but it is empty after a crash.** It is meant for data that you can produce again. [[T|Data written to unlogged tables is not written to the write-ahead log]] [[T|an unlogged table is automatically truncated after a crash or unclean shutdown]]
+src: T=d:ref/create_table I=s:storage/file/reinit.c L=d:storage A=d:ref/alter_table X=s:access/transam/xlog.c P=d:perform W=d:wal R=d:protocol B=s:commands/tablecmds.c U=s:storage/buffer/bufmgr.c E=d:release-19 C=d:config
+rel: wal, crash-recovery, relation-files, local-memory, hot-standby, commit
+par: wal_level, wal_skip_threshold
+# plain
+Not every note deserves an entry in the notebook. A shopping list can go on a slip of paper. If it is lost, you write a new one. An unlogged table is such a slip of paper. [[T|which makes them considerably faster than ordinary tables]]
+Why must it be emptied after a crash? Without a log the server cannot know which pages are complete. Half a table would be worse than an empty one. So it starts clean. [[T|However, they are not crash-safe]] [[X|We're in recovery, so unlogged relations may be trashed and must be reset.]]
+# ops
+- **Good for** intermediate results, caches, the first step of an import. **Bad for** everything that you cannot get again. [[T|they are not crash-safe]]
+- **After a normal shutdown the data is still there.** A crash or an immediate shutdown empties the table. It is also empty after you restore a copy made with `pg_basebackup`. [[T|automatically truncated after a crash or unclean shutdown]] [[W|An immediate-mode shutdown is equivalent to a server crash, and will therefore cause loss of any unflushed asynchronous commits.]] [[R|Unlogged relations, except for the init fork which is required to recreate the (empty) unlogged relation on recovery.]]
+- **Not on standby servers.** After a switch to the standby the table is empty. [[T|The contents of an unlogged table are also not replicated to standby servers]]
+- **It can be changed later:** `ALTER TABLE t SET LOGGED`. For this the table is written completely new. [[A|This form changes the table from unlogged to logged or vice-versa]] [[B|We only need to rewrite the table if at least one column needs to be recomputed, or we are changing its persistence or access method.]]
+- **Difference to a temporary table:** a temporary table disappears at the end of the session and only this session sees it. [[T|Temporary tables are automatically dropped at the end of a session]] [[T|PostgreSQL instead requires each session to issue its own CREATE TEMPORARY TABLE command for each temporary table to be used.]]
+```sql
+CREATE UNLOGGED TABLE import_raw (line text);
+COPY import_raw FROM '/data/input.csv';
+```
+# dev
+- **An additional file** with the ending `_init` holds the empty state. The table has one, and so has each of its indexes. [[L|known as the initialization fork, which is stored in a fork with the suffix _init]] [[L|Each unlogged table, and each index on an unlogged table, has an initialization fork.]]
+- **After a crash** all other files of the table are deleted, and the `_init` file is copied to their place. [[I|we remove all forks of any relation with an "init" fork, except for the "init" fork itself]] [[I|we copy the "init" fork to the main fork]]
+- **A normal checkpoint leaves its pages alone.** They are written at shutdown, or with `CHECKPOINT (FLUSH_UNLOGGED)`, new in version 19. [[X|CHECKPOINT_FLUSH_UNLOGGED: also flush buffers of unlogged tables]] [[U|But at shutdown or end of recovery, we write all dirty buffers.]] [[E|Supported options are MODE and FLUSH_UNLOGGED.]]
+- **Something similar for normal tables:** with `wal_level = minimal`, a table that was created in the same transaction is filled without log. At COMMIT a small table (under 2 MB) is written to the log, a bigger one is confirmed with {fsync} instead. [[P|no WAL needs to be written, because in case of an error, the files containing the newly loaded data will be removed anyway]] [[P|COPY is fastest when used within the same transaction as an earlier CREATE TABLE or TRUNCATE command]] [[C|If the data is smaller than this setting, write it to the WAL log; otherwise, use an fsync of affected files.]] [[P|However, this consideration only applies when wal_level is minimal as all commands must write WAL otherwise.]]
+# scene
+rows: ["w", "a b"]
+nodes:
+  w: {t: "Crash", k: actor, s: ""}
+  a: {t: "Normal table", c: disk, k: strip, cells: "1+|2+|3*"}
+  b: {t: "Unlogged table", c: disk, k: strip, cells: "1+|2+|3*"}
+steps:
+- {t: "Two tables, each with two rows on disk and one only in memory. The normal table also has its rows in the log. [[T|Data written to unlogged tables is not written to the write-ahead log]]", on: "a b"}
+- {t: "The server crashes. What was only in memory is gone. [[T|crash]]", on: "w a b", fl: "w>a w>b", set: {a: {cells: "1+|2+|."}, b: {cells: "1+|2+|."}}}
+- {t: "Recovery repeats row 3 from the log. The unlogged table is replaced by its empty original. [[L|When an unlogged table must be reset to empty due to a crash, the initialization fork is copied over the main fork]]", on: "a b", set: {w: {t: "Recovery"}, a: {cells: "1+|2+|3+"}, b: {cells: ".|.|."}}}
+
+@ backup | Backup and going back in time | Durability and recovery
+sum: **A copy of the files plus the log since then brings back any moment.** Even the second before somebody deleted the wrong table. [[B|it is possible to restore the database to its state at any time since your base backup was taken]]
+src: B=d:backup G=d:config D=d:ref/pg_basebackup V=s:access/transam/xlogrecovery.c W=d:wal M=d:monitoring T=d:high-availability Y=d:ref/pg_verifybackup P=s:utils/misc/postgresql.conf.sample A=s:backup/basebackup.c X=s:access/transam/xlogbackup.c
+rel: wal, wal-segments, incremental-backup, crash-recovery, failover, file-cloning, streaming-replication
+par: archive_mode, archive_command, archive_library, archive_timeout, restore_command, recovery_target_time, recovery_target_action, wal_level
+# plain
+Two kinds of backup matter here: [[B|There are three fundamentally different approaches to backing up PostgreSQL data]]
+- **A dump** (`pg_dump`) writes down the content as SQL. It fits a newer version or another machine. But it only knows one moment, the one when it started. [[B|pg_dump's output can generally be re-loaded into newer versions of PostgreSQL]] [[B|represents a snapshot of the database at the time pg_dump began running]] [[B|The idea behind this dump method is to generate a file with SQL commands that, when fed back to the server, will recreate the database]]
+- **A copy of the files** (`pg_basebackup`) together with the archived log. It can go forward to any point in time after the end of the copy. [[B|we restore the file system backup and then replay from the backed-up WAL files to bring the system to a current state]] [[B|The stop point must be after the ending time of the base backup]]
+The second way sounds impossible at first. The server is working while the files are copied, so the first file is older than the last one. The copy does not fit together. But the log knows every change made in the meantime. Repeating the log repairs the copy, as after a crash. [[B|Any internal inconsistency in the backup will be corrected by log replay (this is not significantly different from what happens during crash recovery)]]
+# ops
+- **Switch on the archive:** `archive_mode = on` and a command that copies each finished log file to a safe place. The command must return 0 only if the copy really worked, and it must not overwrite anything. [[B|It is important that the archive command return zero exit status if and only if it succeeds]] [[B|should generally be designed to refuse to overwrite any pre-existing archive file]] [[B|To enable WAL archiving, set the wal_level configuration parameter to replica or higher, archive_mode to on, specify the shell command to use]]
+- **Watch the archive.** If the command keeps failing, `pg_wal` grows until the disk is full. Look at `pg_stat_archiver`. [[B|the pg_wal/ directory will contain large numbers of not-yet-archived segment files, which could eventually exceed available disk space]] [[M|Number of failed attempts for archiving WAL files]]
+- **Quiet servers** fill a log file slowly. `archive_timeout` makes the server close an unfinished file after a set time, so that it is archived too. It is off by default; about a minute is a reasonable value. [[B|archive_timeout settings of a minute or so are usually reasonable]] [[G|When this parameter is greater than zero, the server will switch to a new segment file whenever this amount of time has elapsed]] [[P|#archive_timeout = 0]]
+- **A replica is not a backup.** It repeats a wrong DELETE as faithfully as all other changes. [[T|Warm and hot standby servers can be kept current by reading a stream of write-ahead log (WAL) records]]
+- **Not in the log:** changes to configuration files. `pg_basebackup` copies those files only if they are in the data directory, and only as they are at that moment. Save them separately. [[B|it will not restore changes made to configuration files (that is, postgresql.conf, pg_hba.conf and pg_ident.conf)]] [[D|The backup will include all files in the data directory and tablespaces, including the configuration files]]
+- **Practise the way back.** A backup that was never restored is only a hope. `pg_verifybackup` checks the files against the list in the backup. [[Y|used to check the integrity of a database cluster backup]] [[Y|you should still perform test restores]]
+```ini
+# postgresql.conf of the restored copy
+restore_command = 'cp /mnt/archive/%f "%p"'
+recovery_target_time = '2026-12-30 14:59:00+01'
+# plus an empty file named recovery.signal in the data directory
+```
+# dev
+1. **Start of the backup.** A {checkpoints|checkpoint} is made. Its address is the start for the later replay. From now on whole pages go into the log, even with `full_page_writes = off`. [[B|each backup triggers a new checkpoint]] [[B|full_page_writes is effectively forced on during backup mode]] [[B|Online backups are always started at the beginning of a checkpoint.]]
+2. **Copy** the files while the server works. The order hardly matters, only `pg_control` comes last. The files in `pg_wal` are left out; the log is added separately. [[B|we do not need a file system snapshot capability, just tar or a similar archiving tool]] [[A|Skip pg_control here to back up it last]] [[B|You should, however, omit from the backup the files within the cluster's pg_wal/ subdirectory.]]
+3. **End.** The server notes the address in the log where the copy ended. All log written between start and end belongs to the backup. `backup_label` holds the start address. [[B|a file named backup_label in the root directory of the backup]] [[B|To make use of the backup, you will need to keep all the WAL segment files generated during and after the file system backup.]] [[X|START WAL LOCATION: %X/%08X (file %s)]]
+4. **Restore.** The file `recovery.signal` switches on this kind of recovery. The server starts at the address in `backup_label`, not at the one in {control-file|pg_control}: that file may have been copied later and would name a checkpoint that is too new. [[V|When a backup_label file is present, we want to roll forward from the checkpoint it identifies, rather than using pg_control]] [[V|if we rely on it as the start point, we will fail to restore a consistent database state]] [[B|create a file recovery.signal in the cluster data directory.]]
+5. **Go forward** with `restore_command`, file by file, up to the target time. Then the server stops and waits (`pause`), so that you can look. [[G|The default is pause, which means recovery will be paused]]
+- **Never delete `backup_label`** in a restored copy. Without it the server starts at the wrong place and the database is corrupt. [[V|unfortunately is a common cause of corruption]] [[V|Be careful: removing \"%s/backup_label\" will result in a corrupt cluster if restoring from a backup.]]
+- **After the target begins a new {failover|timeline},** so that old and new history do not mix. [[B|Whenever an archive recovery completes, a new timeline is created]]
+# scene
+rows: ["o", "f l", "r"]
+nodes:
+  o: {t: "Running server", s: "10:00", k: actor}
+  f: {t: "Copy of the files", c: disk, k: strip, cells: ".|.|."}
+  l: {t: "Archived log", c: disk, k: strip, cells: ".|.|.|."}
+  r: {t: "Restored server", c: idle, k: strip, cells: ".|.|."}
+steps:
+- {t: "At 10:00 the copy begins. While it runs, the server keeps working, and its log goes to the archive. [[B|continuous backup can be achieved simply by continuing to archive the WAL files]]", on: "o f l", fl: "o>f o>l", set: {f: {cells: "A|B|C"}, l: {cells: "10:00+|11:00+|.|."}}}
+- {t: "At 15:00 somebody deletes a table by mistake. The log contains that as well. [[W|WAL records describing the changes]]", on: "o l", fl: "o>l", set: {o: {s: "15:00, DROP TABLE"}, l: {cells: "10:00+|11:00+|14:59+|15:00~"}}}
+- {t: "On another machine the copy is unpacked. It is from the morning, and its files do not quite fit together. [[B|We do not need a perfectly consistent file system backup as the starting point]]", on: "f r", fl: "f>r", set: {r: {cells: "A*|B*|C*"}}}
+- {t: "Now the log is repeated, but only up to 14:59. The table is there again. [[B|We could stop the replay at any point and have a consistent snapshot of the database as it was at that time]]", on: "l r", fl: "l>r", set: {r: {cells: "A+|B+|C+"}}}
+
+@ incremental-backup | Saving only what has changed | Durability and recovery
+sum: **An incremental backup copies, from tables and indexes, only the blocks that have changed since an earlier backup.** The server knows them from short summaries of the log. [[B|contain only the blocks which have been changed since the earlier backup]] [[B|To figure out which blocks need to be backed up, the server uses WAL summaries]] [[B|In the resulting backup, non-relation files will be included in their entirety]]
+src: B=d:backup C=d:ref/pg_combinebackup G=d:config I=s:backup/basebackup_incremental.c D=d:ref/pg_basebackup W=s:postmaster/walsummarizer.c X=s:access/transam/xlog.c L=s:access/transam/xlogrecovery.c
+rel: backup, wal, file-cloning, checkpoints
+par: summarize_wal, wal_summary_keep_time
+# plain
+A full backup of a large database takes hours, although perhaps only two of a hundred blocks have changed since yesterday. It would be better to take only these two. [[B|Incremental backups typically only make sense for relatively large databases where a significant portion of the data does not change, or only changes slowly]]
+But who knows which ones? The {wal|log} does: every change is in it. A process of its own reads the log and writes short lists: "in this section, blocks 7 and 12 of file 16384 were changed". [[W|periodically emits a summary file which indicates which blocks in which relation forks were modified]] The next backup reads only these lists. [[B|The summaries present in this directory must cover all LSNs from the start LSN of the prior backup to the start LSN of the current backup]]
+To restore, you need the whole chain: the full backup and all incremental ones after it. [[B|it will be necessary to have not only the incremental backup itself but also all earlier backups that are required]]
+# ops
+- **Switch it on before the first backup:** `summarize_wal = on`. The lists are kept for 10 days. If the last backup is older, a new full one is needed. [[G|Enables the WAL summarizer process]] [[G|The default is 10 days]] [[B|If the required summary files are not present, an attempt to take an incremental backup will fail]]
+- **Take one:** `pg_basebackup --incremental=/backup/sun/backup_manifest -D /backup/mon`. [[B|You must supply, as an argument to --incremental, the backup manifest to an earlier backup from the same server]]
+- **Restore:** first put the chain together with `pg_combinebackup`, from old to new. An incremental backup alone cannot be started. [[C|Specify all of the required backups on the command line from oldest to newest]] [[C|used to reconstruct a synthetic full backup]] [[L|this is an incremental backup, not a data directory]]
+- **Keep track yourself.** PostgreSQL does not know which backups depend on each other. If one link of the chain is deleted, everything after it is useless. [[B|has no built-in mechanism to figure out which backups are still needed as a basis for restoring later incremental backups]] [[C|If you remove one or more of the previous backups upon which your incremental backup relies, you will not be able to restore it.]]
+- **For small databases** it is not worth the effort. [[B|For a small database, it's simpler to ignore the existence of incremental backups]]
+```
+pg_combinebackup /backup/sun /backup/mon /backup/tue -o /restore/data
+```
+# dev
+- **The lists** are in `pg_wal/summaries`. The process is called `walsummarizer`. [[B|inside the directory pg_wal/summaries]] [[W|Background process to perform WAL summarization]]
+- **Each list covers one section from checkpoint to checkpoint.** [[X|WAL summaries end when the next XLOG_CHECKPOINT_REDO or XLOG_CHECKPOINT_SHUTDOWN record is reached]]
+- **In memory** a list needs little more than one bit per block if many blocks of a table have changed. [[I|converging to little more than 1 bit per block for relation forks with large numbers of modified blocks]]
+- **Changed files are named `INCREMENTAL.…`** in the backup and contain a small header and the changed blocks. [[I|Three four byte quantities (magic number, truncation block length, block count) followed by block numbers.]] [[B|some relation files may be replaced by smaller incremental files which contain only the blocks which have been changed since the earlier backup]]
+- **Putting it together quickly:** on file systems that support it, such as XFS and Btrfs, `--clone` or `--copy-file-range` can share unchanged data instead of copying it. See {file-cloning}. [[C|Use efficient file cloning (also known as "reflinks" on some systems) instead of copying files]] [[C|On some file systems this gives results similar to --clone, sharing physical disk blocks, while on others it may still copy blocks]] [[C|If it is selected but not supported, the pg_combinebackup run will error.]]
+# scene
+rows: ["f", "s", "i", "r"]
+nodes:
+  f: {t: "Full backup, Sunday", c: disk, k: strip, cells: "A|B|C|D|E|F"}
+  s: {t: "List from the log", s: "nothing yet"}
+  i: {t: "Incremental, Monday", c: disk, k: strip, cells: ".|.|.|.|.|."}
+  r: {t: "Put together", c: idle, k: strip, cells: ".|.|.|.|.|."}
+steps:
+- {t: "On Sunday everything is copied. [[D|it makes an exact copy of the database cluster's files]]", on: "f"}
+- {t: "During Monday blocks B and E change. The summarizer reads the log and makes a note. [[B|the server uses WAL summaries]]", on: "s", set: {s: {s: "changed: B, E"}}}
+- {t: "The Monday backup takes only these two blocks. [[B|contain only the blocks which have been changed since the earlier backup]]", on: "s i", fl: "s>i", set: {i: {cells: ".|B2*|.|.|E2*|."}}}
+- {t: "To restore, pg_combinebackup takes the newest version of each block. [[C|pg_combinebackup is used to reconstruct a synthetic full backup from an incremental backup and the earlier backups upon which it depends]]", on: "f i r", fl: "f>r i>r", set: {r: {cells: "A+|B2+|C+|D+|E2+|F+"}}}

@@ -1,0 +1,299 @@
+@ index-types | Which index for what | Indexes
+sum: **An index is an extra structure beside the table that leads quickly from a value to the rows with it.** PostgreSQL has six kinds. In most cases the right one is the first: B-tree. [[I|B-tree, Hash, GiST, SP-GiST, GIN, BRIN, and the extension bloom]] [[I|the CREATE INDEX command creates B-tree indexes, which fit the most common situations]] [[I|each index is stored separately from the table's main data area]] [[B|Data types having a linear sort order can have operator classes that store the minimum and maximum value within each block range]]
+src: I=d:indices G=d:gin B=d:brin X=d:bloom M=d:monitoring J=d:json R=d:rangetypes S=d:storage T=d:btree
+rel: btree, gin, gist, brin, hash-index, index-only-scans, scans, hot-updates
+par: enable_indexscan
+# plain
+In a cookbook you find a recipe through the index at the back. Nobody reads the whole book. But a new recipe then also needs an entry there. That is the price: an index makes the queries that fit it faster, but it makes writing slower. [[I|flip to the appropriate page(s), rather than having to read the entire book to find the material of interest]] [[I|This adds overhead to data manipulation operations]] [[I|Therefore indexes that are seldom or never used in queries should be removed.]]
+Different questions need different indexes: [[I|Each index type uses a different algorithm that is best suited to different types of indexable clauses]]
+- **{btree|B-tree}:** like a telephone book. Good for "equal to", "between", "starts with" and for sorting. [[I|B-trees can handle equality and range queries on data that can be sorted into some ordering]] [[I|The optimizer can also use a B-tree index for queries involving the pattern matching operators LIKE and ~ if the pattern is a constant]] [[I|B-tree indexes can also be used to retrieve data in sorted order.]]
+- **{gin|GIN}:** like the index of a book: word, then all pages with this word. Good for texts, arrays and JSON. [[I|GIN indexes are "inverted indexes" which are appropriate for data values that contain multiple component values, such as arrays]] [[G|the items could be documents, and the queries could be searches for documents containing specific words.]] [[J|GIN indexes can be used to efficiently search for keys or key/value pairs occurring within a large number of jsonb documents (datums).]]
+- **{gist|GiST and SP-GiST}:** like a map with larger and smaller squares. Good for places, areas and time ranges. [[I|GiST operator classes for several two-dimensional geometric data types]] [[R|GiST and SP-GiST indexes can be created for table columns of range types.]]
+- **{brin|BRIN}:** like the label on a drawer: "January to March". Tiny, for very large tables in natural order. [[B|designed for handling very large tables in which certain columns have some natural correlation with their physical location within the table]]
+- **{hash-index|Hash}:** like a cloakroom ticket. Only for "equal to". [[I|such indexes can only handle simple equality comparisons]]
+# ops
+- **Order of columns matters.** An index on `(country, city)` helps for "country" and for "country and city". For "city" alone it helps only if there are few countries. [[I|A multicolumn B-tree index can be used with query conditions that involve any subset of the index's columns, but the index is most efficient when there are constraints on the leading (leftmost) columns]] [[I|If there are many distinct x values, then the entire index will have to be scanned]] [[I|This approach is generally only taken when there are so few distinct x values that the planner expects the scan to skip]]
+- **Index only a part:** `CREATE INDEX … WHERE status = 'open'`. If only 1% of the orders are open, the index is a hundredth of the size. [[I|A partial index is an index built over a subset of a table]]
+- **Index a calculation:** `CREATE INDEX … (lower(email))`. [[I|can be a function or scalar expression computed from one or more columns of the table]]
+- **Remove unused ones.** Look at `idx_scan` in `pg_stat_user_indexes`. Look on the standby servers as well: each one counts for itself. [[I|indexes that are seldom or never used in queries should be removed]] [[M|Number of index scans initiated on this index]] [[M|When a server, including a physical replica, shuts down cleanly, a permanent copy of the statistics data is stored in the pg_stat subdirectory]]
+```sql
+SELECT relname, indexrelname, idx_scan, pg_size_pretty(pg_relation_size(indexrelid))
+FROM pg_stat_user_indexes ORDER BY idx_scan, pg_relation_size(indexrelid) DESC;
+```
+# dev
+- **All indexes are secondary.** The table itself is in no order. An index entry contains the value and the place of the row, page and position. [[I|All indexes in PostgreSQL are secondary indexes, meaning that each index is stored separately from the table's main data area]]
+- **Indexes know nothing about visibility.** Their entries may also lead to old versions of a row. Whether you may see one is written in the table. See {mvcc}. [[I|Visibility information is not stored in index entries, only in heap entries]] [[S|New index entries are not needed to represent updated rows]] [[T|B-Tree indexes are not directly aware that under MVCC, there might be multiple extant versions of the same logical table row]]
+- **"Operator classes" tell an index what it can do.** That is how the same kind of index serves numbers, texts and places. [[I|The operator class identifies the operators to be used by the index for that column]]
+- **Extensions can bring their own kinds.** One comes with PostgreSQL: `bloom`, for tables with many columns that are searched in any combination. [[X|provides an index access method based on Bloom filters]] [[X|many attributes and queries test arbitrary combinations of them]]
+# scene
+rows: ["q", "b", "t"]
+nodes:
+  q: {t: "Question", k: actor, s: ""}
+  b: {t: "Index", s: ""}
+  t: {t: "How it is arranged", k: strip, cells: ".|.|.|."}
+steps:
+- {t: "\"Customer 42\" or \"between 40 and 50\": B-tree, everything sorted. [[I|equality and range queries]]", on: "q b t", fl: "q>b", set: {q: {s: "id = 42"}, b: {s: "B-tree"}, t: {cells: "40|41|42^|43"}}}
+- {t: "\"Texts with the word apple\": GIN, for each word a list of rows. [[G|a posting list is a set of row IDs in which the key occurs]]", on: "q b t", fl: "q>b", set: {q: {s: "contains apple"}, b: {s: "GIN"}, t: {cells: "apple: 3, 8^|bread: 1|cake: 3|date: 5"}}}
+- {t: "\"Which shops are in this area?\": GiST, squares within squares. [[I|GiST indexes are not a single kind of index, but rather an infrastructure]]", on: "q b t", fl: "q>b", set: {q: {s: "inside this area"}, b: {s: "GiST"}, t: {cells: "north-west|north-east^|south-west|south-east"}}}
+- {t: "\"Measurements of March\" in a table with a billion rows: BRIN, only smallest and largest value for each group of pages. [[B|store the minimum and maximum value within each block range]]", on: "q b t", fl: "q>b", set: {q: {s: "day in March"}, b: {s: "BRIN"}, t: {cells: "Jan-Feb|Feb-Mar^|Mar-Apr^|Apr-May"}}}
+
+@ btree | The B-tree | Indexes
+sum: **A B-tree is a tree of pages in sorted order. From the root to any value it is only a few steps, even in a very large table.** [[B|multi-level tree structures, where each level of the tree can be used as a doubly-linked list of pages]] [[I|it might only have to walk a few levels deep into a search tree]] [[I|it might only have to walk a few levels deep into a search tree.]]
+src: B=d:btree R=r:access/nbtree I=d:indices N=s:access/nbtree/nbtinsert.c U=d:func/func-uuid S=s:access/nbtree/nbtsort.c E=s:utils/adt/selfuncs.c T=s:access/nbtree/nbtsplitloc.c O=d:config L=s:access/nbtree/nbtutils.c
+rel: index-types, btree-cleanup, page-layout, index-only-scans, index-builds, wal, hot-updates
+par: fillfactor (index)
+# plain
+A department store with many floors. At the entrance there is a sign: "A to F left, G to N straight on". There you find the next sign, with a finer division. After three signs you stand in front of the right shelf. [[B|Each internal page contains tuples that point to the next level down in the tree]]
+The signs are few, the shelves are many. More than 99 of 100 pages are shelves ("leaf pages"). This is why the signs are usually in memory, and one search often costs only one or two disk reads. [[B|Typically, over 99% of all pages are leaf pages]] [[E|In practice access to upper index levels is often nearly free because those tend to stay in cache under load]]
+Each shelf knows its neighbours. Whoever looks for "everything from K to M" finds K and then simply walks along the shelves. [[B|each level of the tree can be used as a doubly-linked list of pages]]
+If a shelf is full, it is **split**: a part of the things, often half, goes to a new shelf, and the sign above gets one more line. [[B|moving a portion of the items to a new page]] [[B|Page splits must also insert a new downlink to the new page in the parent page]] [[T|If the page is the rightmost page on its level, we instead try to arrange to leave the left split page fillfactor% full.]]
+# ops
+- **Random keys are expensive.** With `gen_random_uuid()` almost every new row goes to a different leaf page. For good speed they all must be in memory, and after every checkpoint the first change to each page puts the whole page into the log. Version 7 UUIDs (`uuidv7()`) begin with the time and land near the right end. [[U|Generates a version 7 (time-ordered) UUID]] [[U|Generates a version 4 (random) UUID]] [[N|avoids most of the work of searching the tree repeatedly when a single backend inserts successive new tuples on the rightmost leaf page]] [[O|writes the entire content of each disk page to WAL during the first modification of that page after a checkpoint.]] [[R|We optimize for a common case of insertion of increasing index key values by caching the last page]]
+- **Text with `LIKE 'abc%'`** needs the C collation or an index with `text_pattern_ops`. `LIKE '%abc'` cannot use a B-tree at all. [[I|but not col LIKE '%bar']] [[I|if your database does not use the C locale you will need to create the index with a special operator class to support indexing of pattern-matching queries]] [[I|The operator classes text_pattern_ops, varchar_pattern_ops, and bpchar_pattern_ops support B-tree indexes on the types text, varchar, and char respectively.]]
+- **Large values do not fit.** An entry may take at most about a third of a page, 2.7 kB. For a long text, index a hash of it. [[B|an index entry cannot exceed approximately one-third of a page]] [[L|Consider a function index of an MD5 hash of the value]] [[L|Values larger than 1/3 of a buffer page cannot be indexed.]]
+- **Leading column missing?** With few different values in the first column, PostgreSQL can jump from value to value ("skip scan"). [[I|given an index on (x, y), and a query condition WHERE y = 7700, a B-tree index scan might be able to apply the skip scan optimization]] [[I|This approach is generally only taken when there are so few distinct x values that the planner expects the scan to skip]]
+# dev
+- **No lock for the whole tree.** Each page has a pointer to its right neighbour and a "high key", the largest value that may be on it. [[R|adds a right-link pointer to each page, to the page's right sibling]] [[R|which is an upper bound on the keys that are allowed on that page]]
+- **What is that good for?** Suppose you read on the sign "page 7". Before you get there, somebody splits page 7, and your value now lies on the new page. You notice it because your value is greater than the high key. Then you go one page to the right. [[R|If the search key is greater than the high key, the page must've been split concurrently, and you must follow the right-link]]
+- **The idea** is from a paper by Lehman and Yao. Reading needs no lock on the page above. [[R|This directory contains a correct implementation of Lehman and Yao's high-concurrency B-tree management algorithm]] [[R|allows the tree to be searched without holding any read locks (except to keep a single page from being modified while reading it)]]
+- **Same values** are sorted by the place of the row. So each entry has exactly one right position. [[R|satisfied by treating heap TID as a tiebreaker attribute]]
+- **Pages are not filled up completely** when an index is built: leaf pages to 90%, the pages above to 70%. [[S|We choose to pack leaf pages to the user-controllable fill factor (default 90%) while upper pages are always packed to 70%]]
+- **A tree becomes higher at the top.** If the root is split, a new root comes above it. [[B|creating a new root page that is one level above the original root page]]
+# scene
+rows: ["r", "a b", "l1 l2 l3 l4"]
+nodes:
+  r: {t: "Root", k: strip, cells: "to 50|to 99"}
+  a: {t: "Sign", k: strip, cells: "to 25|to 50"}
+  b: {t: "Sign", k: strip, cells: "to 75|to 99"}
+  l1: {t: "Leaf 1", k: strip, cells: "5|12|20"}
+  l2: {t: "Leaf 2", k: strip, cells: "31|42|50"}
+  l3: {t: "Leaf 3", k: strip, cells: "60|75"}
+  l4: {t: "New leaf", k: strip, cells: ".|.", c: ghost}
+steps:
+- {t: "Search for 42. The root says: up to 50, go left. [[B|point to the next level down in the tree]]", on: "r a", fl: "r>a", set: {r: {cells: "to 50^|to 99"}}}
+- {t: "The next sign: up to 50, that is leaf 2. There is 42 with the address of its row. Three pages for one value. [[B|Each leaf page contains tuples that point to table rows]]", on: "a l2", fl: "a>l2", set: {a: {cells: "to 25|to 50^"}, l2: {cells: "31|42^|50"}}}
+- {t: "Now 45 is inserted. It belongs on leaf 2, but leaf 2 is full. [[B|when an existing leaf page cannot fit an incoming tuple]]", on: "l2", set: {r: {cells: "to 50|to 99"}, a: {cells: "to 25|to 50"}, l2: {cells: "31|42|50|45?*"}}}
+- {t: "It is split. Half goes to a new page. [[B|moving a portion of the items to a new page]] [[T|The main goal here is to equalize the free space that will be on each split page]]", on: "l2 l4", fl: "l2>l4", set: {l2: {cells: "31*|42*"}, l4: {t: "New leaf", cells: "45*|50*", c: dirty}}}
+- {t: "The sign above gets one more line. Even without it nobody would get lost: leaf 2 points to its new neighbour. [[B|insert a new downlink to the new page in the parent page]]", on: "a l2 l4", fl: "a>l2 a>l4", set: {a: {cells: "to 25|to 42*|to 50*"}}}
+
+@ btree-cleanup | How a B-tree stays small | Indexes
+sum: **Before a B-tree page is split, PostgreSQL first tries to throw away entries of dead row versions and to combine equal values.** That is why some indexes do not grow at all, although rows are changed all the time. [[B|simple index deletion takes place at the point that a page split is anticipated as a way of avoiding the split]] [[B|merging groups of duplicate tuples together]] [[B|It's quite possible that the on-disk size of certain indexes will never increase by even one single page/block despite constant version churn from UPDATEs.]]
+src: B=d:btree R=r:access/nbtree M=d:maintenance X=d:ref/reindex N=s:access/nbtree/nbtinsert.c
+rel: btree, hot-updates, vacuum, index-builds, mvcc
+par: deduplicate_items (index), fillfactor (index)
+# plain
+A wardrobe is full. Before buying a second one, you look through it: which things are broken? And do five identical white shirts really need five hangers? Only if that does not help, a new one is bought. [[B|it's possible that certain implementation-level heuristics will fail to identify and delete even one garbage index tuple (in which case a page split or deduplication pass resolves the issue of an incoming new tuple not fitting on a leaf page)]]
+There are three methods. The first one is always tried first, then usually one of the other two: [[R|to avoid (or at least delay) page splits]] [[N|There are three operations performed here: simple index deletion, bottom-up index deletion, and deduplication.]] [[N|We always consider simple deletion first.]] [[N|We usually pick only one alternative "complex" operation when simple deletion alone won't prevent a page split.]]
+- **Remove what a search has already marked as dead.** A search that comes to a dead row leaves a mark on the entry. [[B|when recent index scans set the LP_DEAD bits of affected items in passing]]
+- **Look for old versions of the same row.** If a row was changed five times, there are five entries. Usually four of them can go. [[B|incrementally delete version churn index tuples by performing bottom-up index deletion passes]]
+- **Combine equal values.** "Vienna" with 100 rows is stored once with a list of 100 places. [[B|This is followed by a sorted array of TIDs that point to rows in the table]]
+# ops
+- **All of this happens by itself.** There is nothing to switch on. [[B|Deduplication is enabled by default]]
+- **One long transaction spoils it.** As long as somebody might still see the old versions, their entries must stay. [[B|known to be safe to delete]] [[B|especially in cases where a long-running transaction holds a snapshot that blocks garbage collection.]]
+- **An index that was filled and then half emptied** does not shrink by itself. Pages that are nearly empty stay. `REINDEX INDEX CONCURRENTLY` helps. [[M|if all but a few index keys on a page have been deleted, the page remains allocated]] [[X|An index has become "bloated", that is it contains many empty or nearly-empty pages]]
+# dev
+- **The first method** starts from the entries with the mark `LP_DEAD`. On the way it also checks other entries that point to the same pages of the table. [[B|Simple deletion is opportunistic in the sense that it can only take place when recent index scans set the LP_DEAD bits]] [[R|opportunistic checking of "extra" nearby index tuples (tuples that are not LP_DEAD-set) when they happen to be very cheap to check in passing]] [[N|We'll usually manage to delete a few extra items that are not marked LP_DEAD in passing.]]
+- **The second method ("bottom-up")** starts when an UPDATE changes other columns, but this index gets a new entry anyway. It visits only a few pages of the table, the ones where most can probably be gained. [[B|This only happens with indexes that are not logically modified by UPDATE statements]] [[R|the tableam will give up before accessing all table blocks]]
+- **The third method** also works in unique indexes: there it combines versions of the same row and buys time until they can be deleted. [[B|It is sometimes possible for unique indexes (as well as unique constraints) to use deduplication]]
+- **It does not work** for types where equal values may look different, such as `numeric` (1.0 and 1.00) or `jsonb`. [[B|numeric cannot use deduplication]] [[B|jsonb cannot use deduplication]]
+- **Empty pages** are taken out of the tree by {vacuum}, but only later used again, because a search might still be on its way there. [[R|A deleted page cannot be recycled immediately, since there may be other processes waiting to reference it]]
+# scene
+rows: ["u", "p", "n"]
+nodes:
+  u: {t: "UPDATE of another column", k: actor, s: ""}
+  p: {t: "One leaf page, room for 6", k: strip, cells: "7 v1|7 v2|8 v1|9 v1|9 v2|9 v3"}
+  n: {t: "Pages in the index", s: "1"}
+steps:
+- {t: "Rows 7 and 9 were changed several times. Each version has an entry. The page is full. [[B|each tuple is an independent object that needs its own index entry]]", on: "p"}
+- {t: "Row 9 is changed again. A seventh entry should go here. A split would be needed. [[B|This only happens with indexes that are not logically modified by UPDATE statements]]", on: "u p", fl: "u>p", set: {u: {s: "9 v4"}}}
+- {t: "First PostgreSQL looks into the table: which versions are really still needed? [[B|targets suspected garbage tuples in a single leaf page]]", on: "p", set: {p: {cells: "7 v1~|7 v2|8 v1|9 v1~|9 v2~|9 v3"}}}
+- {t: "Three entries go, the new one fits. The index still has one page. [[B|A page split will usually be avoided]]", on: "p n", set: {u: {s: ""}, p: {cells: "7 v2|8 v1|9 v3|9 v4*|.|."}}}
+
+@ gin | GIN: for texts, lists and JSON | Indexes
+sum: **GIN takes each value apart and keeps for every part a list of rows.** So "all documents with the word PostgreSQL" is found at once. [[G|A GIN index stores a set of (key, posting list) pairs, where a posting list is a set of row IDs in which the key occurs]]
+src: G=d:gin I=d:indices R=r:access/gin T=d:pgtrgm J=d:json F=d:textsearch C=d:config N=d:indexam
+rel: index-types, btree, vacuum, autovacuum, toast
+par: gin_pending_list_limit, gin_fuzzy_search_limit, fastupdate (index), work_mem
+# plain
+The index at the end of a textbook: "Checkpoint: pages 12, 48, 103". GIN is built the same way. For a query with two words, both lists are taken and compared: what is in both? [[G|the same row ID can appear in multiple posting lists, since an item can contain more than one key]]
+Writing is the difficult part. A text with 500 different words means 500 places in the index. That is why new entries first go on a slip of paper, unsorted. Later all slips are put in order in one go. [[G|inserting or updating one heap row can cause many inserts into the index]] [[G|postponing much of this work by inserting new tuples into a temporary, unsorted list of pending entries]]
+# ops
+- **Typical uses:** full text (`tsvector`), arrays, `jsonb`, and with the extension `pg_trgm` also `LIKE '%part%'`. [[F|GIN indexes are the preferred text search index type]] [[J|GIN indexes can be used to efficiently search for keys or key/value pairs occurring within a large number of jsonb documents]] [[T|The pg_trgm module provides]] [[T|These index types support the above-described similarity operators, and additionally support trigram-based index searches for LIKE, ILIKE]] [[I|the standard distribution of PostgreSQL includes a GIN operator class for arrays]]
+- **For `jsonb`** the variant `jsonb_path_ops` is smaller and usually faster. It supports `@>`, `@?` and `@@`, but not the search for a key with `?`. [[J|a jsonb_path_ops index is usually much smaller than a jsonb_ops index over the same data]] [[J|does not support the key-exists operators, but it does support @>, @? and @@.]] [[J|Therefore search operations typically perform better than with the default operator class.]]
+- **Occasional very slow INSERTs?** The slip was full (4 MB), and this INSERT had to put everything in order. Remedy: more frequent {autovacuum}, or `fastupdate = off`. [[G|an update that causes the pending list to become "too large" will incur an immediate cleanup cycle and thus be much slower than other updates]] [[C|The default is four megabytes (4MB)]] [[G|use of pending entries can be disabled by turning off the fastupdate storage parameter]]
+- **Slow searches** can have the same cause: the slip is read completely with each search. [[G|a large list of pending entries will slow searches significantly]]
+- **Large import:** drop the index first and create it again afterwards. [[G|for bulk insertions into a table it is advisable to drop the GIN index and recreate it after finishing bulk insertion]]
+# dev
+- **A B-tree of keys.** For each key there is a list of rows. If it is short, it is right there. If it is long, it gets a tree of its own. [[R|A Gin index consists of a B-tree index constructed over key values]] [[R|If a posting list is too large to store in-line in a key entry, a posting tree is created]]
+- **The lists are packed.** Only the difference to the previous row is stored, and small numbers take fewer bytes. [[R|use so-called varbyte encoding to compress them]] [[R|Instead of storing the block and offset number of each item pointer separately, we store the difference from the previous item.]] [[R|Varbyte encoding is a method to encode integers, allowing smaller numbers to take less space at the cost of larger numbers.]]
+- **It cannot deliver the value itself.** An {index-only-scans|index-only scan} is not possible. [[I|GIN indexes cannot support index-only scans because each index entry typically holds only part of the original data value]]
+- **Result only as a bitmap.** Therefore no sorted output and, with `LIMIT 1`, still the whole list. [[N|the tuples are returned in a bitmap which doesn't have any specific ordering]] [[N|First of all, amgetbitmap returns all tuples at once]]
+# scene
+rows: ["d", "p", "k"]
+nodes:
+  d: {t: "New row 9", s: "\"red apple\"", k: actor}
+  p: {t: "Slip (pending list)", s: "empty"}
+  k: {t: "Main index", k: strip, cells: "apple: 3,8|cake: 3|red: 5"}
+steps:
+- {t: "The text is taken apart into its words. They go onto the slip, unsorted. That is quick. [[G|inserting new tuples into a temporary, unsorted list of pending entries]]", on: "d p", fl: "d>p", set: {p: {s: "red: 9, apple: 9", c: dirty}}}
+- {t: "A search for \"apple\" now looks in both places. [[G|searches must scan the list of pending entries in addition to searching the regular index]]", on: "p k", set: {k: {cells: "apple: 3,8^|cake: 3|red: 5"}}}
+- {t: "Vacuum, or a full slip, moves everything to the main index in one go. [[G|the entries are moved to the main GIN data structure using the same bulk insert techniques used during initial index creation]]", on: "p k", fl: "p>k", set: {p: {s: "empty", c: idle}, k: {cells: "apple: 3,8,9*|cake: 3|red: 5,9*"}}}
+
+@ gist | GiST and SP-GiST: for places and ranges | Indexes
+sum: **GiST groups things that lie close to each other and draws a box around each group.** A search skips every box that cannot contain a match. [[G|a balanced, tree-structured access method, that acts as a base template in which to implement arbitrary indexing schemes]] [[X|if a GiST index stores only bounding boxes for geometric objects, then it cannot exactly satisfy a WHERE condition]] [[S|returns the minimal bounding box that encloses all the entries in entryvec]] [[G|for an internal tree node this determines whether it is necessary to scan the subtree of the index represented by the tree node]]
+src: G=d:gist E=d:perform P=d:spgist I=d:indices R=r:access/gist T=d:rangetypes X=d:xindex S=s:access/gist/gistproc.c
+rel: index-types, btree, brin, index-only-scans
+par: buffering (index), fillfactor (index)
+# plain
+On a map of Austria there are ten thousand restaurants. You look for the ones within 500 metres. A telephone book does not help here: places cannot be put in one row from A to Z. GiST draws a frame around each group of neighbours, and larger frames around several small ones. Your search circle touches only two or three frames. All others are left out with one look. [[I|GiST indexes are also capable of optimizing "nearest-neighbor" searches]] [[G|could the predicate "indexed_column indexable_operator q" be true for any row represented by the index entry?]]
+Frames may overlap. Then a search must look into both. The better the frames are drawn, the fewer detours there are. [[G|efficiency (size and speed) of the index will depend on the penalty and picksplit methods]] [[S|different ways to split the intervals into two groups are considered, trying to minimize the overlap of the groups]]
+**SP-GiST** divides the area without overlap, into four quarters for example, and each quarter again into four. Where many things lie, the division is finer. [[P|they repeatedly divide the search space into partitions that need not be of equal size]] [[P|non-balanced data structures, such as quad-trees, k-d trees, and radix trees (tries)]] [[P|A quad-tree inner tuple would then also contain four nodes corresponding to the quadrants around this central point.]]
+# ops
+- **The ten nearest:** `ORDER BY place <-> point '(48.2,16.4)' LIMIT 10` works directly with the index. [[I|ORDER BY location <-> point '(101,456)' LIMIT 10]]
+- **No double booking.** With an exclusion constraint the database itself makes sure that two bookings of a room do not overlap: `EXCLUDE USING gist (room WITH =, during WITH &&)`. [[T|EXCLUDE USING GIST (room WITH =, during WITH &&)]] For `room WITH =` the extension `btree_gist` is needed. [[T|after btree_gist is installed, the following constraint will reject overlapping ranges only if the meeting room numbers are equal]]
+- **Rows may be rechecked.** If the index stores only a box, for example for a polygon, the box says "maybe", and the exact comparison is made with the row. Rows that fail are counted in the line `Rows Removed by Index Recheck` in {explain}. [[E|Rows Removed by Index Recheck]] [[G|If recheck = false then the index has tested the predicate condition exactly, whereas if recheck = true the row is only a candidate match.]] [[E|it actually returns the rows with polygons that overlap the target, and then we have to do the exact containment test on those rows]]
+# dev
+- **A few functions make an index.** A new data type must answer five questions: can there be a match in this box? What is the common box of several things? How much would a box have to grow? How is a full page divided? Are two boxes equal? The rest, including locking and the log, is done by GiST. [[G|Correctness of the index is ensured by proper implementation of the same, consistent and union methods, while efficiency (size and speed) of the index will depend on the penalty and picksplit methods]] [[G|There are five methods that an index operator class for GiST must provide, and seven that are optional.]] [[G|The GiST layer itself takes care of concurrency, logging and searching the tree structure.]]
+- **Inserting** goes down to where the box has to grow least. [[G|Items will be inserted down the path of least penalty in the tree]]
+- **The order of building:** if the type can be sorted sensibly, everything is sorted first and packed into pages. That is much quicker. [[G|The optional eleventh method sortsupport is used to speed up building a GiST index]] [[R|Sort all input tuples, pack them into GiST leaf pages in the sorted order, and create downlinks and internal pages as we go.]]
+# scene
+rows: ["q", "r", "a b c"]
+nodes:
+  q: {t: "Search", s: "near the station", k: actor}
+  r: {t: "Large boxes", k: strip, cells: "north|centre|south"}
+  a: {t: "North", s: "4,000 places"}
+  b: {t: "Centre", k: strip, cells: "p1|p2|p3|p4"}
+  c: {t: "South", s: "3,000 places"}
+steps:
+- {t: "The search looks at the large boxes: which of them touches my circle? [[G|this function determines whether the index entry is]]", on: "q r", fl: "q>r", set: {r: {cells: "north|centre^|south"}}}
+- {t: "Only the centre. 7,000 places are skipped without looking at them. [[G|could the predicate \"indexed_column indexable_operator q\" be true for any row represented by the index entry?]]", on: "r b", fl: "r>b", set: {a: {c: ghost}, c: {c: ghost}}}
+- {t: "In the box the exact distance is calculated for each place. p2 and p3 are near enough. [[G|if recheck = true the row is only a candidate match]]", on: "b", set: {b: {cells: "p1|p2^|p3^|p4"}}}
+
+@ brin | BRIN: a tiny index for huge tables | Indexes
+sum: **BRIN remembers only the smallest and the largest value for every 128 pages.** That makes the index very small. It works well if the rows are stored in order, for example by time. [[B|A block range is a group of pages that are physically adjacent in the table; for each block range, some summary info is stored by the index]] [[B|The minmax operator classes store the minimum and the maximum values appearing in the indexed column within the range.]] [[B|Because a BRIN index is very small, scanning the index adds little overhead compared to a sequential scan]]
+src: B=d:brin R=r:access/brin H=r:access/heap/README.HOT V=d:system-views
+rel: index-types, scans, vacuum, hot-updates, partitioning, statistics
+par: pages_per_range (index), autosummarize (index)
+# plain
+An archive with a thousand boxes. On each box is written: "letters from 3 to 9 March". Whoever looks for 5 March reads the thousand labels, opens the one or two boxes that fit, and looks through them. [[B|scanning the index adds little overhead compared to a sequential scan, but may avoid scanning large parts of the table that are known not to contain matching tuples]]
+This works only as long as the letters were put in one after the other. If somebody throws in letters at random, every label says "January to December", and nothing can be skipped. [[B|certain columns have some natural correlation with their physical location within the table]]
+# ops
+- **Ideal for** log data and measurements that are only added, with a time column. [[B|most of the time the entries for earlier orders will appear earlier in the table as well]]
+- **Is it in order?** `correlation` in `pg_stats` should be near 1 or -1. [[V|Statistical correlation between physical row ordering and logical ordering of the column values]]
+- **New pages have no label at first.** Vacuum writes it, or `autosummarize = on`. [[B|those tuples remain unsummarized until a summarization run is invoked later]] [[B|if the index's autosummarize parameter is enabled, which it isn't by default]] [[B|If the table is vacuumed, either manually or by autovacuum, all existing unsummarized page ranges are summarized.]]
+- **One outlier spoils a whole range.** The "minmax-multi" variants, for example `timestamptz_minmax_multi_ops`, store several intervals and cope better. [[B|The minmax-multi operator classes store multiple minimum and maximum values]] [[B|timestamptz_minmax_multi_ops]]
+- **Deleting does not narrow the labels.** With `brin_desummarize_range` and `brin_summarize_new_values` they are written anew. [[B|useful when the index tuple is no longer a very good representation because the existing values have changed]] [[R|It might be that some summary values can be tightened if heap tuples have been deleted; but this would represent an optimization opportunity only]] [[R|This is not currently implemented.]]
+```sql
+CREATE INDEX ON measurements USING brin (measured_at) WITH (pages_per_range = 64);
+```
+# dev
+- **It always gives a bitmap of whole ranges.** Each row in them is checked again. [[B|will return all tuples in all pages within each range if the summary info stored by the index is consistent with the query conditions]] [[B|discarding those that do not match the query conditions]]
+- **Where is the label of range 17?** A small map at the beginning of the index has one place for each range. [[R|we have an internal structure we call the range map, or "revmap" for short]] [[R|The revmap is stored in the first few blocks of the index main fork, immediately following the metapage.]] [[R|This stores one TID per page range, which is the address of the index tuple summarizing that range.]]
+- **It does not disturb {hot-updates|HOT updates}.** Because it does not point to single rows. [[H|Summarizing indexes (such as BRIN) are assumed to have no references to individual tuples]]
+- **Other summaries:** a common box for areas, a Bloom filter for "equal to". [[B|The inclusion operator classes store a value which includes the values in the indexed column within the range]] [[B|The bloom operator classes build a Bloom filter for all values in the range]]
+# scene
+rows: ["q", "i", "t"]
+nodes:
+  q: {t: "day = 5 March", k: actor}
+  i: {t: "BRIN, one label per range", k: strip, cells: "1-2 Mar|3-4 Mar|5-6 Mar|7-8 Mar"}
+  t: {t: "Table, 128 pages each", c: disk, k: strip, cells: "range 1|range 2|range 3|range 4"}
+steps:
+- {t: "The labels are read. That takes no time, the index has only a few pages. [[B|a BRIN index is very small]]", on: "q i", fl: "q>i", set: {i: {cells: "1-2 Mar^|3-4 Mar^|5-6 Mar^|7-8 Mar^"}}}
+- {t: "Only range 3 can contain 5 March. The other three are skipped. [[B|may avoid scanning large parts of the table that are known not to contain matching tuples]]", on: "i t", fl: "i>t", set: {i: {cells: "1-2 Mar|3-4 Mar|5-6 Mar^|7-8 Mar"}, t: {cells: "range 1|range 2|range 3^|range 4"}}}
+- {t: "The 128 pages are read, and every row is checked. [[B|The query executor is in charge of rechecking these tuples]]", on: "t"}
+- {t: "Now somebody corrects an old row and it lands in range 1 with the date 30 June. The label becomes much wider and helps less. [[B|page ranges that are already summarized will cause the summary information to be updated with data from the new tuples]]", on: "i t", set: {q: {t: "UPDATE"}, i: {cells: "1 Mar-30 Jun*|3-4 Mar|5-6 Mar|7-8 Mar"}, t: {cells: "range 1*|range 2|range 3|range 4"}}}
+
+@ hash-index | Hash index | Indexes
+sum: **A hash index turns each value into a number and goes straight to the right bucket.** It can do only one thing: "equal to". [[H|Each hash index tuple stores just the 4-byte hash value, not the actual column value]] [[H|Hash indexes support only the = operator]]
+src: H=d:hash I=d:indices A=s:access/hash/hashutil.c
+rel: index-types, btree, joins
+par: fillfactor (index)
+# plain
+At the cloakroom you get number 217, and your coat hangs at hook 217. Nobody has to search. But the question "which coats belong to people with A to F?" cannot be answered. [[H|a hash index allows accessing the bucket pages directly]] [[H|WHERE clauses that specify range operations will not be able to take advantage of hash indexes]]
+# ops
+- **Worth a thought** for long values such as web addresses, if you only ever search for the exact value. The index then can be much smaller than a B-tree. [[H|hash indexes may be much smaller than B-trees when indexing longer data items such as UUIDs, URLs, etc]] [[H|As a result, hash indexes may be much smaller than B-trees when indexing longer data items such as UUIDs, URLs, etc.]]
+- **In most cases take a {btree|B-tree}.** It can also do "equal to", and in addition sort, check uniqueness and hold several columns. [[H|Hash indexes support only single-column indexes and do not allow uniqueness checking]]
+- **Few different values are bad.** All rows with the same value land in the same bucket, and it gets a long tail. [[H|hash indexes are most suitable for unique, nearly unique data or data with a low number of rows per hash bucket]]
+- **It is safe after a crash.** [[H|persistent on-disk hash indexes, which are fully crash recoverable]]
+# dev
+- **Four kinds of pages:** one page with the basic data, buckets, overflow pages and maps of free overflow pages. [[H|There are four kinds of pages in a hash index]]
+- **It grows bucket by bucket.** If the index gets too full, exactly one bucket is divided into two. The whole index is never divided anew at once, but the INSERT that causes the split takes longer. [[H|exactly one existing bucket will need to be "split"]] [[H|The expansion occurs in the foreground, which could increase execution time for user inserts.]]
+- **It never shrinks,** except with REINDEX. [[H|There is currently no provision to shrink a hash index, other than by rebuilding it with REINDEX]]
+- **The value itself is not in the index.** So every match is checked against the table. [[H|The absence of the column value also makes all hash index scans lossy]]
+# scene
+rows: ["v", "h", "b"]
+nodes:
+  v: {t: "Value", s: "https://example.org/page/8812", k: actor}
+  h: {t: "Hash function", s: ""}
+  b: {t: "Buckets", k: strip, cells: "0|1|2|3"}
+steps:
+- {t: "The long value becomes a short number. [[I|Hash indexes store a 32-bit hash code derived from the value of the indexed column]]", on: "v h", fl: "v>h", set: {h: {s: "0x5A3F0C12"}}}
+- {t: "The last bits say which bucket: number 2. [[H|The hash key-to-bucket-number mapping]] [[A|bucket = hashkey & highmask;]]", on: "h b", fl: "h>b", set: {b: {cells: "0|1|2^|3"}}}
+- {t: "When the index gets full, one bucket is split. Bucket 0 gives some of its entries to the new bucket 4. [[H|with some of its tuples being transferred to the new bucket]]", on: "b", set: {b: {cells: "0*|1|2|3|4*"}}}
+
+@ index-only-scans | Answers from the index alone | Indexes
+sum: **If all columns of a query are in the index, the table need not be read.** But only for pages of which PostgreSQL knows that every row is visible to all. [[I|can answer queries from an index alone without any heap access]] [[I|checks the visibility map bit for the corresponding heap page]]
+src: I=d:indices S=d:storage C=d:ref/create_index X=s:commands/explain.c M=d:maintenance H=r:access/heap/README.HOT
+rel: visibility-map, scans, btree, vacuum, mvcc
+par: enable_indexonlyscan
+# plain
+In the index of a book you find "Vienna, 1.9 million inhabitants, page 88". If you only wanted to know the number of inhabitants, you need not turn to page 88. [[I|all the data values required by the query are available from the index]]
+There is one catch: the index does not know whether the entry is still valid. So PostgreSQL looks at a very small list first, the {visibility-map}: "on page 88 nothing has changed for a long time". If the page is on the list, it stays closed. If not, it must be opened after all. [[I|If it's not set, the heap entry must be visited to find out whether it's visible]]
+# ops
+- **Add columns** that are not searched for but only shown: `CREATE INDEX ON orders (customer_id) INCLUDE (total)`. [[C|The optional INCLUDE clause specifies a list of columns which will be included in the index as non-key columns]]
+- **`Heap Fetches`** in {explain|EXPLAIN ANALYZE} tells how often the table had to be opened. If the number is high, the table needs a {vacuum}. [[X|Heap Fetches]] [[M|To update the visibility map, which speeds up index-only scans]]
+- **Good for tables that change little.** If a page changes constantly, its mark is missing again and again. [[I|it will be a win only if a significant fraction of the table's heap pages have their all-visible map bits set]]
+- **Do not pack everything in.** Wide indexes are larger, and an UPDATE of an added column can no longer be a {hot-updates|HOT update}. [[I|be conservative about adding non-key payload columns to an index, especially wide columns]] [[H|the new tuple is inserted into all indexes of the table]]
+# dev
+- **Which kinds can do it?** B-tree always. GiST and SP-GiST with some types. GIN, BRIN and hash never. [[I|GiST and SP-GiST indexes support index-only scans for some operator classes but not others]] [[I|GIN indexes cannot support index-only scans]] [[I|B-tree indexes always do.]] [[I|Other index types have no support.]]
+- **Why the list is so quick:** it has two bits for each page of the table. It is ten thousand times smaller than the table. [[S|two bits per heap page]] [[I|the visibility map is four orders of magnitude smaller than the heap it describes]]
+- **Included columns** are only on the leaf pages, not on the signs above. [[I|suffix truncation always removes non-key columns from upper B-Tree levels]]
+# scene
+rows: ["q", "i", "v", "t"]
+nodes:
+  q: {t: "SELECT total WHERE customer = 42", k: actor}
+  i: {t: "Index with total", k: strip, cells: "42: 80 (p1)|42: 95 (p2)|42: 30 (p3)"}
+  v: {t: "Visibility map", k: strip, cells: "p1 yes+|p2 yes+|p3 no"}
+  t: {t: "Table pages", c: disk, k: strip, cells: "p1|p2|p3"}
+steps:
+- {t: "The index has all three matches with the total. [[I|answer queries from an index alone]]", on: "q i", fl: "q>i"}
+- {t: "For pages 1 and 2 the map says: everything visible to all. The numbers from the index count. [[I|the row is known visible and so the data can be returned with no further work]]", on: "i v", fl: "i>v", set: {v: {cells: "p1 yes^|p2 yes^|p3 no"}}}
+- {t: "Page 3 was changed recently. It must be opened to see whether the row is visible. One heap fetch. [[I|the heap entry must be visited to find out whether it's visible]]", on: "v t", fl: "v>t", set: {v: {cells: "p1 yes+|p2 yes+|p3 no^"}, t: {cells: "p1|p2|p3^"}}}
+- {t: "Vacuum cleans page 3 and sets the mark. Next time the table stays closed completely. [[M|Vacuum maintains a visibility map for each table]]", on: "v", set: {q: {t: "VACUUM"}, v: {cells: "p1 yes+|p2 yes+|p3 yes*"}, t: {cells: "p1|p2|p3"}}}
+
+@ index-builds | Building an index without a stop | Indexes
+sum: **A normal CREATE INDEX blocks all writes to the table. With `CONCURRENTLY` writing goes on, but it takes longer and can fail halfway.** [[C|a standard index build locks out writes (but not reads) on the table until it's done]] [[C|PostgreSQL will build the index without taking any locks that prevent concurrent inserts, updates, or deletes on the table]] [[C|Thus this method requires more total work than a standard index build and takes significantly longer to complete.]] [[C|the CREATE INDEX command will fail but leave behind an "invalid" index]]
+src: C=d:ref/create_index X=d:ref/reindex S=s:access/nbtree/nbtsort.c V=s:catalog/index.c M=d:monitoring G=d:config P=d:perform
+rel: btree, heavyweight-locks, vacuum, hot-updates, sorting-hashing, parallel-query
+par: maintenance_work_mem, max_parallel_maintenance_workers
+# plain
+A library gets a new card index. The simple way: close the counter, write a card for each book, open again. During this time nobody can return a book. The other way: work goes on. First somebody goes through all shelves and writes the cards. Then a sign says: "New card index. Whoever brings a book, write a card for it too." At the end there is a second round, to look for books that came in before the sign was up. [[C|the index is actually entered as an "invalid" index into the system catalogs in one transaction, then two table scans occur in two more transactions]] [[V|This leaves us with an index that does not contain any tuples added to the table while we built the index.]] [[X|Then a second pass is performed to add tuples that were added while the first pass was running.]]
+# ops
+- **In production usually take `CREATE INDEX CONCURRENTLY`.** It cannot be inside BEGIN … COMMIT, and on a partitioned table it only works for each partition separately. [[C|CREATE INDEX CONCURRENTLY cannot]] [[C|this method is useful for adding new indexes in a production environment]] [[C|Concurrent builds for indexes on partitioned tables are currently not supported.]]
+- **It waits for old transactions.** One forgotten session with an open transaction, and the command stands still for hours. `pg_stat_progress_create_index` shows what it is waiting for. [[C|it must wait for all existing transactions that could potentially modify or use the index to terminate]] [[M|waiting for old snapshots]]
+- **If it fails, a useless index stays behind.** Searches ignore it, but every write maintains it. Look for `INVALID`, then `DROP INDEX` and try again. [[C|leave behind an "invalid" index]] [[C|This index will be ignored for querying purposes because it might be incomplete; however it will still consume update overhead]] [[C|The psql \d command will report such an index as INVALID:]] [[C|The recommended recovery method in such cases is to drop the index and try again to perform CREATE INDEX CONCURRENTLY.]]
+- **Make it faster:** raise `maintenance_work_mem` (default 64 MB) and `max_parallel_maintenance_workers` (default 2) for this session. [[C|the speed of creating an index is dependent on the setting of maintenance_work_mem]] [[G|It defaults to 64 megabytes (64MB)]] [[G@max_parallel_maintenance_workers|The default value is 2.]]
+- **Rebuild a bloated one:** `REINDEX INDEX CONCURRENTLY`. For a moment it needs the space for both. [[X|PostgreSQL will rebuild the index without taking any locks that prevent concurrent inserts, updates, or deletes on the table]] [[X|A new transient index definition is added to the catalog pg_index.]] [[X|The old indexes are dropped.]]
+```sql
+SELECT indexrelid::regclass FROM pg_index WHERE NOT indisvalid;
+```
+# dev
+1. **Announce.** The index is entered in the catalog, still empty. From now on no {hot-updates|HOT chain} may break its order. [[V|first inserting the catalog entry for the index via index_create(), marking it not indisready and not indisvalid]] [[V|any subsequently-started transactions will see the index and honor its constraints on HOT updates]]
+2. **Wait** until all transactions that do not know it yet are finished. Then the first pass: read the table, sort, build the tree. [[C|Before each table scan, the index build must wait for existing transactions that have modified the table to terminate]]
+3. **Everybody writes along** from now on. [[V|Next, we mark the index "indisready" (but still not "indisvalid")]] [[V|any subsequently-started transactions will see the index and insert their new tuples into it]]
+4. **Wait again, second pass:** compare the list of rows in the table with the list in the index and add what is missing. [[V|works by first gathering all the TIDs currently in the index]]
+5. **Wait for old snapshots,** then the index is valid. [[C|After the second scan, the index build must wait for any transactions that have a snapshot (see Concurrency Control) predating the second scan to terminate]]
+- **Sorting instead of inserting.** The entries are first sorted and then written page by page. That is much faster than inserting one by one, and the pages are evenly full. [[S|Build a btree from sorted input by loading leaf pages sequentially]] [[P|Creating an index on pre-existing data is quicker than updating it incrementally as each row is loaded.]] [[S|We choose to pack leaf pages to the user-controllable fill factor (default 90%) while upper pages are always packed to 70%.]]
+- **Several processes** can sort for a B-tree, GIN or BRIN index. [[C|PostgreSQL can build indexes while leveraging multiple CPUs in order to process the table rows faster]] [[C|For index methods that support building indexes in parallel (currently, B-tree, GIN, and BRIN)]]
+# scene
+rows: ["w", "t", "i", "s"]
+nodes:
+  w: {t: "Other sessions", s: "keep writing", k: actor}
+  t: {t: "Table", c: disk, k: strip, cells: "r1|r2|r3|."}
+  i: {t: "New index", k: strip, cells: ".|.|.|.", c: idle}
+  s: {t: "State", s: "announced, invalid"}
+steps:
+- {t: "First pass: all rows are read and sorted, and the index is built. [[C|two table scans]]", on: "t i s", fl: "t>i", set: {i: {cells: "r1*|r2*|r3*|."}, s: {s: "first pass"}}}
+- {t: "In the meantime row 4 is written. It came too late for the first pass and too early for the rule \"write along\". [[C|concurrent inserts, updates, or deletes on the table]] [[V|This leaves us with an index that does not contain any tuples added to the table while we built the index.]]", on: "w t", fl: "w>t", set: {t: {cells: "r1|r2|r3|r4*"}}}
+- {t: "Second pass: what is in the table but not in the index? Row 4. It is added. [[V|Any tuples that are valid according to this snap, but are not in the index, must be added to the index.]]", on: "t i s", fl: "t>i", set: {i: {cells: "r1+|r2+|r3+|r4*"}, s: {s: "second pass"}}}
+- {t: "When all old transactions are finished, the index becomes valid, and queries may use it. [[C|Then finally the index can be marked]]", on: "i s", set: {i: {cells: "r1+|r2+|r3+|r4+", c: disk}, s: {s: "valid", c: mem}}}

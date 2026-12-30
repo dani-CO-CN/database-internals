@@ -1,0 +1,458 @@
+@ fs-path | From page to disk | File system
+sum: **PostgreSQL does not write to the disk. It hands pages to the operating system, and the file system decides where they go.** Between a changed row and a safe row there are several stops. [[W|several layers of caching exist between the computer's main memory and the disk platters]] [[B|the real write to disk won't happen until the kernel feels like it]]
+src: W=d:wal B=s:storage/buffer/bufmgr.c M=s:storage/smgr/md.c R=d:runtime S=r:storage/smgr F=s:storage/file/fd.c Y=s:storage/sync/sync.c D=d:storage C=d:config
+rel: page-cache, fsync, file-systems, relation-files, checkpoints, wal
+par: fsync, checkpoint_flush_after, max_files_per_process
+# plain
+Imagine that you send a parcel. You give it to the porter, the porter gives it to a truck, and the truck brings it to a warehouse. Only when the warehouse confirms it can you be sure. [[W|several layers of caching exist between the computer's main memory and the disk platters]]
+A page takes a similar way: [[W|several layers of caching exist between the computer's main memory and the disk platters]]
+- It is changed in {shared-buffers}, the memory of PostgreSQL. [[B|marks buffer contents as dirty]]
+- PostgreSQL writes it. That only moves it into the memory of the operating system, the {page-cache}. [[B|this actually just passes the buffer contents to the kernel]]
+- The file system sends it to the disk. The disk may have a cache of its own. [[W|the operating system's buffer cache, which caches frequently requested disk blocks and combines disk writes]] [[W|most disk drives have caches]]
+- `fsync` waits until the way is finished. See {fsync}. [[W|give applications a way to force writes from the buffer cache to disk, and PostgreSQL uses those features]]
+There are two different ways to the disk: a short one for the {wal|write-ahead log}, which a commit normally waits for, and a slow one for the tables, which a commit does not wait for. [[W|only the WAL file needs to be flushed to disk to guarantee that a transaction is committed, rather than every data file changed by the transaction]] [[W|Asynchronous commit is an option that allows transactions to complete more quickly, at the cost that the most recent transactions may be lost]]
+# ops
+- **Any normal file system will do.** The manual says that anything with POSIX behaviour works, and that you should not expect big differences just from switching. See {file-systems}. [[R|any file system with POSIX semantics can be used for PostgreSQL]] [[R|one should not expect major performance or behavior changes merely from switching file systems]]
+- **A disk that lies is the real danger.** If a disk or a controller says "done" too early, no setting of PostgreSQL can help. [[W|it is the administrator's responsibility to make certain that all storage components ensure integrity]]
+- **Many files.** Each 1 GB of a table is a file. Each process opens and closes them as needed, up to `max_files_per_process`. [[D|When a table or index exceeds 1 GB, it is divided into gigabyte-sized segments]] [[F|LruDelete - remove a file from the Lru ring and close its FD]] [[C|Sets the maximum number of files each server subprocess is allowed to have open simultaneously;]] [[F|VFDs are managed as an LRU pool, with actual OS file descriptors being opened and closed as needed.]]
+# dev
+- **The layers in the code.** The buffer manager calls `smgr`, which calls `md.c` (magnetic disk), which calls `fd.c`. The name `md.c` is history: it works with every device that has a file system. [[S|the storage manager switch]] [[S|the "magnetic disk" storage manager]] [[M|it will work with any type of device for which the operating system provides filesystem support]]
+- **Virtual file descriptors.** `fd.c` can close a file that was not used for a while and open it again later, so that one process can work with more files than the system allows. [[F|remove a file from the Lru ring and close its FD]] [[F|put a file at the front of the Lru ring and open it]] [[F|it is quite easy to exceed system limits on the number of open files a single process can have.]]
+- **Who remembers what must be synced.** After a write, the segment file is noted in a list. The checkpointer goes through the list before a {checkpoints|checkpoint} ends. [[M|Mark a relation segment as needing fsync]] [[Y|we need to remember all relation segments that have been written since the last checkpoint, so that we can fsync them down to disk before completing the next checkpoint]]
+# scene
+rows: ["be cp", "sb wb", "pc", "tbl wal"]
+nodes:
+  be: {t: "Backend", s: "UPDATE … COMMIT", k: actor}
+  cp: {t: "Checkpointer", k: actor}
+  sb: {t: "Shared buffers", k: strip, cells: "p1|p2|p3|."}
+  wb: {t: "WAL buffers", k: strip, cells: ".|.|."}
+  pc: {t: "Memory of the operating system", k: strip, cells: ".|.|.|."}
+  tbl: {t: "Table file", k: strip, cells: "p1+|p2+|p3+"}
+  wal: {t: "WAL file", k: strip, cells: ".|.|."}
+steps:
+- {t: "An UPDATE changes page p2 in memory and notes the change in the WAL buffers. [[W|changes to data files (where tables and indexes reside) must be written only after those changes have been logged]]", on: "be sb wb", fl: "be>sb be>wb", set: {sb: {cells: "p1|p2*|p3|."}, wb: {cells: "r1*|.|."}}}
+- {t: "COMMIT writes the record and waits for the disk. This is the short way. [[W|only the WAL file needs to be flushed to disk to guarantee that a transaction is committed]]", on: "be wb pc wal", fl: "wb>pc pc>wal", set: {wb: {cells: "r1|.|."}, wal: {cells: "r1+|.|."}}}
+- {t: "Later the page is written. That moves it only into the memory of the operating system. [[B|this actually just passes the buffer contents to the kernel]]", on: "cp sb pc", fl: "sb>pc", set: {sb: {cells: "p1|p2|p3|."}, pc: {cells: "p2*|.|.|."}}}
+- {t: "At the end of a checkpoint, fsync forces it to the disk. [[Y|fsync them down to disk before completing the next checkpoint]]", on: "cp pc tbl", fl: "pc>tbl", set: {pc: {cells: "p2|.|.|."}, tbl: {cells: "p1+|p2+|p3+"}}}
+
+@ page-cache | Two caches: PostgreSQL's and the kernel's | File system
+sum: **A page can be in memory twice: in shared buffers and in the cache of the operating system.** That is why shared buffers usually get only a quarter of the memory. [[C|some data might exist in both places]] [[C|a reasonable starting value for shared_buffers is 25% of the memory in your system]]
+src: C=d:config W=d:wal B=s:storage/buffer/bufmgr.c F=s:storage/file/fd.c Z=z:Performance~and~Tuning/Workload~Tuning T=n:sync_file_range.2 L=o:module/os/linux/zfs/zpl_file.c M=d:monitoring X=d:pgprewarm
+rel: shared-buffers, fsync, direct-io, checkpoints, fs-zfs, aio
+par: shared_buffers, effective_cache_size, checkpoint_flush_after, bgwriter_flush_after, backend_flush_after
+# plain
+PostgreSQL keeps pages in its {shared-buffers}. When it needs another page, it asks the operating system. The operating system has its own cache, and often it has the page there. Then no disk is touched. [[C|PostgreSQL also relies on the operating system cache]] [[W|the operating system's buffer cache, which caches frequently requested disk blocks]]
+Think of a desk and a shelf behind you. The desk is small and quick, the shelf is bigger and a little slower. The archive in the cellar is the disk. Something that lies on the desk may have a copy on the shelf. [[C|some data might exist in both places]]
+This is why "read from disk" in PostgreSQL's statistics does not always mean a real disk read. PostgreSQL cannot see whether the page came from the shelf or from the cellar. [[B|there is no way to know if the data was already cached by the kernel]]
+# ops
+- **25% is a starting value.** More than 40% rarely helps, because the operating system needs its share. [[C|a reasonable starting value for shared_buffers is 25% of the memory in your system]] [[C|it is unlikely that an allocation of more than 40% of RAM to shared_buffers will work better than a smaller amount]]
+- **`effective_cache_size` reserves nothing.** It only tells the {planner} how much cache there probably is, both caches together. A higher value makes index scans more likely. [[C|nor does it reserve kernel disk cache; it is used only for estimation purposes]] [[C|consider both PostgreSQL's shared buffers and the portion of the kernel's disk cache]] [[C|a higher value makes it more likely index scans will be used]]
+- **Avoid big waves of writes.** If the operating system collects too many dirty pages, the `fsync` at the end of a checkpoint can stall. PostgreSQL asks the system to start writing after every 256 kB of a checkpoint, by default on Linux. [[C|reducing the likelihood of stalls when an fsync is issued at the end of the checkpoint]] [[C|The default is 256kB on Linux, 0 elsewhere]]
+- **After a restart** of PostgreSQL its shared buffers are empty. After a restart of the machine the cache of the system is empty too. The extension `pg_prewarm` can load tables and can restore the old content of shared buffers. [[X|The pg_prewarm module provides a convenient way to load relation data into either the operating system buffer cache or the PostgreSQL buffer cache.]] [[X|reload those same blocks after a restart.]]
+# dev
+- **How the wish to write is passed on.** On Linux, PostgreSQL uses `sync_file_range`, which starts writing but does not wait. Elsewhere it uses `msync` or `posix_fadvise`. [[F|tells the OS that writeback for the specified blocks should be started, but that we don't want to wait for completion]] [[F|msync(MS_ASYNC) on a mmap'ed file triggers writeback]] [[F|rc = posix_fadvise(fd, offset, nbytes, POSIX_FADV_DONTNEED);]]
+- **That call is no safety.** It does not write the notes of the file system about the file. Only `fsync` counts. [[T|None of these operations writes out the file's metadata]] [[F|Right now file flushing is primarily used to avoid making later fsync()/fdatasync() calls have less impact]]
+- **A write is only a copy.** `FlushBuffer` gives the page to the kernel. The comment in the code says it openly. [[B|the real write to disk won't happen until the kernel feels like it]]
+- **On ZFS** the cache of the operating system is a different one, the ARC. It takes the place of the normal page cache. The OpenZFS documentation notes that PostgreSQL depends on the file cache of the system for most of its caching. See {fs-zfs}. [[Z|depends on the OS-level file cache for the majority of cache]] [[L|The issue is that by design zfs bypasses the Linux page cache and leaves all caching up to the ARC.]]
+# scene
+rows: ["q", "sb", "pc", "dsk"]
+nodes:
+  q: {t: "Query", s: "needs page 7", k: actor}
+  sb: {t: "Shared buffers, 25% of RAM", k: strip, cells: "3|4|."}
+  pc: {t: "Cache of the operating system", k: strip, cells: "3|4|5|.|.|."}
+  dsk: {t: "Table on disk", k: strip, c: disk, cells: "3|4|5|6|7|8"}
+steps:
+- {t: "The query needs page 7. It is not in shared buffers, so PostgreSQL asks the operating system. [[C|PostgreSQL also relies on the operating system cache]]", on: "q sb pc", fl: "sb>pc"}
+- {t: "The operating system does not have it either and reads it from disk. Now the page is in memory twice. [[C|some data might exist in both places]]", on: "sb pc dsk", fl: "dsk>pc pc>sb", set: {dsk: {cells: "3|4|5|6|7^|8"}, pc: {cells: "3|4|5|7^|.|."}, sb: {cells: "3|4|7^"}}}
+- {t: "Page 5 is asked for next. The disk is not needed: it comes from the cache of the system. PostgreSQL counts it as a read all the same. [[B|there is no way to know if the data was already cached by the kernel]] [[M|they do not differentiate between data which had to be fetched from disk and that which already resided in the kernel page cache.]]", on: "pc sb", fl: "pc>sb", set: {q: {s: "needs page 5"}, dsk: {cells: "3|4|5|6|7|8"}, pc: {cells: "3|4|5^|7|.|."}, sb: {cells: "5^|4|7"}}}
+- {t: "Larger shared buffers would leave less room below. That is why the usual advice is a quarter, not almost everything. [[C|a reasonable starting value for shared_buffers is 25% of the memory in your system]]", on: "sb pc"}
+
+@ fsync | What fsync promises, and what happens when it fails | File system
+sum: **A commit is safe only after the operating system has confirmed `fsync` for the log.** If an `fsync` fails, PostgreSQL stops on purpose and recovers from the log. It does not try again. [[C|This ensures that the database cluster can recover to a consistent state after an operating system or hardware crash]] [[C|PostgreSQL will raise a PANIC-level error on failure to flush modified data files to the file system]]
+src: C=d:config W=d:wal X=s:access/transam/xlog.c Y=n:fsync.2 F=s:storage/file/fd.c S=s:storage/sync/sync.c M=s:storage/smgr/md.c T=d:ref/pgtestfsync E=k:admin-guide/ext4 R=r:access/transam B=s:storage/smgr/bulk_write.c
+rel: wal, commit, checkpoints, crash-recovery, torn-pages, fs-ext4, fs-xfs
+par: fsync, wal_sync_method, data_sync_retry, synchronous_commit, recovery_init_sync_method
+# plain
+A written file is at first only in memory. `fsync` means: wait until it is really on the device, even through the cache of the device. [[Y|modified buffer cache pages]] [[Y|writing through or flushing a disk cache if present]]
+PostgreSQL calls it (or a close relative) mainly in two situations. At a commit for the {wal|log}, and before the end of each {checkpoints|checkpoint} for the table files. [[W|only the WAL file needs to be flushed to disk to guarantee that a transaction is committed]] [[S|fsync them down to disk before completing the next checkpoint]] [[R|Before the bufmgr can write out a dirty page, it must ensure that xlog has been flushed to disk]] [[C|Specifies how often the WAL writer flushes WAL, in time terms.]]
+What if the disk reports an error? You would think: try again. That is dangerous. Some systems forget the data after the first error. The second call then says "all fine", although the data is gone. [[C|the second attempt may be reported as successful, when in fact the data has been lost]]
+So PostgreSQL does something that looks rude and is right: it crashes at once, starts again and repeats all changes from the log. [[C|This causes the database server to crash]] [[C|the only way to avoid data loss is to recover from the WAL after any failure is reported]]
+# ops
+- **Never turn `fsync` off** for data that you need. After a power cut, the data can be damaged beyond repair. If you only want speed and can lose the last commits, turn off `synchronous_commit` instead. See {commit}. [[C|this can result in unrecoverable data corruption in the event of a power failure or system crash]] [[C|turning off synchronous_commit for noncritical transactions can provide much of the potential performance benefit of turning off fsync, without the attendant risks of data corruption]]
+- **Leave `data_sync_retry` off.** That is the default. Turn it on only if you know how your operating system behaves after an error. [[C|Only set it to on after investigating the operating system's treatment of buffered data in case of write-back failure]]
+- **Measure your disk.** `pg_test_fsync` shows how long a sync takes with each method. Run it on the file system of `pg_wal`. A number that is too good for the hardware can mean that a cache answers before the data is safe. [[T|average file sync operation time in microseconds for each wal_sync_method]] [[T|This file should be in the same file system that the pg_wal directory is or will be placed in]] [[W|Such caches can be a reliability hazard because the memory in the disk controller cache is volatile]] [[W|the card has a battery that maintains power to the cache in case of system power loss.]]
+- **SSDs.** Many have a volatile cache and do not obey flush commands by default. [[W|many of these do not honor cache flush commands by default]] [[W|Many solid-state drives (SSD) also have volatile write-back caches.]]
+- **Keep write barriers on.** ext4 has them on by default. Only a cache with a working battery is a reason to turn them off. [[E|ext4 enables write barriers by default]] [[W|make sure the battery remains functional; a faulty battery can potentially lead to data loss]]
+```sh
+pg_test_fsync -f /var/lib/postgresql/19/main/pg_wal/test.tmp
+```
+# dev
+- **`fdatasync` on Linux.** It is the default there and leaves out metadata that is not needed to read the data. [[C|except that fdatasync is the default on Linux and FreeBSD]] [[Y|does not flush modified metadata unless that metadata is needed]]
+- **Why the log file is made in full size first.** A new segment is filled with zeros and synced once. Later writes do not make the file longer, so `fdatasync` is enough. [[X|Therefore, fdatasync(2) or O_DSYNC will be sufficient to sync future writes to the log file]] [[X|This way, we know that we have all the space and (after the fsync below) that all the indirect blocks are down on disk]]
+- **A failed sync of log records** is a PANIC, whatever `data_sync_retry` says. [[X|PANIC if failed to fsync]] [[X|errmsg("could not fsync file \"%s\": %m", tmppath)));]]
+- **A failed sync of a table file** goes through `data_sync_elevel()`, which turns the error into a PANIC unless `data_sync_retry` is on. [[F|return data_sync_retry ? elevel : PANIC]]
+- **One list, one worker.** Normally backends do not sync table files. They forward a request to the checkpointer, which merges duplicates. If its queue is full, the backend has to do the sync itself. [[S|Regular backends do not track pending operations locally, but forward them to the checkpointer]] [[S|a convenient way of merging duplicate requests]] [[M|If that fails, just do the fsync locally before returning]] [[B|A checkpoint occurred and it didn't know about our writes, so fsync() the relation ourselves.]]
+- **Before recovery after a crash,** all files of the data directory are synced, because written but unsynced data can be left over. `syncfs` can be faster than one call per file. [[X|There might be data which we had written, intending to fsync it, but which we had not actually fsync'd yet]] [[C|it doesn't need to open each file one by one]] [[C|PostgreSQL will recursively open and synchronize all files in the data directory before crash recovery begins.]] [[C|This applies whenever starting a database cluster that did not shut down cleanly]]
+# scene
+rows: ["cp", "pc", "dsk wal"]
+nodes:
+  cp: {t: "Checkpointer", k: actor}
+  pc: {t: "Memory of the operating system", k: strip, cells: "p4*|p9*|."}
+  dsk: {t: "Table on disk", k: strip, cells: "p4 old+|p9 old+"}
+  wal: {t: "Write-ahead log on disk", k: strip, cells: "p4+|p9+|."}
+steps:
+- {t: "Two changed pages wait in the memory of the system. The log with the same changes is already on disk. [[W|must be written only after those changes have been logged]]", on: "pc wal"}
+- {t: "The checkpointer calls fsync. Writing p9 fails with an error. [[C|failure to flush modified data files to the file system]]", on: "cp pc dsk", fl: "pc>dsk", set: {cp: {s: "fsync: error"}, dsk: {cells: "p4+|p9 old+"}, pc: {cells: "p4|p9~|."}}}
+- {t: "Some systems now forget p9. A second fsync would report success, but the disk still has the old page. [[C|the second attempt may be reported as successful, when in fact the data has been lost]]", on: "pc dsk", set: {pc: {cells: "p4|.|."}}}
+- {t: "So PostgreSQL does not try again. It stops with a PANIC. [[C|This causes the database server to crash]]", on: "cp", set: {cp: {s: "PANIC", c: dirty}}}
+- {t: "At the next start it repeats the change of p9 from the log. The disk has to work again for this. [[C|recover from the WAL after any failure is reported]] [[C|replacing any faulty hardware]]", on: "wal dsk", fl: "wal>dsk", set: {cp: {s: "recovery", c: mem}, dsk: {cells: "p4+|p9+"}}}
+
+@ torn-pages | Half-written pages and full page images | File system
+sum: **A page has 8 kB, but a disk may write only a part of it before the power fails.** To be safe, PostgreSQL copies the whole page into the log the first time it changes after a checkpoint. [[W|some of the 512-byte sectors were written while others were not]] [[C|writes the entire content of each disk page to WAL during the first modification of that page after a checkpoint]]
+src: W=d:wal C=d:config X=s:access/transam/xloginsert.c Z=z:Performance~and~Tuning/Workload~Tuning D=z:Basic~Concepts/Copy-on-write J=k:filesystems/ext4/journal P=d:ref/pg_waldump S=d:backup E=k:admin-guide/ext4
+rel: checkpoints, wal, crash-recovery, file-systems, fs-zfs, checksums
+par: full_page_writes, wal_compression, wal_log_hints, checkpoint_timeout
+# plain
+Suppose you replace a poster that hangs in 16 pieces on a wall. If the light goes out after 7 pieces, the wall shows a mix of two posters. That is a **torn page**. PostgreSQL writes 8,192 bytes at a time, and a disk may work with sectors of 512 bytes. [[W|PostgreSQL typically writes 8192 bytes, or 16 sectors, at a time]] [[C|leading to an on-disk page that contains a mix of old and new data]]
+The log normally holds only small notes such as "row 5 now has the value 9". Such a note does not help if the page around it is broken. [[C|The row-level change data normally stored in WAL will not be enough to completely restore such a page during post-crash recovery]]
+So for the first change after each checkpoint, the log gets a photo of the whole page. Recovery puts the photo in place and then applies the small notes. [[W|PostgreSQL periodically writes full page images to permanent WAL storage before modifying the actual page on disk]] [[W|during crash recovery PostgreSQL can restore partially-written pages from WAL]]
+# ops
+- **The log grows after each checkpoint.** All pages that are used get a new photo. Fewer checkpoints mean fewer photos. See {checkpoints}. [[C|one way to reduce the cost of full-page writes is to increase the checkpoint interval parameters]]
+- **Compress the photos.** `wal_compression = on` picks the best method that the server was built with. It costs some processor time. [[C|the PostgreSQL server compresses full page images written to WAL]] [[C|The value on selects the first of zstd, lz4, pglz that is available]] [[C|at the cost of some extra CPU]]
+- **Can you turn `full_page_writes` off?** Only if the storage never leaves half a page. The PostgreSQL manual names ZFS as an example. The journal of {fs-ext4|ext4} and {fs-xfs|XFS} does not help here, because normally it protects only the notes of the file system. [[W|If you have file-system software that prevents partial page writes (e.g., ZFS), you can turn off this page imaging]] [[J|only writes filesystem metadata through the journal]] [[E|This mode provides a similar level of journaling as that of XFS and JFS in its default mode - metadata journaling.]]
+- **A battery is not enough.** A controller with a battery protects only if it takes over full 8 kB pages. [[W|do not prevent partial page writes unless they guarantee that data is written to the BBU as full (8kB) pages]]
+- **Base backups do not work without the photos.** While a backup runs, they are switched on. See {backup}. [[S|full_page_writes is effectively forced on during backup mode]]
+# dev
+- **How the server decides.** If the LSN of the page is not newer than the start point (redo point) of the last checkpoint, the record gets an image. [[X|needs_backup = (page_lsn <= RedoRecPtr)]]
+- **The hole is left out.** The free space in the middle of a page is not stored. See {page-layout}. [[X|calculate its hole length and offset]]
+- **Hint bits.** With {checksums}, a page that was changed only by a {commit-log|hint bit} needs a photo too. [[C|If data checksums are enabled, hint bit updates are always WAL-logged]]
+- **See it yourself.** `pg_waldump --stats` shows how many bytes are full page images. [[P|Display summary statistics (number and size of records and full-page images) instead of individual records]]
+- **Copy-on-write is different.** ZFS writes a changed record to a new place and switches at the end, so there is always a complete old or a complete new version. An OpenZFS text says it directly about ext4: half of an 8 KB record can be old and the other half new. [[D|a block that is in use is never overwritten]] [[Z|an in place filesystem such as ext4 can have half of a 8KB record be old while the other half would be new]]
+# scene
+rows: ["ck", "pg", "wal"]
+nodes:
+  ck: {t: "Last checkpoint", s: "complete", c: disk}
+  pg: {t: "Page 12 on disk, drawn as 4 parts", k: strip, cells: "A1+|A2+|A3+|A4+"}
+  wal: {t: "Write-ahead log", k: strip, cells: ".|.|."}
+steps:
+- {t: "Page 12 is changed for the first time after a checkpoint. The log gets a copy of the whole page. [[C|during the first modification of that page after a checkpoint]]", on: "ck wal", set: {wal: {cells: "photo of 12+|.|."}}}
+- {t: "The next change of the same page needs only a small record. [[C|it is sufficient to do this during the first change of each page after a checkpoint]]", on: "wal", set: {wal: {cells: "photo of 12+|row 5+|."}}}
+- {t: "The page is being written, and the power fails halfway. Two parts are new, two are old. [[C|a page write that is in process during an operating system crash might be only partially completed]]", on: "pg", set: {pg: {cells: "B1+|B2+|A3~|A4~"}}}
+- {t: "Recovery does not try to repair the page. It replaces it with the photo. [[W|during crash recovery PostgreSQL can restore partially-written pages from WAL]]", on: "wal pg", fl: "wal>pg", set: {pg: {cells: "P1+|P2+|P3+|P4+"}, wal: {cells: "photo of 12^|row 5+|."}}}
+- {t: "Then it applies the small records that follow. The page is complete. [[C|Storing the full page image guarantees that the page can be correctly restored]]", on: "wal pg", fl: "wal>pg", set: {pg: {cells: "B1+|B2+|B3+|B4+"}, wal: {cells: "photo of 12+|row 5^|."}}}
+
+@ direct-io | Direct I/O: only for testing | File system
+sum: **Direct I/O skips the cache of the operating system. PostgreSQL can do it, but only as a switch for developers.** Today it makes things slower. [[C|Ask the kernel to minimize caching effects for relation data and WAL files using O_DIRECT]] [[C|Currently this feature reduces performance, and is intended for developer testing only]]
+src: C=d:config A=r:storage/aio/README.md O=n:open.2 X=s:access/transam/xlog.c E=k:admin-guide/ext4 B=b:ch-checksumming P=o:man/man7/zfsprops.7 W=d:wal R=s:storage/aio/read_stream.c
+rel: page-cache, aio, shared-buffers, wal, fs-btrfs, fs-zfs
+par: debug_io_direct, io_method, effective_io_concurrency
+# plain
+Normally each page passes through the cache of the operating system, and a copy stays there. With **direct I/O** a program says: bring it straight to me, and do not keep a copy. [[O|Try to minimize cache effects of the I/O]] [[A|move the data directly between the storage devices and postgres' buffer cache]]
+That sounds good, because each page is then in memory only once. But the operating system also does useful work: it reads ahead and it collects writes. Without it, PostgreSQL has to do all this alone. [[A|Without AIO, Direct IO is unusably slow for most purposes]] [[C|PostgreSQL also relies on the operating system cache]] [[W|First, there is the operating system's buffer cache, which caches frequently requested disk blocks and combines disk writes.]] [[A|Even with AIO, many parts of postgres need to be modified to perform explicit prefetching.]]
+That is one reason for {aio|asynchronous I/O}: it is a step on the way to direct I/O. [[A|Without AIO, Direct IO is unusably slow for most purposes]]
+# ops
+- **Leave `debug_io_direct` empty** on real servers. [[C|May be set to an empty string (the default) to disable use of direct I/O]] [[C|intended for developer testing only]]
+- **The three values** are `data` for tables and indexes, `wal` for the log, and `wal_init` for new log files. A restart is needed. [[C|data for main data files, wal for WAL files, and wal_init for WAL files when being initially allocated]] [[C@debug_io_direct|This parameter can only be set at server start.]]
+- **Not every file system can do it.** The server may refuse to start or report errors. [[C|Some operating systems and file systems do not support direct I/O]]
+# dev
+- **What it could bring.** Less work for the processor and shorter waiting, above all for the log. [[A|Direct IO can have substantially lower latency than buffered IO]] [[A|Lower CPU usage / higher throughput.]]
+- **One trip instead of two.** With `O_DIRECT` and `O_DSYNC` together, a disk can write and confirm in one command (FUA). Otherwise a write and then a cache flush are needed. [[A|can use a single Force Unit Access (FUA) write]] [[A|issue a write and after the write's completion a cache flush]]
+- **Replicas are an exception.** The process that receives the log never uses direct I/O for it, because the log is read again soon and arrives in odd sizes. [[X|The WAL written by walreceiver is normally read by the startup process soon after it's written]] [[X|walreceiver performs unaligned writes, which don't work with O_DIRECT]]
+- **Different file systems, different rules.** ext4 gives up direct I/O when it is mounted with `data=journal`. Btrfs turns direct writes into normal ones when the file has checksums (Linux 6.14 and later; from 7.3 it makes a copy instead). ZFS has a property `direct` that decides. [[E|disable delayed allocation and O_DIRECT support]] [[B|will force a direct write to fall back to buffered]] [[P|disabled causes the O_DIRECT flag to be silently ignored]] [[B|The kernel starting with version 7.3 will address the unstable buffer by bouncing the buffer if the inode requires data checksums.]]
+# scene
+rows: ["pg", "pc", "dsk", "m"]
+nodes:
+  pg: {t: "Shared buffers", k: strip, cells: ".|.|."}
+  pc: {t: "Cache of the operating system", k: strip, cells: ".|.|."}
+  dsk: {t: "Disk", k: strip, c: disk, cells: "1|2|3"}
+  m: {t: "Copies of page 1 in memory", s: "0"}
+steps:
+- {t: "The normal way: page 1 passes through the cache of the system and stays there. [[C|some data might exist in both places]]", on: "dsk pc pg m", fl: "dsk>pc pc>pg", set: {pc: {cells: "1^|.|."}, pg: {cells: "1^|.|."}, m: {s: "2"}}}
+- {t: "With direct I/O the page goes straight into shared buffers. [[A|move the data directly between the storage devices and postgres' buffer cache]]", on: "dsk pg m", fl: "dsk>pg", set: {pc: {cells: ".|.|."}, m: {s: "1"}}}
+- {t: "But the system does not read ahead any more. Without asynchronous I/O, PostgreSQL has to wait for each request. [[A|Without AIO, Direct IO is unusably slow for most purposes]] [[R|A user-provided callback generates a stream of block numbers that is used to form reads of up to io_combine_limit]]", on: "pg dsk", set: {dsk: {cells: "1|2^|3"}, pg: {cells: "1|2^|."}}}
+
+@ file-systems | ext4, XFS, Btrfs and ZFS compared | File system
+sum: **PostgreSQL changes 8 kB pages in the middle of large files and syncs a log at each commit. The four file systems treat these two jobs differently.** The manual does not name a favourite. [[R|any file system with POSIX semantics can be used for PostgreSQL]] [[R|one should not expect major performance or behavior changes merely from switching file systems]]
+src: R=d:runtime W=d:wal C=d:config J=k:filesystems/ext4/journal X=k:admin-guide/xfs B=b:Defragmentation M=b:ch-mount-options H=b:ch-checksumming Z=z:Performance~and~Tuning/Workload~Tuning Q=z:Basic~Concepts/Copy-on-write V=z:Basic~Concepts/Operations/Scrub~and~Resilver U=d:ref/pgupgrade G=d:backup P=d:wal I=k:filesystems/ext4/inode_table F=b:Reflink S=k:filesystems/ext4/checksums L=k:filesystems/xfs/xfs-self-describing-metadata A=s:storage/smgr/md.c
+rel: fs-ext4, fs-xfs, fs-zfs, fs-btrfs, torn-pages, file-cloning, checksums
+par: full_page_writes, wal_init_zero, wal_recycle, file_copy_method
+# plain
+A file system decides where the bytes of a file go and what survives a crash. PostgreSQL gives it two very different jobs. [[W|WAL file is written sequentially, and so the cost of syncing the WAL is much less than the cost of flushing the data pages]]
+**Job 1, the log.** Small pieces are added one after the other and synced again and again. **Job 2, the tables.** Single pages are changed all over large files. [[W|WAL file is written sequentially, and so the cost of syncing the WAL is much less than the cost of flushing the data pages]]
+**ext4 and XFS** write a changed page back to the same place. Beside that, they keep a journal for their own notes. [[J|employs a journal to protect the filesystem against metadata inconsistencies]] [[X|XFS is a high performance journaling filesystem]] [[Z|an in place filesystem such as ext4]]
+**ZFS and Btrfs** do not do that. Each changed page goes to a new place, and the old one stays until the switch is done. (Btrfs can be told to overwrite in place, with `nodatacow`.) This gives checksums and cheap snapshots, but a table that is changed a lot ends up in many pieces. [[Q|a block that is in use is never overwritten]] [[B|The fragmentation is caused by rewrites of the same file data in-place]] [[Q|written sequentially and then modified randomly does not stay sequential]] [[M|Updates in-place improve performance for workloads that do frequent overwrites, at the cost of potential partial writes, in case the write is interrupted]] [[Q|Snapshots are nearly free.]]
+# ops
+- **No clear winner, no official measurement.** The manual says that experience does not show big differences. This guide found no comparison by the PostgreSQL project, so measure with your own data. [[R|one should not expect major performance or behavior changes merely from switching file systems]]
+- **ext4 or XFS** fit the way PostgreSQL works: change in place. Torn pages are possible, so `full_page_writes` stays on. Details: {fs-ext4}, {fs-xfs}. [[Z|can have half of a 8KB record be old while the other half would be new]] [[C|it should be turned off only based on the same circumstances recommended for that parameter]]
+- **ZFS** never leaves half a page if its record size is 8 kB or more. It checks all data and can repair it if there is a second copy. It needs planning: record size, memory for its cache, free space. Details: {fs-zfs}. [[Z|ZFS will never commit a partial write]] [[V|Every read verifies the block's checksum]] [[Z|Keep pool free space above 10%]] [[Z|But do not do this if you set recordsize < 8K for some reason]] [[V|Without redundancy, ZFS can still detect the corruption and report exactly which file is affected, but it cannot repair it.]]
+- **Btrfs** has checksums and copies in an instant, but frequent changes in the middle of files are its known weak point. Details: {fs-btrfs}. [[H|Data and metadata are checksummed by default]] [[B|The fragmentation is caused by rewrites of the same file data in-place]] [[F|create only a separate metadata pointing to the shared blocks which is typically much faster than a deep copy of all blocks.]]
+- **Fast copies of whole databases** need a file system that can share blocks. On Linux, the manual names Btrfs and XFS. See {file-cloning}. [[U|it is supported on Linux (kernel 4.5 or later) with Btrfs and XFS (on file systems created with reflink support)]]
+- **Snapshots can be a backup** if they catch the whole data directory at one moment, including all tablespaces and the log. See {backup}. [[G|make a "consistent snapshot" of the data directory, if the file system supports that functionality]] [[G|the snapshots must be simultaneous]]
+# dev
+- **Checksums.** PostgreSQL has its own {checksums} on data pages, on every file system. ZFS and Btrfs add theirs below. ext4 and XFS protect only their own structures. [[P|By default, data pages are protected by checksums]] [[H|calculated before writing and verified after reading]] [[V|Every read verifies the block's checksum.]] [[S|Starting in early 2012, metadata checksums were added to all major ext4 and jbd2 data structures.]] [[L|Hence we need some form of integrity check, and this is done by adding CRC32c validation to the metadata block.]]
+- **Preparing log files.** PostgreSQL fills new log files with zeros and uses old ones again. Both help when blocks are overwritten in place, and may be useless on copy-on-write systems. That is why there are two switches. [[C|Copy-On-Write (COW) file systems may not benefit from this technique]] [[C|On COW file systems, it may be faster to create new ones]]
+- **Growing a table.** Up to 8 pages at a time are written as zeros, larger pieces are reserved with `posix_fallocate`. On Btrfs that call can switch compression off for the file. [[C|always used when data files are extended by 8 blocks or fewer]] [[C|Current versions of BTRFS are known to disable compression when this option is used]] [[C|This is the default on systems that have the function.]] [[A|If available and useful, use posix_fallocate() (via FileFallocate()) to extend the relation.]]
+- **Number of files.** ext4 fixes the number of inodes when it is created. Each table needs several files, so many small tables use many. [[I|Inode tables are statically allocated at mkfs time]]
+# scene
+rows: ["u", "ext zfs", "e1 z1"]
+nodes:
+  u: {t: "Checkpoint writes page C", s: "changed by an UPDATE", k: actor}
+  ext: {t: "Overwrite in place", s: "ext4, XFS"}
+  zfs: {t: "Copy on write", s: "ZFS, Btrfs"}
+  e1: {t: "Table on disk", k: strip, cells: "A+|B+|C+|D+|.|."}
+  z1: {t: "Table on disk", k: strip, cells: "A+|B+|C+|D+|.|."}
+steps:
+- {t: "ext4 and XFS write the new version over the old one. The pages stay in order. [[Z|an in place filesystem such as ext4]]", on: "u ext e1", fl: "u>ext ext>e1", set: {e1: {cells: "A+|B+|C2+|D+|.|."}}}
+- {t: "If the power fails in the middle, the page can be half old and half new. The log has a copy for this case. [[Z|can have half of a 8KB record be old while the other half would be new]] [[W|during crash recovery PostgreSQL can restore partially-written pages from WAL]]", on: "e1", set: {e1: {cells: "A+|B+|C?~|D+|.|."}}}
+- {t: "ZFS and Btrfs write the new version to a free place. Until the switch, the old one stays valid. [[Q|a block that is in use is never overwritten]]", on: "u zfs z1", fl: "u>zfs zfs>z1", set: {e1: {cells: "A+|B+|C2+|D+|.|."}, z1: {cells: "A+|B+|C+|D+|C2*|."}}}
+- {t: "After the switch, the table is no longer in one piece. Reading it from start to end has to jump. [[Q|written sequentially and then modified randomly does not stay sequential]]", on: "z1", set: {z1: {cells: "A+|B+|.|D+|C2+|."}}}
+
+@ fs-ext4 | How ext4 works | File system
+sum: **ext4 changes pages in place and has one journal for its own notes.** PostgreSQL is careful to need that journal as rarely as possible when it commits. [[J|employs a journal to protect the filesystem against metadata inconsistencies]] [[X|fdatasync(2) or O_DSYNC will be sufficient to sync future writes to the log file]]
+src: J=k:filesystems/ext4/journal A=k:filesystems/ext4/allocators E=k:admin-guide/ext4 I=k:filesystems/ext4/inode_table K=k:filesystems/ext4/checksums F=c:fs/ext4/fsync.c H=c:fs/ext4/ext4.h C=c:fs/jbd2/commit.c U=t:misc/tune2fs.8.in X=s:access/transam/xlog.c D=d:config W=d:wal M=s:storage/smgr/md.c Z=z:Performance~and~Tuning/Workload~Tuning Y=n:fsync.2 G=d:storage Q=s:storage/sync/sync.c T=s:storage/file/fd.c R=c:fs/jbd2/transaction.c
+rel: file-systems, fs-xfs, fsync, wal-segments, torn-pages, relation-files
+par: wal_sync_method, wal_init_zero, wal_recycle, full_page_writes, file_extend_method
+# plain
+**Where the data goes.** ext4 cuts the disk into groups of 128 MB and tries to keep each file together. It chooses the exact place late, when the data really has to go to the disk. By then it knows more and can choose better. [[A|the disk volume is cut up into 128MB block groups]] [[A|the filesystem defers deciding the exact placement on the disk until all the dirty buffers are being written out to disk]]
+**What a journal is.** When a file grows, ext4 must change its own notes: how long the file is and where its blocks are. If the power fails halfway, these notes could be wrong. So ext4 first writes such changes into a journal, like a waiter who writes the order on a pad before going to the kitchen. After a crash it reads the pad again. [[J|the filesystem does not become stuck midway through a metadata update]] [[J|the journal can be replayed all the way to the latest commit record]]
+**What the journal does not do.** It protects the notes, not the content of your tables. If PostgreSQL writes 8 kB over an old page and the power fails, the page can be half old and half new. That is why PostgreSQL has its own log, with {torn-pages|copies of whole pages}. [[J|only writes filesystem metadata through the journal]] [[Z|an in place filesystem such as ext4 can have half of a 8KB record be old while the other half would be new]]
+**What happens at a commit.** This is the interesting part. PostgreSQL writes a few kB into a {wal-segments|log file} and asks for a sync. If the file grew by this, ext4 would have to send its whole current package of notes to the journal and wait for it. But PostgreSQL prepared the file: it has had its full 16 MB from the start, filled with zeros. So its length and its blocks do not change. [[F|What we do is just kick off a commit and wait on it]] [[X|we do this the hard way to ensure that all the file space has really been allocated]] [[X|fdatasync(2) or O_DSYNC will be sufficient to sync future writes to the log file]] [[W|segment files, normally each 16 MB in size]]
+It is like a form that already has all its lines. Filling in a line is quick, because nobody has to add a sheet first. [[X|we know that we have all the space]]
+# ops
+- **Keep `wal_init_zero` and `wal_recycle` on.** They are the defaults, and they make the trick above work. Old log files get a new name and are used again. [[D|this option causes new WAL files to be filled with zeroes]] [[D|this option causes WAL files to be recycled by renaming them, avoiding the need to create new ones]]
+- **Keep `full_page_writes` on.** ext4 can leave a half-written page. [[Z|an in place filesystem such as ext4 can have half of a 8KB record be old while the other half would be new]] [[D|might lead to either unrecoverable data corruption, or silent data corruption, after a system failure]]
+- **Keep `data=ordered`,** the default. File contents go to the disk before the notes that point to them. `data=journal` writes all new data twice. [[E|All data are forced directly out to the main file system prior to its metadata being committed to the journal]] [[E|All new data is written to the journal first, and then to its final location]]
+- **Keep write barriers on.** They keep the order of the journal right even if the disk has a volatile cache. [[E|Write barriers enforce proper on-disk ordering of journal commits]]
+- **The number of files is fixed when you format.** Each table has several files, and each needs an entry. Thousands of small tables or databases can use them up. Check with `df -i`. [[I|Inode tables are statically allocated at mkfs time]] [[G|Each table and index is stored in a separate file]]
+- **The end of a checkpoint is the heavy moment.** Many table files are synced one after another. Files that grew need the journal. See {checkpoints}. [[Q|fsync them down to disk before completing the next checkpoint]] [[F|What we do is just kick off a commit and wait on it]]
+```sh
+findmnt -T /var/lib/postgresql -o SOURCE,FSTYPE,OPTIONS
+df -i /var/lib/postgresql
+```
+# dev
+- **A sync, step by step.** First, `ext4_sync_file` writes the changed pages of this file and waits. Then it takes the number of the last journal transaction that this file needs. Then it commits up to that transaction and waits again. If needed, it flushes the cache of the disk. [[F|ret = file_write_and_wait_range(file, start, end)]] [[F|tid_t commit_tid = datasync ? ei->i_datasync_tid : ei->i_sync_tid]] [[F|return ext4_fc_commit(journal, commit_tid)]] [[F|err = blkdev_issue_flush(inode->i_sb->s_bdev)]]
+- **Two numbers, and why they matter here.** For `fsync` and for `fdatasync`, ext4 remembers separate transactions. Overwriting a block that is already there changes the modification time, but `fdatasync` does not need that. So for a prepared log file, its number stays old. That transaction has been on disk for long, and nobody has to wait for the journal. The last sentence follows from the code and was not measured for this page. [[H|Transactions that contain inode's metadata needed to complete fsync and fdatasync, respectively]] [[Y|does not flush modified metadata unless that metadata is needed]] [[F|tid_t commit_tid = datasync ? ei->i_datasync_tid : ei->i_sync_tid]]
+- **Shared package.** A journal transaction holds the notes about all files that changed at that time. A sync that does need the journal sends the others along. [[E|logically groups metadata information related to data changes with the data blocks into a single unit called a transaction]] [[C|Now start flushing things to disk, in the order they appear on the transaction lists]] [[R|This file manages transactions (compound commits managed by the journaling code) and handles (individual atomic operations by the filesystem).]]
+- **Small steps when a table grows.** PostgreSQL uses `posix_fallocate` only for more than 8 pages at once, because the call defeats the late choice of the place (delayed allocation). [[M|we don't use FileFallocate() for small extensions, as it defeats delayed allocation on some filesystems]]
+- **Rename.** PostgreSQL does not rely on the file system for a safe rename. `durable_rename` syncs the file before, and the file and its directory after. [[T|using fsync on the old filename and the possibly existing target filename before the rename, and the target file and directory after]]
+- **Fast commits** store only the difference and can make a sync shorter. You have to switch them on, when you create the file system or later with `tune2fs`. [[J|fast commits which help reduce commit latency significantly]] [[U|Enable fast commit journaling feature to improve fsync latency]] [[J|In fast commit mode, Ext4 only stores the minimal delta needed to recreate the affected metadata in fast commit space that is shared with JBD2.]] [[J|This feature needs to be enabled at mkfs time.]]
+- **Checksums** exist only for the structures of ext4. Whether the content of a table is right is checked by PostgreSQL. See {checksums}. [[K|metadata checksums were added to all major ext4 and jbd2 data structures]]
+# scene
+rows: ["be cp", "txn", "seg tab", "jr"]
+nodes:
+  be: {t: "Commit", s: "waits for the log", k: actor}
+  cp: {t: "Another program", s: "makes a file longer", k: actor}
+  txn: {t: "Open package of notes, in memory", k: strip, cells: ".|.|."}
+  seg: {t: "WAL file, prepared with zeros", k: strip, cells: "r1+|0+|0+|0+"}
+  tab: {t: "Some other file", k: strip, cells: "a+|.|."}
+  jr: {t: "Journal of ext4 on disk", k: strip, cells: ".|.|."}
+steps:
+- {t: "The log file has its full length from the beginning. The free part contains zeros. [[X|Zero-fill the file]]", on: "seg"}
+- {t: "Another program makes a file longer. ext4 has to note the new length, first in memory. [[E|logically groups metadata information related to data changes with the data blocks into a single unit called a transaction]]", on: "cp txn tab", fl: "cp>txn", set: {txn: {cells: "new length*|.|."}, tab: {cells: "a+|b*|."}}}
+- {t: "A commit writes record r2 over the zeros and calls fdatasync. Length and blocks of the log file stay the same. [[X|fdatasync(2) or O_DSYNC will be sufficient to sync future writes to the log file]]", on: "be seg", fl: "be>seg", set: {seg: {cells: "r1+|r2+|0+|0+"}}}
+- {t: "No note about the log file is waiting, so the journal is not needed. The commit is done. [[Y|does not flush modified metadata unless that metadata is needed]]", on: "be txn", set: {be: {s: "confirmed", c: disk}}}
+- {t: "Without the prepared file it would be different: each commit would have to send the package to the journal and wait. [[F|What we do is just kick off a commit and wait on it]]", on: "txn jr", fl: "txn>jr", set: {txn: {cells: ".|.|."}, jr: {cells: "new length+|commit+|."}}}
+
+@ fs-xfs | How XFS works | File system
+sum: **XFS divides the disk into regions that can work side by side, and writes its notes in batches.** Like ext4 it changes pages in place. In addition, it can copy whole files in an instant. [[O|the physical space is split into pieces known as allocation groups]] [[D|XFS is doing aggregation of transactions in memory]] [[U|it is supported on Linux (kernel 4.5 or later) with Btrfs and XFS (on file systems created with reflink support)]]
+src: O=k:filesystems/xfs/xfs-online-fsck-design D=k:filesystems/xfs/xfs-delayed-logging-design X=k:admin-guide/xfs R=k:filesystems/xfs/xfs-self-describing-metadata F=c:fs/xfs/xfs_file.c I=c:fs/xfs/xfs_iomap.c L=s:access/transam/xlog.c U=d:ref/pgupgrade C=d:config W=d:wal E=k:admin-guide/ext4 M=s:storage/smgr/md.c K=c:fs/jbd2/transaction.c Y=n:fsync.2
+rel: file-systems, fs-ext4, fsync, wal-segments, file-cloning, torn-pages
+par: wal_init_zero, wal_recycle, full_page_writes, file_copy_method, file_extend_method
+# plain
+**Several regions instead of one.** XFS divides the disk into pieces called allocation groups. Picture a supermarket with several checkouts. Many processes can write at the same time and get in each other's way less often. PostgreSQL has one process for each connection, so many files are often in work at the same time. [[O|the physical space is split into pieces known as allocation groups]] [[O|Sharding enables better performance on highly parallel systems]] [[X|It is completely multi-threaded, can support large files and large filesystems]]
+**A log that is written in batches.** XFS has a journal for its own notes, called the log. This is not the write-ahead log of PostgreSQL. A change counts as done as soon as it is noted in memory. Many changes are collected and written together. A program waits for that only if it asks, for example with a sync. [[D|all high level transactions are asynchronous by default]] [[D|only when a user operation requires a synchronisation point to occur (e.g. fsync)]]
+**What happens at a commit.** PostgreSQL writes a record into a log file that has had its full length from the start, and calls `fdatasync`. XFS writes the data and waits. Then it looks whether any note about this file has to go to the disk. If only existing blocks were overwritten, there is none. It just empties the cache of the disk. [[L|fdatasync(2) or O_DSYNC will be sufficient to sync future writes to the log file]] [[F|error = file_write_and_wait_range(file, start, end)]] [[F|This can only happen for fdatasync/O_DSYNC if we were overwriting an already allocated file and thus do not have any metadata to commit]]
+**What it does not do.** Only the structure is in the log of XFS, not the content of your tables. After a power cut, a page can be half written, and PostgreSQL repairs it with its own log. See {torn-pages}. [[E|a similar level of journaling as that of XFS and JFS in its default mode - metadata journaling]] [[W|during crash recovery PostgreSQL can restore partially-written pages from WAL]]
+# ops
+- **Keep `wal_init_zero` and `wal_recycle` on.** They are the defaults. The cheap commit above depends on log files that already have all their blocks. [[C|this option causes new WAL files to be filled with zeroes]] [[F|we were overwriting an already allocated file and thus do not have any metadata to commit]]
+- **Keep `full_page_writes` on.** The journal of XFS does not protect the content of pages. [[E|a similar level of journaling as that of XFS and JFS in its default mode - metadata journaling]] [[C|might lead to either unrecoverable data corruption, or silent data corruption, after a system failure]]
+- **Quick copies.** If the file system was created with reflink support, `pg_upgrade --clone` and `file_copy_method = clone` can copy large databases almost at once. See {file-cloning}. [[U|near-instantaneous copying of the data files]] [[C|giving the kernel the opportunity to share disk blocks]]
+- **Tables can look too big for a while.** XFS reserves room behind the end of a growing file, so that its blocks lie next to each other. The larger the file, the more it reserves. When space gets tight, it gives unused room back. So `du` can show more than PostgreSQL does. [[F|XFS aggressively preallocates post-EOF space to generate contiguous allocations]] [[I|dynamically increase the preallocation size as the size of the file grows]] [[F|try to free up some lingering preallocated space before returning an error]]
+- **Use `fstrim`, not the mount option `discard`.** The kernel documentation calls the cost of `discard` severe. [[X|It is currently recommended that you use the fstrim application to discard unused blocks rather than the discard mount option because the performance impact of this option is quite severe]]
+```sh
+findmnt -T /var/lib/postgresql -o SOURCE,FSTYPE,OPTIONS
+xfs_info /var/lib/postgresql | grep reflink
+fstrim -v /var/lib/postgresql
+```
+# dev
+- **A sync, step by step.** `xfs_file_fsync` writes the changed pages and waits. Then it takes the number of the last logged change of this file and writes the log up to there. If nothing was logged, no log write is needed. [[F|error = file_write_and_wait_range(file, start, end)]] [[F|we just have to push the journal to the required sequence number than holds the updates]] [[F|return xfs_log_force_seq(ip->i_mount, seq, XFS_LOG_SYNC]]
+- **Light and full syncs** have separate numbers, so `fdatasync` does not wait for changes that it does not need, such as a new modification time. [[F|We track datasync commits separately to full sync commits]] [[Y|do not require flushing because they are not necessary for a subsequent data read to be handled correctly.]]
+- **Why others can go on.** While one batch is being written, XFS starts a new, empty one at once. ext4 can also start a new transaction in the same way. [[D|This allows us to unlock the CIL immediately after transfer of all the committed items]] [[D|allows new transactions to be issued while we are formatting the checkpoint into the log]] [[K|Wait until running transaction passes to T_FLUSH state and new transaction can thus be started]]
+- **How a table grows.** For more than 8 pages, PostgreSQL reserves the room with `posix_fallocate`. For less it writes zeros, so that the late choice of the place still works. [[M|we don't use FileFallocate() for small extensions, as it defeats delayed allocation on some filesystems]]
+- **How much room is reserved** depends on the free space. When less than 5% is free, XFS reserves much less. `allocsize` sets a fixed value instead. [[I|The closer the filesystem is to being full, the smaller the maximum preallocation]] [[X|Specifying a fixed allocsize value turns off the dynamic behaviour]] [[I|if (freesp < low_space[XFS_LOWSP_5_PCNT]) {]]
+- **Checksums** exist only for the structures of XFS. See {checksums} for those of PostgreSQL. [[R|adding CRC32c validation to the metadata block]]
+# scene
+rows: ["be ld", "cil", "seg tab", "lg"]
+nodes:
+  be: {t: "Commit", s: "fdatasync", k: actor}
+  ld: {t: "COPY into a table", s: "the file grows", k: actor}
+  cil: {t: "Notes of XFS, in memory", k: strip, cells: ".|.|."}
+  seg: {t: "WAL file, region 1", k: strip, cells: "r1+|0+|0+"}
+  tab: {t: "Table file, region 2", k: strip, cells: "p1+|.|.|."}
+  lg: {t: "Log of XFS on disk", k: strip, cells: ".|.|."}
+steps:
+- {t: "Two processes work at once. In this example their files are in different regions of the disk. [[O|Sharding enables better performance on highly parallel systems]]", on: "be ld seg tab"}
+- {t: "COPY makes a table longer. XFS notes the new blocks in memory. Nobody waits. [[D|XFS is doing aggregation of transactions in memory]]", on: "ld cil tab", fl: "ld>cil", set: {tab: {cells: "p1+|p2*|p3*|."}, cil: {cells: "p2, p3*|.|."}}}
+- {t: "A commit writes record r2 over prepared zeros. Nothing about the file has to be noted. [[F|we were overwriting an already allocated file and thus do not have any metadata to commit]]", on: "be seg", fl: "be>seg", set: {seg: {cells: "r1+|r2+|0+"}}}
+- {t: "So the commit is confirmed without writing the log of XFS. [[F|thus do not have any metadata to commit]]", on: "be", set: {be: {s: "confirmed", c: disk}}}
+- {t: "Later a checkpoint syncs the table. Now the notes have to go to the disk, all of them together. [[F|we just have to push the journal to the required sequence number than holds the updates]] [[D|we need to write the entire CIL in a single log transaction]]", on: "cil lg tab", fl: "cil>lg", set: {ld: {t: "Checkpoint", s: "fsync"}, tab: {cells: "p1+|p2+|p3+|."}, cil: {cells: ".|.|."}, lg: {cells: "p2, p3+|commit+|."}}}
+
+@ fs-zfs | How ZFS works | File system
+sum: **ZFS never overwrites a block that is in use, so there are no half-written pages.** It checks everything that it reads. The price is extra copying for small changes and a cache that needs its own memory. [[W|a block that is in use is never overwritten]] [[Z|ZFS will never commit a partial write]] [[V|Every read verifies the block's checksum]] [[K|ZFS has one read cache in RAM (the ARC)]]
+src: W=z:Basic~Concepts/Copy-on-write K=z:Basic~Concepts/Pool~Structure/Caching Z=z:Performance~and~Tuning/Workload~Tuning V=z:Basic~Concepts/Operations/Scrub~and~Resilver S=z:Basic~Concepts/Datasets/Snapshots~and~Clones M=o:man/man4/zfs.4 P=o:man/man7/zfsprops.7 I=o:module/zfs/zil.c C=d:config L=d:wal B=d:backup
+rel: file-systems, torn-pages, page-cache, fsync, checksums, backup
+par: full_page_writes, wal_init_zero, wal_recycle, wal_compression, shared_buffers
+# plain
+**New data always goes to a new place.** When a part of a file changes, ZFS writes a new copy elsewhere and then switches over. Changes are collected for a few seconds, and the whole group becomes valid at once or not at all. After a power cut you never see half a change. [[W|a block that is in use is never overwritten]] [[W|commits atomically or not at all]] [[W|the pool comes back at the last committed one]] [[W|A group closes when zfs_txg_timeout elapses — 5 seconds by default — or when enough dirty data has accumulated.]]
+**What this means for PostgreSQL.** On many file systems, a page of 8 kB can be half written, and PostgreSQL has to put copies of whole pages into its log. On ZFS this cannot happen as long as the record is not smaller than a page. So you may turn off `full_page_writes`, and less data goes into the log. Both manuals say so. [[L|If you have file-system software that prevents partial page writes (e.g., ZFS), you can turn off this page imaging by turning off the full_page_writes parameter]] [[Z|Configure full_page_writes = off for PostgreSQL, as ZFS will never commit a partial write]] [[C|at the price of increasing the amount of data that must be written to WAL]] [[Z|But do not do this if you set recordsize < 8K for some reason]]
+**Large units.** The unit that ZFS copies and checks is a record. By default it is up to 128 KB long. If PostgreSQL changes one page of 8 kB in it, ZFS reads the whole record, changes it and writes a new one. It is like having to copy a whole chapter in order to correct one word. [[Z|ZFS datasets use an internal recordsize of 128KB by default]] [[W|Changing part of a record means reading the whole record, modifying it, and writing a new one]] [[Z|Record sizes of up to 16M are supported with the large_blocks pool feature]]
+**What happens at a commit.** The log of PostgreSQL is synced. ZFS does not wait for the whole group. It writes the change at once into its own small log, the **ZIL**. After a crash it replays the ZIL. So there are two logs, one on top of the other. [[W|it records synchronous writes immediately so they can be replayed if the system dies before the txg commits]] [[I|will be replayed when that dataset is first instantiated]]
+**A cache of its own.** ZFS keeps what it has read in the ARC. Together with {shared-buffers}, PostgreSQL then has two caches again. [[K|ZFS has one read cache in RAM (the ARC)]] [[Z|depends on the OS-level file cache for the majority of cache]]
+# ops
+- **`full_page_writes = off`** is possible, with two conditions: `recordsize` is at least 8K, and the settings are never copied to another file system. A replica on ext4 with the same settings would be in danger. [[Z|do not do this if you set recordsize < 8K]] [[Z|if there is any chance that somebody may copy this database config to a non-ZFS system, as PostgreSQL can end up with corrupt data on power loss]]
+- **Make two datasets,** one for the data and one for the log. [[Z|Make separate datasets for PostgreSQL's data and WAL]]
+- **`recordsize`.** The OpenZFS documentation now recommends 32K with LZ4 compression, and says that 64K and 128K work well too. The old advice was 8K. It avoids copying too much, but small records compress badly. [[Z|recordsize=32K (64K also work well, as does the 128K default) on both]] [[Z|to match PostgreSQL's 8K page size to avoid write amplification, but compression often causes even bigger performance improvements]] [[Z|compression is only effective when given larger recordesize]]
+- **`wal_init_zero = off` and `wal_recycle = off`** can save work. Zeros and old files help only where blocks are overwritten in place. Measure it. [[C|Copy-On-Write (COW) file systems may not benefit from this technique, so the option is given to skip the unnecessary work]] [[C|On COW file systems, it may be faster to create new ones, so the option is given to disable this behavior]]
+- **Slow commits?** By default the ZIL is on the same disks as the data. A separate log device (SLOG) can help, and it must survive a power loss. [[K|by default it is allocated from blocks in the main pool]] [[K|It should be a low-latency device with power-loss protection]]
+- **Never set `sync=disabled`** for data that you need. ZFS would then ignore the syncs of PostgreSQL. [[P|it is very dangerous as ZFS would be ignoring the synchronous transaction demands of applications such as databases or NFS]]
+- **`logbias=throughput`** on the dataset with the data (not the log) can avoid writing large updates twice, but it can scatter small ones badly. [[Z|to avoid writing twice, but be aware that with this setting smaller updates can cause severe fragmentation]] [[Z|experiment with logbias=throughput on PostgreSQL's data to avoid writing twice]]
+- **Limit the ARC** with `zfs_arc_max`, so that shared buffers, `work_mem` and the ARC fit together. By default it may use up to 5/8 of the memory, or all but 1 GB if that is more. [[M|Max size of ARC in bytes]] [[M|The larger of all_system_memory - 1 GiB and 5/8 × all_system_memory will be used as the limit]]
+- **Keep more than 10% free.** Below that, ZFS has to search longer for space. [[Z|Keep pool free space above 10%]] [[W|ZFS is sensitive to how full a pool is]]
+- **Snapshots** can serve as a backup if data, tablespaces and log are caught at the same moment. They also keep old versions of changed blocks, so a busy database makes them grow. [[B|if your data files and WAL log are on different disks, or if tablespaces are on different file systems, it might not be possible to use snapshot backup because the snapshots must be simultaneous]] [[S|blocks only the snapshot references can no longer be freed]]
+```sh
+zfs create -o recordsize=32K -o compression=lz4 -o atime=off tank/pgdata
+zfs create -o recordsize=32K -o compression=lz4 -o atime=off tank/pgwal
+```
+# dev
+- **Three groups in flight.** One transaction group (txg) takes new writes, one is closing, one is being written. A normal write returns as soon as it is in memory. [[W|one open and accepting new writes, one quiescing (closed to new writes, waiting for stragglers), and one syncing to disk]] [[W|an asynchronous write returns as soon as it is in memory]]
+- **Why a prepared log file does not help.** Overwriting the zeros of a WAL file never reuses their blocks. Each write gets a new place anyway. [[W|a block that is in use is never overwritten]]
+- **What remains if zeros are skipped.** With `wal_init_zero = off`, PostgreSQL writes only the last byte, so that the file has its length. [[C|only the final byte is written when the file is created so that it has the expected size]]
+- **Fragmentation.** A table that was written in one go and is then changed at random places does not stay in order. A sequential scan has to jump on the disk. [[W|written sequentially and then modified randomly does not stay sequential]]
+- **Checksums twice.** ZFS checks each block and repairs it if there is a second copy. The {checksums} of PostgreSQL still find mistakes that happen above ZFS. [[V|fetches a good copy, returns it to the application, and rewrites the bad one]] [[L|each data page includes a checksum that is updated when the page is written and verified each time the page is read]]
+- **A limit for unwritten data.** At a {checkpoints|checkpoint}, PostgreSQL can write faster than the disks can follow. At `zfs_dirty_data_max`, ZFS stops new writes until there is room. [[M|Once this limit is exceeded, new writes are halted until space frees up]]
+# scene
+rows: ["u", "arc", "dsk", "zil"]
+nodes:
+  u: {t: "Checkpoint", s: "writes page 3", k: actor}
+  arc: {t: "Record in memory, 4 pages of 8 kB", k: strip, cells: ".|.|.|."}
+  dsk: {t: "Records on disk, 32 KB each", k: strip, cells: "R1+|R2+|.|."}
+  zil: {t: "ZIL, the small log of ZFS", k: strip, cells: ".|.|."}
+steps:
+- {t: "PostgreSQL writes one page of 8 kB. It is a part of record R1. ZFS needs the whole record in memory. [[W|reading the whole record, modifying it, and writing a new one]]", on: "u dsk arc", fl: "dsk>arc", set: {dsk: {cells: "R1^|R2+|.|."}, arc: {cells: "1|2|3|4"}}}
+- {t: "The page is changed in memory. So far the disk still has the old record. [[W|an asynchronous write returns as soon as it is in memory]]", on: "u arc", fl: "u>arc", set: {dsk: {cells: "R1+|R2+|.|."}, arc: {cells: "1|2|3*|4"}}}
+- {t: "PostgreSQL calls fsync. ZFS puts the change into the ZIL and confirms. [[W|it records synchronous writes immediately so they can be replayed if the system dies before the txg commits]]", on: "arc zil", fl: "arc>zil", set: {u: {s: "fsync confirmed"}, zil: {cells: "page 3+|.|."}}}
+- {t: "A few seconds later the new record is written to a free place. If the power fails here, the old one is still complete. [[W|a block that is in use is never overwritten]]", on: "arc dsk", fl: "arc>dsk", set: {dsk: {cells: "R1+|R2+|R1 new*|."}}}
+- {t: "Then ZFS switches over in one step. There was never a moment with half a page. [[W|commits atomically or not at all]] [[Z|ZFS will never commit a partial write]]", on: "dsk zil", set: {arc: {cells: "1|2|3|4"}, dsk: {cells: ".|R2+|R1 new+|."}, zil: {cells: ".|.|."}}}
+
+@ fs-btrfs | How Btrfs works | File system
+sum: **Btrfs writes changes to a new place and checks all data, but a database changes files in just the way that Btrfs likes least.** Each changed page can end up somewhere else on the disk. [[H|Data and metadata are checksummed by default]] [[B|has to be handled by creating a new copy that may lie on a distant location on the physical device]] [[B|The fragmentation is caused by rewrites of the same file data in-place]]
+src: B=b:Defragmentation H=b:ch-checksumming M=b:ch-mount-options A=b:Auto-repair V=b:ch-subvolume-intro K=b:mkfs.btrfs W=b:ch-hardware-considerations U=b:trouble-index R=c:fs/btrfs/file.c Z=b:ch-compression C=d:config L=d:wal G=d:ref/pgupgrade D=d:backup X=c:fs/xfs/xfs_file.c
+rel: file-systems, fs-zfs, torn-pages, file-cloning, checksums, fsync
+par: full_page_writes, wal_init_zero, wal_recycle, file_copy_method, file_extend_method
+# plain
+**Copy on write.** When a program changes a part of a file, Btrfs normally stores the new part somewhere else. It does not write over the old one. Think of a book in which each corrected page is glued in at the end, with a note where it belongs. After many corrections, reading the book from start to end means a lot of turning pages. [[B|has to be handled by creating a new copy that may lie on a distant location on the physical device]] [[M|Enable data copy-on-write for newly created files.]]
+**Why this meets a database at its weak point.** PostgreSQL changes 8 kB pages all over its table files, at each {checkpoints|checkpoint} again. That is exactly the pattern that scatters files on Btrfs. On a spinning disk it is worst, because the arm must move for each piece. [[B|The fragmentation is caused by rewrites of the same file data in-place]] [[B|Fragmentation is the worst problem on rotational hard disks due to the delay caused by moving the drive heads to the distant location]] [[M|workloads that do frequent overwrites]]
+**What you get for it.** Btrfs calculates a checksum before it writes a block and checks it at each read. If there is a second copy, you get the good one. And a copy of a whole database can be made almost at once, because both copies share their blocks. [[H|The checksum is calculated before writing and verified after reading the blocks from devices]] [[A|they can be salvaged if the filesystem has another valid copy]] [[G|near-instantaneous copying of the data files]]
+**What happens at a commit.** The log of PostgreSQL is synced. Btrfs writes the new data to a new place, and then a short note about this file into a special log. In most cases it does not have to finish everything else first. [[R|This logs the inode into the tree log instead of forcing full commits whenever possible]]
+# ops
+- **`nodatacow`: a trade, not a gift.** With this option, new files are overwritten in place, which is quicker for databases. Files that exist already do not change. But checksums and compression are off, and a block can be half written after a crash. Then `full_page_writes` must stay on, and the {checksums} of PostgreSQL are the only ones you have. [[M|Updates in-place improve performance for workloads that do frequent overwrites, at the cost of potential partial writes]] [[M|Nodatacow implies nodatasum, and disables compression]] [[C|might lead to either unrecoverable data corruption, or silent data corruption, after a system failure]] [[M|Enable data copy-on-write for newly created files.]]
+- **`full_page_writes` on Btrfs.** The PostgreSQL manual names only ZFS as an example where you can turn it off. No official statement about Btrfs was found for this page. Leave it on. [[L|If you have file-system software that prevents partial page writes (e.g., ZFS)]]
+- **`wal_init_zero` and `wal_recycle`** are meant for file systems that overwrite in place. On copy-on-write systems it can be faster to turn them off. Measure it. [[C|Copy-On-Write (COW) file systems may not benefit from this technique]] [[C|On COW file systems, it may be faster to create new ones]]
+- **Compression can get lost.** The manual says that current versions of Btrfs switch compression off for files that were extended with `posix_fallocate`. If you want compression, set `file_extend_method = write_zeros`. [[C|Current versions of BTRFS are known to disable compression when this option is used]] [[C|write_zeros extends files by writing out blocks of zero bytes]]
+- **Look at free space in two ways.** Btrfs reserves space for data and for its own notes separately. You can get "no space left" although there seems to be room. A full disk under `pg_wal` stops the server. [[K|The separate allocation of block groups leads to a situation where the space is reserved for the other block group type, is not available for allocation and can lead to ENOSPC state]] [[D|If the file system containing pg_wal/ fills up, PostgreSQL will do a PANIC shutdown]]
+- **Leave `autodefrag` off.** It looks for small random writes into files and puts these places in order again later. Its documentation warns about large databases. [[M|small random writes into files]] [[M|May not be well suited for large database workloads]] [[M|small random writes into files (in a range of tens of kilobytes, currently it's 64KiB) are detected and queued up for the defragmentation process]]
+- **Do not use RAID 5 or 6 of Btrfs.** [[K|RAID5/6 has known problems and should not be used in production]]
+- **Snapshots.** They cost almost nothing at first, because all blocks are shared. A database that changes a lot soon needs space for both versions. And a snapshot on the same disk is not a backup. [[V|A snapshot and the original it was taken from initially share all of the same data blocks]] [[V|A snapshot is not a backup]]
+```sh
+findmnt -T /var/lib/postgresql -o SOURCE,FSTYPE,OPTIONS
+btrfs filesystem usage /var/lib/postgresql
+btrfs scrub start /var/lib/postgresql
+```
+# dev
+- **A sync, step by step.** `btrfs_sync_file` starts to write the changed pages of this file. Then it locks the file, waits for the pages and notes the file in the tree log. Then it releases the lock and writes the tree log to the disk. [[R|btrfs_inode_lock(inode, BTRFS_ILOCK_MMAP)]] [[R|ret = filemap_fdatawait_range(inode->vfs_inode.i_mapping, start, end)]] [[R|This logs the inode into the tree log]] [[R|It drops the inode mutex before doing the tree log commit]]
+- **A difference to ext4 and XFS.** There, a prepared log file needs no new notes at a commit. Here each write gets a new place, so there is always something to note. This follows from the design and was not measured. [[B|has to be handled by creating a new copy]] [[R|This logs the inode into the tree log]] [[X|This can only happen for fdatasync/O_DSYNC if we were overwriting an already allocated file and thus do not have any metadata to commit.]]
+- **When it costs more.** The tree log cannot be used in every case. Then a sync needs a full commit of the file system. The regular commit runs every 30 seconds by default. [[R|instead of forcing full commits whenever possible]] [[M|default: 30]] [[M|Set the interval of periodic transaction commit]]
+- **Damage is reported as a read error.** If there is no good copy, PostgreSQL gets an I/O error instead of wrong data. [[W|Read failures are caught on the levels below the filesystem and are returned to the user as EIO]] [[U|Checksum errors also lead to EIO, there isn't an established error for checksum validation errors]]
+- **Damage in data that nobody reads** is not noticed. Run a scrub from time to time. [[A|If there are multiple copies of data and one of them is damaged but not read by the user application, then this is not detected]] [[A|the scrub operation must be initiated manually]]
+- **Compression** is off by default. If you turn it on, Btrfs tests the first part of each file and skips files that do not get smaller. [[M|(default: off, level support since: 5.1)]] [[Z|If the first portion of data being compressed is not smaller than the original, the compression of the whole file is disabled]]
+# scene
+rows: ["cp", "d1", "q"]
+nodes:
+  cp: {t: "Checkpoint", s: "writes changed pages", k: actor}
+  d1: {t: "A table on disk", k: strip, cells: "1+|2+|3+|4+|.|.|.|."}
+  q: {t: "Sequential scan", s: "1 run", k: actor}
+steps:
+- {t: "The table was loaded in one go. Its pages lie next to each other. [[B|make the layout of the file extents to be more linear]]", on: "d1 q"}
+- {t: "Page 2 was changed. Btrfs writes the new version to a free place. [[B|has to be handled by creating a new copy that may lie on a distant location on the physical device]]", on: "cp d1", fl: "cp>d1", set: {d1: {cells: "1+|2~|3+|4+|.|2*|.|."}}}
+- {t: "At the next checkpoint it is page 3, then page 2 once more. Each time a new place is used. [[B|The fragmentation is caused by rewrites of the same file data in-place]]", on: "cp d1", fl: "cp>d1", set: {d1: {cells: "1+|.|3~|4+|3+|2~|.|2*"}}}
+- {t: "A scan from page 1 to 4 now has to jump. On a spinning disk each jump takes time. [[B|the delay caused by moving the drive heads to the distant location]]", on: "d1 q", fl: "d1>q", set: {d1: {cells: "1^|.|.|4^|3^|.|.|2^"}, q: {s: "4 pieces instead of 1", c: dirty}}}
+
+@ remote-storage | NFS, SAN and network disks | File system
+sum: **PostgreSQL can run on network storage, but it treats it like a local disk.** With NFS, one mount option is a must, and one setting on the server decides whether a sync is real. [[R|PostgreSQL does nothing special for NFS file systems, meaning it assumes NFS behaves exactly like locally-connected drives]] [[R|the file system is mounted using the hard option]] [[R|it is strongly recommended to use the sync export option on the NFS server]]
+src: R=d:runtime Y=n:fsync.2 N=n:rename.2 O=n:open.2 H=d:high-availability W=d:wal T=d:ref/pgtestfsync M=s:utils/init/miscinit.c P=s:postmaster/postmaster.c I=s:utils/pidfile.h
+rel: fsync, file-systems, startup-shutdown, failover, backup
+par: fsync, wal_sync_method, data_directory
+# plain
+A disk can sit in the machine or somewhere on the network. **Block storage**, such as iSCSI, a SAN or a cloud volume, looks like a disk, and your machine puts its own file system on it. **NFS** shares files, and another computer runs the file system. [[R|either via NFS or a lower-level protocol such as iSCSI]] [[R|the storage appears as a block device and any available file system can be created on it]]
+PostgreSQL does not notice the difference. It writes and syncs as always. So everything depends on whether the network storage keeps the same promises as a disk. [[R|it assumes NFS behaves exactly like locally-connected drives]]
+The most important promise is `fsync`. Some NFS servers answer "done" when the data is only in their memory. If such a server loses power, confirmed commits are gone, and the database can be damaged. [[R|an fsync or equivalent on the NFS client is not actually guaranteed to reach permanent storage on the server, which could cause corruption similar to running with the parameter fsync off]]
+# ops
+- **Mount with `hard`.** If the network fails, processes then wait. With `soft`, the call is broken off, and PostgreSQL gets an error, because it does not repeat such calls. [[R|indefinitely if there are network problems]] [[R|PostgreSQL will not repeat system calls interrupted in this way, so any such interruption will result in an I/O error being reported]]
+- **Export with `sync`** on the server. The mount option `sync` on the client is not needed. [[R|it is strongly recommended to use the sync export option on the NFS server]] [[R|It is not necessary to use the sync mount option]]
+- **Do not trust the defaults.** They differ between vendors and versions. Write both options down explicitly. [[R|The defaults of these mount and export options differ between vendors and versions]]
+- **Never two servers on one directory.** With shared storage, only one server may run on the files at a time. If two do, the data will probably be damaged. [[H|the standby server should never access the shared storage while the primary server is running]] [[H|having only one copy of the database]] [[P|Data corruption is likely to ensue from that anyway, but we can minimize the damage by aborting ASAP.]]
+- **Measure the distance.** Each commit waits for a sync, and a sync crosses the network. `pg_test_fsync` shows how long that takes. [[T|average file sync operation time in microseconds for each wal_sync_method]] [[W|only the WAL file needs to be flushed to disk to guarantee that a transaction is committed]]
+# dev
+- **No file locks needed.** PostgreSQL does not use functions that are known to behave differently on NFS, such as file locking. [[R|PostgreSQL does not use any functionality that is known to have nonstandard behavior on NFS, such as file locking]]
+- **What protects the directory instead.** The file `postmaster.pid` holds the process ID and the key of a shared memory block. A starting server checks whether both still exist on its own machine. So a second machine cannot notice the first. See {startup-shutdown}. [[M|These routines are used to create both a data-directory lockfile ($DATADIR/postmaster.pid)]] [[M|Normally kill() will fail with ESRCH if the given PID doesn't exist]] [[I|shared memory key (empty on Windows)]] [[R|This is used to prevent multiple server instances from running in the same data directory]]
+- **Late "disk full".** On NFS, missing space may show up only at `fsync`. [[Y|which does not allocate space at the time of a write]]
+- **Rename can report a false failure.** If the NFS server crashes at the wrong moment, a repeated request fails even though the rename worked. [[N|you can not assume that if the operation failed, the file was not renamed]]
+- **Direct I/O** bypasses only the cache of the client. [[O|will bypass the page cache only on the client]]
+# scene
+rows: ["pg", "nc", "srv", "dsk"]
+nodes:
+  pg: {t: "PostgreSQL", s: "COMMIT", k: actor}
+  nc: {t: "NFS client", s: "mounted with hard"}
+  srv: {t: "Memory of the NFS server", k: strip, cells: ".|.|."}
+  dsk: {t: "Disk of the NFS server", k: strip, cells: ".|.|."}
+steps:
+- {t: "A commit writes its record and calls fsync. The client sends it to the server. [[R|PostgreSQL issues fsync calls at appropriate times to flush the write caches]]", on: "pg nc srv", fl: "pg>nc nc>srv", set: {srv: {cells: "r1*|.|."}}}
+- {t: "A server with the option async answers at once. The record is only in its memory. [[R|not actually guaranteed to reach permanent storage on the server]]", on: "srv pg", fl: "srv>nc nc>pg", set: {pg: {s: "thinks it is safe", c: dirty}}}
+- {t: "The server loses power. The commit was confirmed, but it is gone. [[R|which could cause corruption similar to running with the parameter fsync off]]", on: "srv dsk", set: {srv: {cells: ".|.|."}}}
+- {t: "With the option sync, the server writes to its disk first and answers then. [[R|it is strongly recommended to use the sync export option on the NFS server]]", on: "srv dsk pg", fl: "srv>dsk dsk>srv srv>nc nc>pg", set: {srv: {cells: "r1|.|."}, dsk: {cells: "r1+|.|."}, pg: {s: "is safe", c: disk}}}
+
+@ file-cloning | Copying a database in an instant | File system
+sum: **On some file systems, a copy of a file needs no copying: both files point to the same blocks until one of them changes.** PostgreSQL can use this for new databases, for upgrades and for backups. [[C|giving the kernel the opportunity to share disk blocks]] [[U|This can result in near-instantaneous copying of the data files]]
+src: C=d:config U=d:ref/pgupgrade D=d:ref/create_database P=s:storage/file/copydir.c R=n:copy_file_range.2 K=d:ref/pg_combinebackup S=b:ch-subvolume-intro X=s:commands/dbcommands.c B=b:Reflink L=z:Basic~Concepts/Data~Storage/Block~Cloning F=s:bin/pg_upgrade/file.c O=s:bin/pg_combinebackup/copy_file.c E=b:Defragmentation
+rel: fs-xfs, fs-btrfs, file-systems, backup, catalog, data-directory
+par: file_copy_method
+# plain
+Suppose you want a copy of a book for a friend. Instead of copying all pages, you put a second name on the cover. Both of you read the same book. Only when somebody wants to change a page is that page copied. This is called a **reflink** or a clone. [[U|efficient file cloning (also known as "reflinks" on some systems)]] [[B|a type of shallow copy of file data that shares the blocks but otherwise the files are independent and any change to the file will not affect the other]]
+`pg_upgrade --clone` supports Btrfs and XFS on Linux, and APFS on macOS. ZFS can clone blocks too, through the call `copy_file_range`. For a database of 500 GB, that is the difference between many minutes and a moment. [[U|it is supported on Linux (kernel 4.5 or later) with Btrfs and XFS (on file systems created with reflink support), and on macOS with APFS]] [[U|near-instantaneous copying of the data files]] [[L|a program has to ask for it, normally via copy_file_range(2)]]
+# ops
+- **A copy of a database for tests.** Set `file_copy_method = clone` and use the strategy `FILE_COPY`. By default, `CREATE DATABASE` copies page by page through the log, which suits small templates. [[D|The FILE_COPY strategy is affected by the file_copy_method setting]] [[D|This is the most efficient strategy in cases where the template database is small, and therefore it is the default]] [[D|the database will be copied block by block and each block will be separately written to the write-ahead log]]
+- **What `FILE_COPY` costs.** It writes little into the log, but it forces a {checkpoints|checkpoint} before and after. In some situations this can slow down the whole server. [[D|it also forces the system to perform a checkpoint both before and after the creation of the new database]] [[D|In some situations, this may have a noticeable negative impact on overall system performance.]]
+- **Upgrades.** `pg_upgrade --clone` leaves the old server usable. `--link` uses hard links: it is quick on more file systems, but you cannot use the old server after the new one has started. `--swap` can be fastest with very many tables, but the old server is lost as soon as the files are being moved. [[U|giving the speed advantages of -k/--link while leaving the old cluster untouched]] [[U|you will not be able to access your old cluster once you start the new cluster after the upgrade]] [[U|This mode can outperform --link, --clone, --copy, and --copy-file-range, especially on clusters with many relations]] [[U|once the file transfer step begins, the old cluster will be destructively modified and therefore will no longer be safe to start]]
+- **Backups.** `pg_combinebackup --clone` puts incremental backups together in the same way. See {backup}. [[K|Use efficient file cloning (also known as "reflinks" on some systems) instead of copying files to the new data directory]]
+- **It is not a second copy for safety.** Both files share the same blocks on the same disk. [[S|initially share all of the same data blocks]]
+```sql
+SET file_copy_method = 'clone';
+CREATE DATABASE shop_test TEMPLATE shop STRATEGY FILE_COPY;
+```
+# dev
+- **The system call** behind `file_copy_method = clone` on Linux is `copy_file_range`. It copies inside the kernel, and the file system may share blocks instead. PostgreSQL asks for 1 MB at a time. `pg_upgrade --clone` and `pg_combinebackup --clone` use another call, `FICLONE`. It shares the blocks or ends with an error. [[R|performs an in-kernel copy between two file descriptors]] [[R|gives filesystems an opportunity to implement "copy acceleration" techniques, such as the use of reflinks]] [[P|nbytes = copy_file_range(srcfd, NULL, dstfd, NULL, 1024 * 1024, 0)]] [[F|if (ioctl(dest_fd, FICLONE, src_fd) < 0)]] [[O|if (ioctl(dest_fd, FICLONE, src_fd) < 0)]]
+- **If the file system cannot share,** the same call may still make a real copy. [[U|on others it may still copy blocks, but do so via an optimized path]]
+- **It is also used** by `ALTER DATABASE … SET TABLESPACE`. [[X|causing the lstat() call in copydir() to fail with ENOENT]] [[C|SET TABLESPACE ...]]
+- **Later changes cost more.** The first change of a shared block needs a new block, so a cloned database gets scattered while it is used. [[B|any change to the file will not affect the other]] [[E|has to be handled by creating a new copy that may lie on a distant location on the physical device]]
+# scene
+rows: ["a b", "dsk", "m"]
+nodes:
+  a: {t: "Database shop", s: "files point to 1 2 3", k: actor}
+  b: {t: "Database shop_test", s: "does not exist yet", c: ghost}
+  dsk: {t: "Blocks on disk", k: strip, cells: "1+|2+|3+|.|.|."}
+  m: {t: "Blocks in use", s: "3"}
+steps:
+- {t: "A normal copy would write every block again and need twice the space. [[P|copy_file(fromfile, tofile)]]", on: "a dsk"}
+- {t: "A clone writes only notes: the new files point to the same blocks. [[U|near-instantaneous copying of the data files]]", on: "a b dsk", fl: "a>dsk b>dsk", set: {b: {s: "files point to 1 2 3", c: mem}}}
+- {t: "Somebody changes a row in the test database. Block 2 gets a new version, only for the copy. [[B|any change to the file will not affect the other]]", on: "b dsk m", fl: "b>dsk", set: {b: {s: "files point to 1 4 3"}, dsk: {cells: "1+|2+|3+|4*|.|."}, m: {s: "4 instead of 6"}}}
+- {t: "The original still sees its old block. Both databases are independent. [[B|otherwise the files are independent]]", on: "a dsk", set: {dsk: {cells: "1+|2+|3+|4+|.|."}}}

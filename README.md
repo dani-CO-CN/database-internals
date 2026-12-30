@@ -6,6 +6,7 @@ Illustrated guides to how databases work inside. Every claim links to a quote fr
 | --- | --- | --- |
 | MongoDB | MongoDB 9.0.9 and WiredTiger | `guides/mongodb` |
 | Elasticsearch | Elasticsearch 9.6.0 and Lucene 10.5.2 | `guides/elasticsearch` |
+| PostgreSQL | PostgreSQL 19.0 | `guides/postgresql` |
 
 The site: https://dani-co-cn.github.io/database-internals/
 

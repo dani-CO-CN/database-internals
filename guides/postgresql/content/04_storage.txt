@@ -1,0 +1,310 @@
+@ data-directory | What is in the data directory | Storage
+sum: **Nearly everything that a PostgreSQL server knows is in one directory, usually called `PGDATA`.** Tables are in `base`, the log is in `pg_wal`, and one small file, `pg_control`, tells where recovery has to start. Only tablespaces, and sometimes the configuration files, are elsewhere. [[D|the configuration and data files used by a database cluster are stored together within the cluster's data directory, commonly referred to as PGDATA]] [[D|Subdirectory containing per-database subdirectories]] [[D|Subdirectory containing WAL (Write Ahead Log) files]] [[W|the checkpoint's position is saved in the file pg_control]] [[D|are traditionally stored in PGDATA, although it is possible to place them elsewhere.]] [[D|Each user-defined tablespace has a symbolic link inside the PGDATA/pg_tblspc directory, which points to the physical tablespace directory]]
+src: D=d:storage W=d:wal T=d:manage-ag I=d:ref/initdb B=d:backup M=s:utils/init/miscinit.c
+rel: relation-files, wal, commit-log, control-file, backup, fs-path
+par: data_directory, default_tablespace, temp_tablespaces
+# plain
+Think of a warehouse with a fixed floor plan. [[D|The PGDATA directory contains several subdirectories and control files]]
+- `base/` has one room for each database. The room number is the OID of the database. [[D|For each database in the cluster there is a subdirectory within PGDATA/base, named after the database's OID in pg_database]]
+- `global/` has the tables that all databases share, such as the list of databases. [[D|Subdirectory containing cluster-wide tables, such as pg_database]]
+- `pg_wal/` has the {wal|write-ahead log}. [[D|Subdirectory containing WAL (Write Ahead Log) files]]
+- `pg_xact/` says for each transaction whether it was committed. See {commit-log}. [[D|Subdirectory containing transaction commit status data]]
+- `pg_multixact/` is for rows that several transactions lock together. See {multixacts}. [[D|Subdirectory containing multitransaction status data (used for shared row locks)]]
+- `pg_tblspc/` has links to directories outside, the **tablespaces**. [[D|Subdirectory containing symbolic links to tablespaces]]
+- `pg_replslot/` remembers what replicas still need. See {replication-slots}. [[D|Subdirectory containing replication slot data]]
+# ops
+- **Never delete files here by hand.** Without the files in `pg_xact` and `pg_wal`, data is lost or cannot be read. [[W|any changes that have not been applied to the data pages can be redone from the WAL records]] [[D|Subdirectory containing transaction commit status data]] [[B|the information contained in these files is not usable without the commit log files, pg_xact/*, which contain the commit status of all transactions.]]
+- **Put `pg_wal` on its own disk** if writes are the bottleneck. `initdb --waldir` does that, or move it and set a link while the server is stopped. [[W|It is advantageous if the WAL is located on a different disk from the main database files]] [[W|moving the pg_wal directory to another location (while the server is shut down, of course) and creating a symbolic link]] [[I|This option specifies the directory where the write-ahead log should be stored.]]
+- **Tablespaces are part of the server.** If you lose one, the whole server may not start. Never put one on a RAM disk. [[T|if you lose a tablespace (file deletion, disk failure, etc.), the database cluster might become unreadable or unable to start]] [[T|Placing a tablespace on a temporary file system like a RAM disk risks the reliability of the entire cluster]]
+- **One tablespace per file system is enough.** You cannot control where the file system puts a file. [[T|There is usually not much point in making more than one tablespace per logical file system]]
+# dev
+- **Below a tablespace** there is a directory with the version in its name, then one per database. [[D|a subdirectory with a name that depends on the PostgreSQL server version]] [[D|there is a subdirectory for each database that has elements in the tablespace, named after the database's OID.]]
+- **Temporary files** of sorts are in `base/pgsql_tmp`, or in the same place of a temporary tablespace. The name contains the process ID. [[D|are created within PGDATA/base/pgsql_tmp]] [[D|PPP is the PID of the owning backend]]
+- **`PG_VERSION`** holds the major version. The server refuses to start on files of another one. [[D|A file containing the major version number of PostgreSQL]] [[M|errmsg("database files are incompatible with server")]]
+- **`postmaster.pid`** is the lock file of the running server. See {startup-shutdown}. [[D|A lock file recording the current postmaster process ID (PID)]]
+# scene
+rows: ["pg", "base global wal", "db1 db2 ctl seg", "tbl idx"]
+nodes:
+  pg: {t: "PGDATA", c: idle}
+  base: {t: "base/", s: "databases"}
+  global: {t: "global/", s: "shared"}
+  wal: {t: "pg_wal/", s: "the log"}
+  db1: {t: "5/", s: "database postgres", c: idle}
+  db2: {t: "16384/", s: "database shop", c: idle}
+  ctl: {t: "pg_control", c: disk}
+  seg: {t: "…01", s: "16 MB", c: disk}
+  tbl: {t: "16385", s: "table orders", c: disk}
+  idx: {t: "16390", s: "its index", c: disk}
+steps:
+- {t: "Nearly all files of one server are below one directory. Tablespaces are linked from there. [[D|stored together within the cluster's data directory]] [[D|Each user-defined tablespace has a symbolic link inside the PGDATA/pg_tblspc directory, which points to the physical tablespace directory]]", on: "pg base global wal", fl: "pg>base pg>global pg>wal"}
+- {t: "Each database has a directory. Its name is a number, the OID. [[D|named after the database's OID in pg_database]]", on: "base db1 db2", fl: "base>db1 base>db2"}
+- {t: "In it, every table and every index has its own file. [[D|Each table and index is stored in a separate file]]", on: "db2 tbl idx", fl: "db2>tbl db2>idx"}
+- {t: "The control file and the log are what recovery starts with. [[W|the server first reads pg_control and then the checkpoint record]]", on: "global wal ctl seg", fl: "global>ctl wal>seg"}
+
+@ relation-files | One table, several files | Storage
+sum: **A table is a main file plus two small maps, cut into pieces of 1 GB.** One map says where there is free space, the other which pages need no cleaning. [[D|When a table or index exceeds 1 GB, it is divided into gigabyte-sized segments]] [[D|stores information about free space available in the relation]] [[D|to track which pages are known to have no dead tuples]]
+src: V=d:maintenance D=d:storage M=s:storage/smgr/md.c R=r:storage/smgr C=d:ref/create_table H=s:access/heap/hio.c K=d:config E=s:catalog/heap.c
+rel: data-directory, page-layout, free-space-map, visibility-map, fs-path, rewriting
+par: segment_size, file_extend_method
+# plain
+Say the table `orders` has the number 16385. Then you find these files. [[D|these files are named after the table or index's filenode number]]
+- `16385`: the first gigabyte of the rows, `16385.1` the second, and so on, [[D|subsequent segments are named filenode.1, filenode.2, etc]]
+- `16385_fsm`: the {free-space-map}, [[D|named with the filenode number plus the suffix _fsm]]
+- `16385_vm`: the {visibility-map}. [[D|a visibility map, stored in a fork with the suffix _vm]]
+These kinds of files are called **forks**. Together they are one table. [[R|a single smgr relation can be comprised of multiple physical files, called relation forks]]
+The number is the **filenode**. It starts out equal to the OID of the table, but it changes whenever the table is written anew, for example by `TRUNCATE` or `REINDEX`. [[D|while a table's filenode often matches its OID, this is not necessarily the case]] [[D|can change the filenode while preserving the OID]] [[E|If relfilenumber is unspecified by the caller then create storage with oid same as relid.]]
+# ops
+- **Find the file** with `SELECT pg_relation_filepath('orders')`. [[D|shows the entire path (relative to PGDATA) of any relation]]
+- **Files do not shrink by themselves.** Deleted rows leave free space inside the file. It is used again, but only empty pages at the very end are given back. See {vacuum} and {rewriting}. [[V|it will not return the space to the operating system, except in the special case where one or more pages at the end of a table become entirely free]]
+- **Unlogged tables** skip the {wal|write-ahead log}. That is much faster, but the table is empty after a crash, and replicas do not get its rows. [[C|which makes them considerably faster than ordinary tables]] [[C|an unlogged table is automatically truncated after a crash or unclean shutdown]] [[C|are also not replicated to standby servers]] [[C|The contents of an unlogged table are also not replicated to standby servers.]]
+# dev
+- **Layers.** `smgr.c` is the switch, `md.c` ("magnetic disk") works with files and segments, and `fd.c` calls the kernel. [[R|which is really just an interface to the kernel's filesystem operations]] [[R|md.c in turn relies on src/backend/storage/file/fd.c]]
+- **Why 1 GB pieces?** They come from times when file systems could not hold large files. The size is chosen when PostgreSQL is built. [[M|we break relations up into "segment" files that are each shorter than the OS file size limit]] [[D|The segment size can be adjusted using the configuration option --with-segsize]]
+- **Growing.** If several sessions need new pages at the same time, one of them adds more for all, up to 64 pages at once. [[H|Multiply the number of pages to extend by the number of waiters]] [[H|For now we define MAX_BUFFERS_TO_EXTEND_BY to be 64 buffers]]
+- **How space is reserved.** `file_extend_method` decides whether a larger growth uses `posix_fallocate()` or writes zeros. Matters on some file systems. See {fs-btrfs}. [[K|Specifies the method used to extend data files during bulk operations]] [[K|write_zeros extends files by writing out blocks of zero bytes.]] [[K|The write_zeros method is always used when data files are extended by 8 blocks or fewer.]] [[K|(Unix) uses the standard POSIX interface for allocating disk space]]
+- **The init fork** of an unlogged table is an empty copy. After a crash it is copied over the main file. [[D|the initialization fork is copied over the main fork]]
+- **Emptied segments stay as files of size 0,** because other processes may still have them open. [[M|other backends and/or the checkpointer might be holding open file references to such segments]]
+# scene
+rows: ["q", "m0:3 m1:2", "fsm vm"]
+nodes:
+  q: {t: "Table orders, 1.4 GB", k: actor}
+  m0: {t: "16385", s: "pages 0 to 131071", c: disk}
+  m1: {t: "16385.1", s: "pages from 131072", c: disk}
+  fsm: {t: "16385_fsm", s: "free space", c: idle}
+  vm: {t: "16385_vm", s: "2 bits per page", c: idle}
+steps:
+- {t: "The rows are in the main fork. Its first file is full at 1 GB, which is 131,072 pages of 8 kB. [[D|it is divided into gigabyte-sized segments]]", on: "q m0", fl: "q>m0"}
+- {t: "Page 131,080 is in the second file. PostgreSQL calculates that. No list is needed. [[D|The first segment's file name is the same as the filenode; subsequent segments are named filenode.1]]", on: "q m1", fl: "q>m1"}
+- {t: "An INSERT asks the free space map for a page with enough room. [[H|We normally use FSM to help us find free space]]", on: "q fsm", fl: "q>fsm fsm>m0"}
+- {t: "VACUUM asks the visibility map which pages it can skip. [[D|The visibility map stores two bits per heap page]] [[V|VACUUM uses the visibility map to determine which pages of a table must be scanned.]]", on: "vm m1", fl: "vm>m1"}
+- {t: "TRUNCATE gives the table a new filenode. The old files are thrown away. [[D|some operations, like TRUNCATE, REINDEX, CLUSTER and some forms of ALTER TABLE, can change the filenode]]", on: "q m0 m1", set: {m0: {t: "20711", s: "empty", c: dirty}, m1: {c: ghost, s: "gone"}, fsm: {c: ghost, s: "gone"}, vm: {c: ghost, s: "gone"}}}
+
+@ page-layout | Inside an 8 kB page | Storage
+sum: **Every page is filled from both ends.** Small pointers grow from the front, rows grow from the back, and the free space is in the middle. [[D|New item identifiers are allocated from the start of this area, new items from the end]] [[D|stored as an array of pages of a fixed size (usually 8 kB]]
+src: D=d:storage B=s:storage/bufpage.h I=s:storage/itemid.h X=d:pageinspect T=d:ref/create_table R=r:access/transam
+rel: row-format, shared-buffers, checksums, hot-updates, btree, torn-pages
+par: block_size
+# plain
+Think of a notebook page. At the top you keep a numbered list of contents, and the notes themselves are written from the bottom up. When the list and the notes meet, the page is full. [[D|to the start of unallocated space, to the end of unallocated space]]
+A row has an address, the **ctid**: page number and position in the list, for example `(7,3)`. The index stores this address. Because it points to the list and not to the bytes, a row can be moved inside its page and all indexes stay correct. [[D|consists of a page number and the index of an item identifier]] [[D|its index can be used on a long-term basis to reference an item, even when the item itself is moved around on the page to compact free space]]
+# ops
+- **Look at a page** with the extension `pageinspect`. It shows the header, the pointers and the row headers. [[X|inspect the contents of database pages at a low level]] [[X|page_header shows fields that are common to all PostgreSQL heap and index pages.]] [[X|For those line pointers that are in use, tuple headers as well as tuple raw data are also shown.]]
+- **`fillfactor`** leaves a part of each page free, for later updates. The default for tables is 100, completely full. A smaller value helps {hot-updates}. [[T|100 (complete packing) is the default]] [[T|This gives UPDATE a chance to place the updated copy of a row on the same page as the original]]
+- **The page size is fixed** when PostgreSQL is compiled. One server has only one size. [[D|a different page size can be selected when compiling the server]] [[D|there is no support for having more than one page size in an installation]]
+# dev
+- **The header has 24 bytes.** Its fields: the position in the log of the last change (`pd_lsn`), the checksum, flags, the two borders of the free space, the start of the special space, size and version, and `pd_prune_xid`. [[D|The first 24 bytes of each page consists of a page header]] [[D|The first field tracks the most recent WAL entry related to this page]] [[D|The second field contains the page checksum if data checksums are enabled]] [[D|the oldest un-pruned XMAX on the page]] [[D|Next is a 2-byte field containing flag bits.]] [[D|These contain byte offsets from the page start to the start of unallocated space, to the end of unallocated space, and to the start of]] [[D|The next 2 bytes of the page header, pd_pagesize_version, store both the page size and a version indicator.]]
+- **`pd_lsn` makes the log work.** The page may not be written before the log has reached this position. In recovery it says whether a change is already in the page. See {wal}. [[B|thou shalt write xlog before data]] [[B|A dirty buffer cannot be dumped to disk until xlog has been flushed at least as far as the page's LSN.]] [[R|During WAL replay, we can check the LSN of a page to detect whether the change recorded by the current log entry is already applied]]
+- **A pointer has 4 bytes** and one of four states: unused, normal, redirect or dead. *Redirect* is for {hot-updates}, *dead* waits for {vacuum}. [[D|item identifiers (ItemIdData), each requiring four bytes]] [[I|dead, may or may not have storage]] [[I|lp_flags has these possible states.]] [[I|#define LP_UNUSED 0]] [[I|#define LP_NORMAL 1]]
+- **The special space** at the end is empty in tables. B-tree pages keep the links to their neighbours there. [[D|Ordinary tables do not use a special section at all]] [[D|b-tree indexes store links to the page's left and right siblings]]
+# scene
+rows: ["h", "lp", "free", "rows"]
+nodes:
+  h: {t: "Header, 24 bytes", s: "last change: log position 0/16B3740", c: idle}
+  lp: {t: "Pointers, 4 bytes each", k: strip, cells: ".|.|.|."}
+  free: {t: "Free space", k: gauge, v: 100, tone: idle, m: {100: "8,168 bytes"}}
+  rows: {t: "Rows, from the end of the page", k: strip, cells: ".|.|.|."}
+steps:
+- {t: "The page is new. Only the header is in use. [[D|The first 24 bytes of each page consists of a page header]]", on: "h free"}
+- {t: "The first row goes to the very end of the page. Pointer 1 gets its offset and length. [[D|Each entry is an (offset,length) pair]]", on: "lp rows", fl: "lp>rows", set: {lp: {cells: "1*|.|.|."}, rows: {cells: ".|.|.|Ann*"}, free: {v: 90}}}
+- {t: "More rows follow. Pointers grow forward and rows grow backward. [[D|stored in space allocated backwards from the end of unallocated space]]", on: "lp rows free", set: {lp: {cells: "1|2*|3*|."}, rows: {cells: ".|Cid*|Bob*|Ann"}, free: {v: 70}}}
+- {t: "Row 2 is removed by a clean-up. The other rows move together, and the free space is in one piece again. [[D|the item itself is moved around on the page to compact free space]]", on: "lp rows free", set: {lp: {cells: "1|2~|3|."}, rows: {cells: ".|.|Cid^|Ann"}, free: {v: 80}}}
+- {t: "Row 3 has moved, but it is still pointer 3. Indexes that say (0,3) are still right. [[D|an item identifier is never moved until it is freed]]", on: "lp", fl: "lp>rows", set: {lp: {cells: "1|.|3^|."}, rows: {cells: ".|.|Cid|Ann"}}}
+
+@ row-format | A row on disk | Storage
+sum: **Each row carries a header of 23 bytes that says which transactions may see it.** The columns follow in the order in which the table was defined. [[D|There is a fixed-size header (occupying 23 bytes on most machines), followed by an optional null bitmap]] [[C|Ordinary columns are numbered from 1 up.]] [[D|To read the data you need to examine each attribute in turn.]]
+src: D=d:storage H=s:access/htup_details.h A=d:ref/alter_table C=d:catalogs
+rel: page-layout, mvcc, commit-log, toast, hot-updates
+par:
+# plain
+The header answers two questions. Who created this version of the row? That is `xmin`. Who deleted, replaced or locked it? That is `xmax`. Both are transaction numbers. More about them in {mvcc}. [[H|deleting or locking xact ID]]
+Then comes a small map with one bit per column that marks which ones are `NULL`. A `NULL` takes no more space than that. If the row has no `NULL`, the map is left out. [[D|a 1 bit indicates not-null, a 0 bit is a null]] [[D|The null bitmap is only present if the HEAP_HASNULL bit is set]]
+Then come the values. Many types must begin at an address that can be divided by 4 or 8. So there can be gaps between them, called **padding**. [[C|is the alignment required when storing a value of this type]] [[C|padding is inserted before a datum of this type so that it begins on the specified boundary]]
+# ops
+- **Order can save space.** A `boolean` before a `bigint` costs 7 bytes of padding. In a very wide or very long table, put the 8-byte columns first. [[C|padding is inserted before a datum of this type so that it begins on the specified boundary]]
+- **Many small rows are expensive.** The header takes 24 bytes with padding, and the pointer takes 4 more. For a row with two integers, that is far more than the data. [[D|must always be a multiple of the MAXALIGN distance for the platform]] [[D|each requiring four bytes]]
+- **Adding a column is quick,** even with a default value, as long as the default is not computed for each row. Old rows are not touched. The value is kept in the catalog and filled in when a row is read. [[A|the default value is evaluated at the time of the statement and the result stored in the table's metadata]] [[A|it will be returned when any existing rows are accessed]] [[A|In neither case is a rewrite of the table required]]
+- **Dropping a column is quick too.** It only becomes invisible. The space comes back as rows are updated. [[A|The DROP COLUMN form does not physically remove the column, but simply makes it invisible to SQL operations]] [[A|Thus, dropping a column is quick but it will not immediately reduce the on-disk size of your table]] [[A|The space will be reclaimed over time as existing rows are updated.]]
+# dev
+- **Fields:** `t_xmin`, `t_xmax`, `t_cid` (the command inside the transaction), `t_ctid` (the address of the next version), two groups of flags, and `t_hoff` (where the data starts). [[D|insert and/or delete CID stamp]] [[D|current TID of this or newer row version]] [[D|number of attributes, plus various flag bits]]
+- **`t_ctid` points to itself** in the newest version. After an `UPDATE` it points to the next version, so that the versions form a chain. [[H|its t_ctid is initialized with its own TID (location)]] [[H|its t_ctid is changed to point to the replacement version of the tuple]]
+- **Hint bits** in `t_infomask` remember whether `xmin` and `xmax` were committed. See {commit-log}. [[H|#define HEAP_XMIN_COMMITTED 0x0100]] [[H|#define HEAP_XMAX_COMMITTED 0x0400]]
+- **A row must fit on one page.** Larger ones are cut up by {toast}. [[D|does not allow tuples to span multiple pages]]
+# scene
+rows: ["x:4 c:2 i:2 h:1", "n:2 a:1 p:2 b:2 v:2"]
+nodes:
+  x: {t: "xmin, xmax", s: "created by 501, deleted by nobody", c: mem}
+  c: {t: "ctid", s: "(0,1)", c: idle}
+  i: {t: "flags", c: idle}
+  h: {t: "24", c: idle}
+  n: {t: "NULL map", c: idle}
+  a: {t: "1", s: "bool", c: ghost}
+  p: {t: "gap", s: "7 bytes", c: ghost}
+  b: {t: "42", s: "bigint", c: ghost}
+  v: {t: "Ann", s: "text", c: ghost}
+steps:
+- {t: "The header comes first. xmin 501 is the transaction that inserted the row, and xmax is empty. [[D|insert XID stamp]]", on: "x"}
+- {t: "ctid points to the row itself, because there is no newer version. The last header field says where the data begins. [[H|its t_ctid is initialized with its own TID]] [[D|begins at the offset indicated by t_hoff]]", on: "c i h"}
+- {t: "One bit per column marks NULL values. [[D|one bit per data column]]", on: "n"}
+- {t: "The boolean takes one byte. The bigint must start at a multiple of 8, so 7 bytes stay empty. [[C|padding is inserted before a datum of this type so that it begins on the specified boundary]]", on: "a p b", set: {a: {c: disk}, b: {c: disk}}}
+- {t: "Text has its length in front. Short values need only one byte for that and no padding. [[D|supports space-efficient storage of values shorter than 127 bytes]] [[D|Values with single-byte headers aren't aligned on any particular boundary]]", on: "v", set: {v: {c: disk}}}
+
+@ toast | TOAST: values that do not fit | Storage
+sum: **A row must fit on one page, so large values are compressed and, if that is not enough, moved to a second table.** The row then only keeps a pointer of 18 bytes. [[D|large field values are compressed and/or broken up into multiple physical rows]] [[D|the total size of an on-disk TOAST pointer datum is therefore 18 bytes regardless of the actual size of the represented value]]
+src: D=d:storage T=s:access/heaptoast.h C=d:config A=d:ref/alter_table N=d:release-19 O=s:access/table/toast_helper.c
+rel: row-format, page-layout, scans, wal
+par: default_toast_compression, toast_tuple_target (table)
+# plain
+Imagine index cards in a box. A long letter does not fit on a card. You fold it. If it is still too large, you put it in a folder in another cabinet and write the folder's number on the card. When you flip through the cards, you do not have to carry all the letters. [[D|the main table is much smaller and more of its rows fit in the shared buffer cache]]
+The second cabinet is the **TOAST table**. PostgreSQL creates it by itself and hides it well. [[D|the table will have an associated TOAST table]] [[D|This happens transparently to the user]]
+It starts when a row is wider than about 2 kB. PostgreSQL then compresses and moves out values until the row is below 2 kB again. [[D|triggered only when a row value to be stored in a table is wider than TOAST_TUPLE_THRESHOLD bytes (normally 2 kB)]] [[D|until the row value is shorter than TOAST_TUPLE_TARGET bytes]]
+# ops
+- **Do not write `SELECT *` by habit.** Large values are only fetched if the query asks for them. [[D|The big values of TOASTed attributes will only be pulled out (if selected at all) at the time the result set is sent to the client]]
+- **An `UPDATE` of another column is cheap.** The large value is not written again if it did not change. But if you change one letter in a JSON document of 1 MB, the whole document is stored anew. [[D|an UPDATE of a row with out-of-line values incurs no TOAST costs if none of the out-of-line values change]] [[O|The old external stored value isn't needed any more after the update]]
+- **New in 19: LZ4 is the default,** if it was built in. Before that it was `pglz`. Old values keep their compression until they are written again. [[N|Change the default TOAST compression method from pglz to the more efficient lz4]] [[C|The default is lz4 (if available); otherwise, pglz]] [[A|existing data may still be compressed with other compression methods]]
+- **Choose per column** with `ALTER TABLE … SET STORAGE`. `EXTERNAL` turns compression off. That makes sense for JPEG or ZIP files, and it speeds up `substring()`. [[D|EXTERNAL allows out-of-line storage but not compression]] [[D|will make substring operations on wide text and bytea columns faster]]
+- **1 GB is the limit** for one value. [[D|limiting the logical size of any value of a TOAST-able data type to 1 GB]]
+# dev
+- **Chunks.** The value is cut into pieces of about 2,000 bytes, so that four fit on a page. Each piece is a row with `chunk_id`, `chunk_seq` and `chunk_data`. A unique index finds them. [[D|so that four chunk rows will fit on a page, making it about 2000 bytes]] [[D|A unique index on chunk_id and chunk_seq provides fast retrieval of the values]]
+- **The order of attempts.** Compress first, then move out. Columns of type `MAIN` are only moved as a last resort. [[D|Compression will be attempted first, then out-of-line storage if the row is still too big]] [[D|only as a last resort when there is no other way to make the row small enough to fit on a page]]
+- **Two bits of the length word** say whether a value is plain, short or compressed. A pointer looks like a short value whose length is zero. [[D|TOAST usurps two bits of the varlena length word]] [[D|When the highest-order or lowest-order bit is set, the value has only a single-byte header instead of the normal four-byte header]] [[D|As a special case, if the remaining bits of a single-byte header are all zero]]
+- **Why 2 kB?** It is the size at which four rows fit on a page. [[T|#define TOAST_TUPLES_PER_PAGE 4]] [[T|#define TOAST_TUPLE_THRESHOLD MaximumBytesPerTuple(TOAST_TUPLES_PER_PAGE)]]
+# scene
+rows: ["r", "row", "tt", "ix"]
+nodes:
+  r: {t: "INSERT: id, name, document of 9 kB", k: actor}
+  row: {t: "Row in the main table", k: strip, cells: "id|name|9 kB*"}
+  tt: {t: "TOAST table", k: strip, cells: ".|.|."}
+  ix: {t: "Index on chunk_id, chunk_seq", c: idle}
+steps:
+- {t: "The row would be more than 9 kB long. No page can hold it. [[D|does not allow tuples to span multiple pages]]", on: "r row", fl: "r>row"}
+- {t: "First the document is compressed, here to 5 kB. That is still more than 2 kB. [[D|Compression will be attempted first]]", on: "row", set: {row: {cells: "id|name|5 kB*"}}}
+- {t: "So it is cut into pieces of about 2,000 bytes. Each becomes a row in the TOAST table. [[D|Each chunk is stored as a separate row in the TOAST table]]", on: "row tt", fl: "row>tt", set: {tt: {cells: "chunk 0*|chunk 1*|chunk 2*"}}}
+- {t: "The main row keeps a pointer of 18 bytes and is small again. [[D|18 bytes regardless of the actual size of the represented value]]", on: "row", set: {row: {cells: "id|name|pointer+"}, tt: {cells: "chunk 0+|chunk 1+|chunk 2+"}}}
+- {t: "A query that only wants the name never touches the TOAST table. One that wants the document collects the pieces through the index. [[D|provides fast retrieval of the values]] [[D|The big values of TOASTed attributes will only be pulled out (if selected at all) at the time the result set is sent]]", on: "row ix tt", fl: "row>ix ix>tt", set: {tt: {cells: "chunk 0^|chunk 1^|chunk 2^"}}}
+
+@ free-space-map | The free space map | Storage
+sum: **One byte per page says roughly how much room is left in it.** So an `INSERT` finds a page with enough space without looking at the pages themselves. [[F|We allocate one map byte to each page]] [[F|quickly locate a page with enough free space to hold a tuple to be stored]]
+src: F=r:storage/freespace D=d:storage H=s:access/heap/hio.c V=s:access/heap/vacuumlazy.c M=d:maintenance X=d:pgfreespacemap P=s:access/heap/pruneheap.c
+rel: relation-files, vacuum, visibility-map, page-layout
+par: fillfactor (table)
+# plain
+Think of a car park with a sign at the entrance: "free spaces on level 3". You do not have to drive through every level. The map works the same way. Above the pages there is a tree of signs, and each sign shows the best value below it. [[F|A non-leaf node stores the max amount of free space on any of its children]]
+If the topmost sign says that no page has enough room, one look is enough. The table then grows by a page. [[F|to discover that there is no page with X bytes of free space, you only need to look at the root node]] [[F|that no such page exists and the relation must be extended by one page]]
+# ops
+- **`VACUUM` fills the map.** Without it, most of the space of deleted rows is not found again, and the table grows. See {vacuum}. [[M|To recover or reuse disk space occupied by updated or deleted rows]] [[V|vacuum updates the freespace map]] [[F|VACUUM updates all the bottom-level FSM pages with the correct amount of free space on corresponding heap pages, as it proceeds through the heap.]] [[P|We do not want to update the freespace map otherwise, to reserve freespace on this page for HOT updates.]] [[P|Keep the FSM from going stale by recording it now.]]
+- **Look at it** with the extension `pg_freespacemap`. [[X|examining the free space map]]
+- **Indexes have one too,** except hash indexes. [[D|Each heap and index relation, except for hash indexes, has a Free Space Map]]
+# dev
+- **Steps of 32 bytes.** The byte counts in units of 1/256 of a page. [[F|record free space at a granularity of 1/256th of a page]]
+- **Two trees in one.** Inside each map page is a binary tree stored as an array. The map pages form a tree with about 4,000 branches. [[F|The binary tree is stored on each FSM page as an array]] [[F|or ~4000 with default BLCKSZ]]
+- **Spreading the load.** A pointer in each map page moves on after every search, so that parallel inserts get different pages. [[F|contention can be avoided by having them insert into different pages]] [[F|A FSM page also has a next slot pointer, fp_next_slot, that determines where to start the next search for free space within that page.]]
+- **A session returns to its last page first.** It asks the map only if the row does not fit there. [[H|We first try to put the tuple on the same page we last inserted a tuple on]] [[H|We have no cached target page, so ask the FSM for an initial target]]
+# scene
+rows: ["ins", "root", "l r", "p"]
+nodes:
+  ins: {t: "INSERT of a row with 600 bytes", k: actor}
+  root: {t: "Best of all: 2,000 bytes", c: idle}
+  l: {t: "Pages 0 and 1", s: "best: 90", c: idle}
+  r: {t: "Pages 2 and 3", s: "best: 2,000", c: idle}
+  p: {t: "Free bytes per page", k: strip, cells: "p0: 32|p1: 90|p2: 2,000|p3: 700"}
+steps:
+- {t: "The top of the tree says that some page has 2,000 bytes. So it is worth going down. [[F|traverse down the tree along a path where n >= X, until you hit the bottom]]", on: "ins root", fl: "ins>root"}
+- {t: "On the left the best page has 90 bytes, which is too little. The search goes right. [[F|A non-leaf node stores the max amount of free space on any of its children]]", on: "root r", fl: "root>r", set: {l: {c: ghost}, r: {c: mem}}}
+- {t: "Pages 2 and 3 both fit. It may take either one. [[F|If both children of a node satisfy the condition, you can pick either one arbitrarily]]", on: "r p", fl: "r>p", set: {p: {cells: "p0: 32|p1: 90|p2: 2,000^|p3: 700"}}}
+- {t: "The row goes to page 2. When its entry is updated, the new best value moves up the tree. [[F|bubble up\" the change to upper nodes]]", on: "p r root", fl: "p>r r>root", set: {p: {cells: "p0: 32|p1: 90|p2: 1,400*|p3: 700"}, r: {s: "best: 1,400", c: idle}, root: {t: "Best of all: 1,400 bytes"}}}
+
+@ visibility-map | The visibility map | Storage
+sum: **Two bits per page save a lot of work.** The first says that everybody can see all rows on the page. The second says that all rows are frozen. `VACUUM` skips such pages, and some queries need not open the table at all. [[D|The visibility map stores two bits per heap page]] [[D|indicates that the page is all-visible]] [[D|means that all tuples on the page have been frozen]] [[V|we may skip vacuuming pages and advance relfrozenxid or skip reading heap pages for an index-only scan]]
+src: D=d:storage V=s:access/heap/visibilitymap.c P=s:access/heap/pruneheap.c N=d:release-19 I=d:indices M=d:maintenance E=s:commands/explain.c A=s:access/heap/vacuumlazy.c
+rel: vacuum, freezing, index-only-scans, free-space-map, mvcc
+par: vacuum_max_eager_freeze_failure_rate
+# plain
+Most data in a large table is old and does not change any more. It would be a waste to check it in every clean-up. So each page that has only rows visible to everyone gets a mark. [[V|all tuples on the page are known visible to all transactions, and therefore the page doesn't need to be vacuumed]]
+The map is careful. If the mark is there, it is true. If it is not there, nobody knows. When a row on the page is changed, the mark is removed at once. [[V|if a bit is not set, it might or might not be true]] [[V|whenever a page is modified so that not all tuples on the page are visible to everyone anymore, the corresponding bit in the visibility map is cleared]]
+The map is tiny: for a table of 100 GB, it has about 3 MB. [[D|The visibility map stores two bits per heap page]]
+# ops
+- **Slow index-only scan?** If `EXPLAIN ANALYZE` shows many `Heap Fetches`, the marks are missing. Run `VACUUM` on the table. See {index-only-scans}. [[I|If it's set, the row is known visible]] [[M|To update the visibility map, which speeds up index-only scans]] [[I|If it's not set, the heap entry must be visited to find out whether it's visible]] [[E|ExplainPropertyFloat("Heap Fetches", NULL,]]
+- **New in 19: queries set marks too.** Before, only `VACUUM` and one form of `COPY` did it. Now a scan of the table can do it as well. The chapter on storage in the manual still says that only vacuum does. [[N|Allow query table scans to mark pages as all-visible in the visibility map]] [[D|Visibility map bits are only set by vacuum]] [[N|Previously only VACUUM and COPY ...]]
+- **Look at it** with the extension `pg_visibility`. [[D|The pg_visibility module can be used to examine the information stored in the visibility map]]
+# dev
+- **The page has its own flag.** `PD_ALL_VISIBLE` in the page header must agree with the map. A process that changes the page looks at the flag to know whether it must clear the map. [[V|it is critical that the heap-page level PD_ALL_VISIBLE bit be correctly set and cleared along with the VM bits]] [[V|if the page-level PD_ALL_VISIBLE bit is set, we pin the visibility map bit.]] [[V|Otherwise, the next insert, update, or delete on the heap page will fail to realize that the visibility map bit must be cleared]]
+- **A wrong bit is dangerous.** Queries could then miss or invent rows. That is why every change to the map is repeated in recovery. [[V|this can lead to data corruption and wrong results]] [[V|the bit is cleared on WAL replay of the updating operation]]
+- **When a scan sets a mark.** It happens while the page is being pruned (see {pruning}), and not if the query itself is about to change the page. [[P|set the VM if the page is all-visible/all-frozen]] [[P|It is counterproductive to set the VM if the query will immediately clear it]]
+# scene
+rows: ["who", "heap", "vm"]
+nodes:
+  who: {t: "VACUUM", k: actor}
+  heap: {t: "Pages of the table", k: strip, cells: "old|old|mixed|old|new"}
+  vm: {t: "Map: v visible, f frozen", k: strip, cells: ".|.|.|.|."}
+steps:
+- {t: "VACUUM reads all pages. On three of them, everybody can see all rows. [[V|all tuples on the page are known visible to all transactions]]", on: "who heap", fl: "who>heap", set: {heap: {cells: "old^|old^|mixed^|old^|new^"}}}
+- {t: "It marks these three. In two of them the rows are also frozen. [[D|all tuples on the page have been frozen]]", on: "heap vm", fl: "heap>vm", set: {vm: {cells: "v f+|v f+|.|v+|."}, heap: {cells: "old|old|mixed|old|new"}}}
+- {t: "The next VACUUM needs only the two pages without a mark. (In a real table it skips marked pages only in runs of 32 or more.) [[V|VACUUM will normally skip pages for which the visibility map bit is set]] [[A|we choose to do so only if we can skip at least SKIP_PAGES_THRESHOLD consecutive pages.]] [[A|#define SKIP_PAGES_THRESHOLD ((BlockNumber) 32)]]", on: "who heap", fl: "vm>heap", set: {heap: {cells: "old|old|mixed^|old|new^"}}}
+- {t: "An UPDATE changes a row in the fourth page. Its mark is cleared in the same step. [[V|the corresponding bit in the visibility map is cleared]] [[V|in the same critical section that logs the page modification]]", on: "who heap vm", set: {who: {t: "UPDATE"}, heap: {cells: "old|old|mixed|changed*|new"}, vm: {cells: "v f+|v f+|.|.|."}}}
+
+@ checksums | Checksums: noticing broken pages | Storage
+sum: **Every page carries a small number that is computed from its content.** When a page is read from disk, PostgreSQL computes it again. If the numbers differ, the page was damaged outside of PostgreSQL, and the query stops with an error. [[W|each data page includes a checksum that is updated when the page is written and verified each time the page is read]] [[P|designed to detect corruption by the I/O system]] [[C|Detection of a checksum failure during a read normally causes PostgreSQL to report an error, aborting the current transaction.]]
+src: W=d:wal P=r:storage/page I=d:ref/initdb C=d:config S=s:storage/checksum_impl.h K=d:ref/pg_checksums M=d:monitoring A=d:amcheck O=s:bin/pg_upgrade/controldata.c
+rel: page-layout, torn-pages, wal, commit-log, fs-zfs
+par: data_checksums, ignore_checksum_failure, zero_damaged_pages, wal_log_hints
+# plain
+Disks, controllers and cables sometimes change data without telling anybody. Without a check, you would notice it months later, or never. The checksum is like the last digit of a bank account number: it does not repair a mistake, but it shows that there is one. [[I|help detect corruption by the I/O system that would otherwise be silent]]
+Checksums are on by default when a server is set up with `initdb`. [[W|By default, data pages are protected by checksums, but this can optionally be disabled for a cluster]]
+# ops
+- **Is it on?** `SHOW data_checksums`. A server that was upgraded from an old version may not have them. [[W|issuing the command SHOW data_checksums]] [[O|old cluster does not use data checksums but the new one does]]
+- **Turn them on later** with `pg_checksums --enable`. In 19.0 the server must be stopped for this. The tool writes the pages anew, and that can take long in a large database. [[K|The server must be shut down cleanly before running pg_checksums]] [[K|each relation file block with a changed checksum is rewritten in-place]] [[K|During this operation, the cluster or other programs that write to the data directory must not be started or else data loss may occur.]] [[K|Enabling checksums in a large cluster can potentially take a long time.]]
+- **Watch `checksum_failures`** in `pg_stat_database`, and set an alarm. [[M|Number of data page checksum failures detected in this database]]
+- **What to do after an error.** Take a copy of the files first. Then fix the hardware, and restore from a backup or switch to a replica. `ignore_checksum_failure` lets you read what is left, but it can hide damage. [[W|it may be necessary to bypass the checksum protection]] [[C|causes the system to ignore the failure (but still report a warning)]] [[C|This behavior may cause crashes, propagate or hide corruption, or other serious problems.]]
+- **What is not covered.** Temporary files of sorts, and internal files such as `pg_xact`, have no checksum. [[W|Temporary data files used in larger SQL queries for sorts, materializations and intermediate results are not currently checksummed]] [[W|Internal data structures such as pg_xact, pg_subtrans, pg_multixact, pg_serial, pg_notify, pg_stat, pg_snapshots are not directly checksummed]]
+- **A right checksum does not mean right data.** It only shows that the page is as PostgreSQL wrote it. The extension `amcheck` tests the logic of tables and indexes. [[A|verify the logical consistency of the structure of relations]]
+# dev
+- **Only on the way out and in.** The checksum is set just before a page is written and tested when it comes back. In memory it is usually wrong. [[P|immediately before we flush the buffer]] [[P|many or even most pages in shared buffers have invalid page checksums]]
+- **16 bits**, computed with a variant of the FNV-1a hash that is made for speed. Log records have their own 32-bit CRC. [[P|the WAL checksum is a 32-bit CRC, whereas the page checksum is only 16-bits]] [[S|based on the FNV-1a hash]] [[S|chosen for very fast calculation]]
+- **The price is in the log.** Even a change of mere hints can now require a full copy of the page in the log. Otherwise a half-written page would have a wrong checksum. See {torn-pages}. [[P|losing a few bits would cause the checksum to be invalid]] [[P|we must write a WAL record specifically so that we record a full page image in WAL]]
+# scene
+rows: ["mem", "os", "disk", "res"]
+nodes:
+  mem: {t: "Page 7 in the buffer pool", s: "sum not valid here", c: mem}
+  os: {t: "On the way", c: ghost}
+  disk: {t: "Page 7 on disk", c: ghost}
+  res: {t: "Check", c: ghost}
+steps:
+- {t: "Just before the page is written, the checksum is computed and put into its header. [[P|We set the checksum on a buffer in the shared pool immediately before we flush the buffer]]", on: "mem", set: {mem: {s: "sum: 4F21"}}}
+- {t: "The page goes to the disk. [[P|valid when the page leaves the shared pool]]", on: "mem disk", fl: "mem>os os>disk", set: {os: {c: idle}, disk: {c: disk, s: "sum: 4F21"}}}
+- {t: "Months later one bit on the disk flips. Nobody notices. [[I|corruption by the I/O system that would otherwise be silent]]", on: "disk", set: {disk: {c: dirty, s: "sum: 4F21, content damaged"}, mem: {c: ghost, s: "no longer in memory"}, os: {c: ghost}}}
+- {t: "A query reads the page. The new sum is 9A03, but the header says 4F21. [[P|checked when it later re-enters the shared pool as a result of I/O]]", on: "disk res", fl: "disk>res", set: {res: {c: dirty, s: "9A03 is not 4F21"}}}
+- {t: "The query stops with an error instead of returning wrong data. [[C|Detection of a checksum failure during a read normally causes PostgreSQL to report an error, aborting the current transaction.]]", on: "res", set: {res: {s: "ERROR: invalid page in block 7"}}}
+
+@ aio | Asynchronous I/O | Storage
+sum: **PostgreSQL can ask for many pages at once and go on working while they are on their way.** By default, helper processes do the reading. [[Y|looks into the future]] [[C|Selects the method for executing asynchronous I/O]] [[M|is the default]]
+src: A=r:storage/aio/README.md Y=s:storage/aio/read_stream.c M=s:storage/aio/method_worker.c C=d:config E=d:release-19 V=d:system-views I=s:storage/aio/aio_io.c H=s:access/heap/heapam.c L=s:access/heap/vacuumlazy.c
+rel: shared-buffers, page-cache, direct-io, scans, processes, vacuum
+par: io_method, io_min_workers, io_max_workers, io_worker_idle_timeout, effective_io_concurrency, maintenance_io_concurrency, io_combine_limit, io_max_combine_limit, io_max_concurrency
+# plain
+If you need ten books from a library, you can fetch one, read it, and go again. Or you hand in a list, and the staff brings the books while you read the first one. The second way is asynchronous I/O. [[Y|small and might stall waiting for storage]]
+In the past, PostgreSQL read one page after the other and trusted the operating system to fetch the next ones in advance. [[A|relied on the operating system to hide the cost of synchronous IO]] Now a **read stream** knows which pages will be needed next. It joins neighbours into one larger request and starts several requests at the same time. [[Y|read neighboring blocks together and ahead of time, with an adaptive look-ahead distance]]
+# ops
+- **`io_method`** has three values. `worker` is the default: other processes do the reads. `io_uring` uses the Linux interface of that name. `sync` turns it off. A change needs a restart. [[C|worker (execute asynchronous I/O using worker processes)]] [[C|io_uring (execute asynchronous I/O using io_uring]] [[C|sync (execute asynchronous-eligible I/O synchronously)]] [[C|The default is worker.]] [[C@io_method|This parameter can only be set at server start.]]
+- **New in 19: the number of workers adjusts itself** between `io_min_workers` and `io_max_workers`. The old setting `io_workers` is gone. [[E|Allow io_method method worker to automatically control needed background workers]] [[E|Remove server variable io_workers]] [[C|Sets the minimum number of I/O worker processes.]] [[C|Sets the maximum number of I/O worker processes.]] [[E|This has been replaced by four new variables;]]
+- **`effective_io_concurrency`** (16) sets how many requests one scan tries to have on the way at the same time. Raise it for network disks with long waits. Too much can make everything slower. [[C|Raising this value will increase the number of I/O operations that any individual PostgreSQL session attempts to initiate in parallel]] [[C|Higher values will have the most impact on higher latency storage]] [[C|Unnecessarily high values may increase I/O latency for all queries on the system]] [[C@effective_io_concurrency|The default is 16.]] [[Y|Decide how many I/Os we will allow to run at the same time.]] [[C|Controls the maximum number of I/O operations that one process can execute simultaneously.]]
+- **See it** with `EXPLAIN (ANALYZE, IO)`, new in 19, and with the view `pg_aios`, which lists what is under way right now. [[E|Add EXPLAIN ANALYZE option IO to report asynchronous IO activity]] [[V|lists all Asynchronous I/O handles that are currently in-use]]
+# dev
+- **Who uses it:** sequential scans, bitmap scans, `VACUUM` and others, through `read_stream.c`. [[H|Streaming read API callback for serial sequential and TID range scans]] [[H|Read stream API callback for bitmap heap scans]] [[L|Set up the read stream for vacuum's first pass through the heap]]
+- **Only for reading so far.** The code has a function that starts an asynchronous write, but in 19.0 we found nothing that calls it. [[I|pgaio_io_start_writev(PgAioHandle *ioh]]
+- **The distance adapts.** If the pages are already in the pool, the stream looks only one page ahead. If it has to wait, it looks further. [[Y|When no I/O is necessary, there is no benefit in looking ahead more than one block]] [[Y|the read-ahead distance is increased whenever we need to wait for I/O]]
+- **Anybody can finish a request.** Its state is in shared memory. Otherwise two processes could wait for each other forever. [[A|requiring that AIO methods either allow AIO completions to be processed by any backend in the system]] [[A|much of the state of the AIO subsystem needs to live in shared memory]]
+- **Why build this at all?** It is the condition for {direct-io}. Without it, leaving out the kernel cache would be far too slow for most purposes. [[A|Without AIO, Direct IO is unusably slow for most purposes]] [[A|Without AIO, Direct IO is unusably slow for most purposes.]]
+# scene
+rows: ["b", "st", "w1 w2", "pool", "disk"]
+nodes:
+  b: {t: "Backend: scan of a table", s: "works on page 1", k: actor}
+  st: {t: "Requests", k: strip, cells: ".|."}
+  w1: {t: "I/O worker 1", c: idle}
+  w2: {t: "I/O worker 2", c: idle}
+  pool: {t: "Buffer pool", k: strip, cells: "1|.|.|.|.|.|.|."}
+  disk: {t: "Table on disk", k: strip, c: disk, cells: "1|2|3|4|5|6|7|8"}
+steps:
+- {t: "The scan knows that it will need pages 2 to 8. It joins them into two requests. [[Y|by attempting to merge them with a pending read]]", on: "b st", fl: "b>st", set: {st: {cells: "2 to 4^|5 to 8^"}}}
+- {t: "Two I/O workers take one request each. [[M|IO workers consume IOs from a shared memory submission queue]]", on: "st w1 w2", fl: "st>w1 st>w2", set: {st: {cells: ".|."}, w1: {c: mem, s: "2 to 4"}, w2: {c: mem, s: "5 to 8"}}}
+- {t: "Meanwhile the backend works on page 1. It does not wait. [[M|perform AIO using worker processes]] [[A|To benefit from AIO, it is beneficial to perform other work, including]]", on: "b w1 w2 disk", fl: "disk>w1 disk>w2", set: {disk: {cells: "1|2^|3^|4^|5^|6^|7^|8^"}}}
+- {t: "The pages arrive in the buffer pool. When the backend needs page 2, it is already there. [[M|perform the shared completion handling immediately]]", on: "b pool", fl: "w1>pool w2>pool", set: {pool: {cells: "1|2^|3^|4^|5^|6^|7^|8^"}, w1: {c: idle, s: "free"}, w2: {c: idle, s: "free"}, b: {s: "works on page 2"}, disk: {cells: "1|2|3|4|5|6|7|8"}}}
