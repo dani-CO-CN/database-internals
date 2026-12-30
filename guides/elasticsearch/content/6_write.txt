@@ -1,0 +1,274 @@
+@ refresh | Refresh: making documents searchable | Writing and durability
+sum: **A new document can be found after a refresh, not at once.** A refresh writes the buffer as a new segment and opens it. By default this happens every second. [[N|this process of writing and opening a new segment is called a refresh]] [[N|periodically refreshes indices every second]]
+src: N=d:manage-data/data-store/near-real-time-search R=e:elasticsearch/rest-apis/refresh-parameter G=g:DistributedArchitectureGuide I=d:deploy-manage/production-guidance/optimize-performance/indexing-speed X=e:elasticsearch/index-settings/index-modules
+rel: indexing-buffer, segments, flush, translog, caches
+par: index.refresh_interval, index.search.idle.after, index.max_refresh_listeners
+# plain
+Think of a shop that puts new goods on the shelf once per minute. The goods are in the building, but customers cannot see them yet. That is **near real-time search**. [[N|document changes are not visible to search immediately, but will become visible within this timeframe]]
+A refresh is cheap, because the new segment only has to reach the memory of the operating system. It does not make the data safe against a power cut. That is the job of the {translog|transaction log} and the {flush}. [[N|written to the filesystem cache first (which is cheap)]] [[G|do not persist data durably]]
+# ops
+- **For big imports,** set `index.refresh_interval` to `30s`, or to `-1`, and set it back at the end. [[I|e.g. 30s, might help improve indexing speed]] [[I|disable refreshing by setting the refresh interval to -1]]
+- **Do not call `refresh=true` for each write.** It makes tiny segments that cost time to write, to search and to merge. If you must see your change, use `refresh=wait_for`. [[R|creates less efficient indexes constructs (tiny segments)]] [[R|then refresh=wait_for is a smaller modification]]
+- **Quiet indices do not refresh.** If you never set the refresh interval, the regular refresh stops for a shard that had no search for 30 seconds. The next search then triggers one. If you set an interval, even the default value, this does not happen. [[N|only on indices that have received one search request or more in the last 30 seconds]] [[X|will not receive background refreshes until they receive a search request]] [[X|To opt out of this behavior, set an explicit value for the refresh interval]]
+- **Reading by ID** sees a new document at once. You do not have to wait. Elasticsearch takes it from the translog or does a refresh itself. See {life-of-a-get}. [[G|supports a real-time mode]] [[G|we can return the document by reading the translog operation]] [[G|The first real-time GET induces a refresh of the index shard]]
+# dev
+- **In Lucene** a refresh is `DirectoryReader.openIfChanged()`. It is not a commit. [[G|triggers a Lucene NRT reader reopen]] [[G|Refreshes do not call IndexWriter.commit()]]
+- **Two readers.** The engine has an internal and an external reader. Searches use the external one. [[G|a pair of internal and external reader manager]]
+- **Too many waiting requests** force a refresh. The limit is 1,000 per shard. [[R|defaults to 1000]]
+# scene
+rows: ["w", "buf", "pc", "q"]
+nodes:
+  w: {t: "Index doc 7 and doc 8", k: actor}
+  buf: {t: "Indexing buffer (heap)", k: strip, cells: ".|.|."}
+  pc: {t: "Segments that searches see", k: strip, cells: "_0+|_1+|."}
+  q: {t: "Search", s: "finds docs 1 to 6", k: actor}
+steps:
+- {t: "Two documents arrive and wait in the buffer. [[N|Documents in the in-memory indexing buffer]]", on: "w buf", fl: "w>buf", set: {buf: {cells: "7*|8*|."}}}
+- {t: "A search does not find them. It only sees segments that are open. [[N|not visible to search immediately]]", on: "q pc", fl: "pc>q"}
+- {t: "One second later, a refresh writes the buffer as segment _2 into the file system cache and opens it. [[N|written to the filesystem cache first]]", on: "buf pc", fl: "buf>pc", set: {buf: {cells: ".|.|."}, pc: {cells: "_0+|_1+|_2*"}}}
+- {t: "Now the search finds both. Segment _2 is not yet safe on disk. [[G|Documents are searchable after a refresh but only durably stored after a flush]]", on: "q pc", fl: "pc>q", set: {q: {s: "finds docs 1 to 8"}}}
+
+@ translog | The transaction log | Writing and durability
+sum: **Every write is also added to a simple log on disk before you get your answer.** If the node crashes, Elasticsearch replays the log and nothing that was confirmed is lost. [[T|only report success of an index, delete, update, or bulk request to the client after the translog has been successfully fsynced and committed]] [[G|so that it can be replayed in the event of a crash]]
+src: T=e:elasticsearch/index-settings/translog G=g:DistributedArchitectureGuide C=j:index/translog/Translog I=d:deploy-manage/production-guidance/optimize-performance/indexing-speed S=j:index/IndexSettings N=l:index/IndexWriter E=j:index/engine/InternalEngine
+rel: flush, fsync, crash-recovery, refresh, life-of-an-index
+par: index.translog.durability, index.translog.sync_interval, index.translog.flush_threshold_size
+# plain
+A Lucene commit makes new segments safe on disk. That is slow, and doing it for each document would be far too slow. [[T|Lucene commits are too expensive to perform on every individual change]] [[N|directory.sync(filesToSync)]]
+So Elasticsearch writes each change, as it is, into a log and makes only this log safe. It is quick, because the change is just added at the end, without any analysis of the text. [[G|just stores raw operations / documents without the analysis and indexing that Lucene does]]
+# ops
+- **`request` durability is the default** and keeps every confirmed write. With `async` you may lose up to about 5 seconds of confirmed writes. So use it only if that is acceptable for your data. [[T|By default, index.translog.durability is set to request]] [[T|all acknowledged writes since the last automatic commit will be discarded]] [[T|Defaults to 5s]]
+- **Use bulk requests.** One bulk needs one sync per shard, not one per document. [[G|multiple writes to the translog before the next fsync()]]
+- **Several clients in parallel** also share syncs. [[I|this should help reduce the cost of each fsync]]
+- **The log does not grow forever.** A flush starts at 10 GB, or at 1% of the disk if that is less. It also starts when a write arrives and the last flush was more than about a minute ago. See {flush} for the other cases. [[S|Prevent the translog from growing over 10GB]] [[S|Never return more than 1% of the total disk space]] [[S|Flush at least every minute by default]] [[E|lastFlushTimestamp < flushThresholdAgeInNanos]]
+# dev
+- **Written after Lucene.** The operation goes into the Lucene buffer first and into the log second. It is not a classic write-ahead log. [[G|the translog write happens after the Lucene update]] [[G|not a write-ahead log in the classic database sense]]
+- **Generations.** The log is a series of files `translog-N.tlog`. Only the last one is written. A flush or a size limit starts a new one. [[G|a sequence of files, each identified by a translog generation ID]] [[G|translog-<N>.tlog]] [[G|creating a new translog generation, e.g., called during an index flush]] [[S|The maximum size of a translog generation]] [[G|with the last file open for writes]]
+- **Checkpoint.** `translog.ckp` records how far the log is safe. It is written with each sync. [[G|translog.ckp # translog checkpoint]] [[G|which is written on each fsync operation of the translog]]
+- **Waiting together.** Requests hand their position to an `AsyncIOProcessor` and are answered when the sync has passed it. [[G|gradually fsync'ing the Translog and notifying any waiters]]
+# scene
+rows: ["c", "buf", "tl", "ck"]
+nodes:
+  c: {t: "Bulk request", s: "3 documents", k: actor}
+  buf: {t: "Lucene buffer (memory)", k: strip, cells: ".|.|."}
+  tl: {t: "translog-8.tlog", k: strip, cells: ".|.|."}
+  ck: {t: "translog.ckp", s: "safe up to 0", c: disk}
+steps:
+- {t: "The three documents go into Lucene's buffer. [[T|written to the translog after being processed by the internal Lucene index]]", on: "c buf", fl: "c>buf", set: {buf: {cells: "1*|2*|3*"}}}
+- {t: "Each operation is added to the end of the log. It may still be in memory only. [[G|written but not necessarily fsync'ed yet to disk]]", on: "tl", fl: "buf>tl", set: {tl: {cells: "1*|2*|3*"}}}
+- {t: "One fsync makes all three safe, and the checkpoint notes the position. [[G|updates the checkpoint file with the last fsync'ed operation and location]]", on: "tl ck", fl: "tl>ck", set: {tl: {cells: "1+|2+|3+"}, ck: {s: "safe up to 3"}}}
+- {t: "Now the client gets its answer. The documents are not in a committed segment yet, but they are safe. [[G|always persisted and fsync'ed on disk before acknowledging writes]]", on: "c", fl: "ck>c"}
+
+@ flush | Flush: a Lucene commit | Writing and durability
+sum: **A flush makes the segments themselves safe on disk, so the log can be shortened.** Technically it is a Lucene commit plus a new translog generation. [[T|the process of performing a Lucene commit and starting a new translog generation]] [[G|allows the translog to be safely truncated up to that commit]]
+src: T=e:elasticsearch/index-settings/translog G=g:DistributedArchitectureGuide S=j:index/IndexSettings W=l:index/IndexWriter E=j:index/engine/InternalEngine I=l:index/SegmentInfos B=j:index/shard/IndexShard M=j:indices/IndexingMemoryController
+rel: translog, write-once, fsync, refresh, crash-recovery
+par: index.translog.flush_threshold_size
+# plain
+Two words are easy to mix up. **Refresh** makes documents visible. **Flush** makes them permanent in the index. Between the two, the {translog|transaction log} keeps them safe. [[G|Documents are searchable after a refresh but only durably stored after a flush]] [[G|In between, the translog bridges the gap]]
+# ops
+- **You rarely need to call it.** Elasticsearch flushes on its own. [[T|Flushes are performed automatically in the background]] [[T|although this is rarely needed]]
+- **Why it matters for restarts:** the longer the log, the longer the replay after a crash. [[T|would make replaying its operations take a considerable amount of time during recovery]]
+# dev
+- **When it runs.** At a log size of 10 GB, or when a write arrives and the last flush is more than about one minute old. It also runs after a big merge (512 MB by default), and when a shard has had no writes for 5 minutes. [[S|Prevent the translog from growing over 10GB or 20% of the recommended shard size of 50GB]] [[S|Flush at least every minute by default]] [[E|lastFlushTimestamp < flushThresholdAgeInNanos]] [[B|public void afterWriteOperation()]] [[S|The minimum size of a merge that triggers a flush]] [[S|"index.flush_after_merge", ByteSizeValue.of(512, ByteSizeUnit.MB)]] [[B|flushing shard on inactive]] [[M|"indices.memory.shard_inactive_time", TimeValue.timeValueMinutes(5)]]
+- **`IndexWriter.commit()`** syncs all new files, writes `segments_N` and syncs the directory. See {write-once}. [[G|calls IndexWriter.commit(), writing a durable commit point to disk]] [[W|directory.sync(filesToSync)]] [[I|dir.rename(src, dest)]] [[I|dir.syncMetaData()]]
+- **Old commits stay for a while.** `CombinedDeletionPolicy` keeps the newest commit that holds only changes which all in-sync copies already have. This "safe commit" is the starting point when a copy has to catch up. Newer commits are kept too. [[G|the most recent commit whose max sequence number is at most the global checkpoint]]
+- **Snapshots pin commits** so that the files do not disappear while they are copied. [[G|pinned by external consumers (e.g., snapshot operations)]]
+# scene
+rows: ["pc", "tl", "dsk", "cp"]
+nodes:
+  pc: {t: "Segments in the file system cache", k: strip, cells: "_3*|_4*|."}
+  tl: {t: "Translog", k: strip, cells: "op 31+|op 32+|op 33+|op 34+"}
+  dsk: {t: "Segments safe on disk", k: strip, cells: "_0+|_1+|_2+|.|."}
+  cp: {t: "Commit point", s: "segments_9: _0 _1 _2", c: disk}
+steps:
+- {t: "Segments _3 and _4 are searchable but not safe yet. The log holds their operations. [[G|the translog bridges the gap]]", on: "pc tl"}
+- {t: "The flush syncs the new segment files. [[W|directory.sync(filesToSync)]]", on: "pc dsk", fl: "pc>dsk", set: {pc: {cells: ".|.|."}, dsk: {cells: "_0+|_1+|_2+|_3+|_4+"}}}
+- {t: "A new commit point lists all five segments. [[G|writing a durable commit point to disk]]", on: "cp", fl: "dsk>cp", set: {cp: {s: "segments_10: _0 to _4"}}}
+- {t: "The old log entries are no longer needed and can go. [[G|allows the translog to be safely truncated up to that commit]]", on: "tl", set: {tl: {cells: "op 31~|op 32~|op 33~|op 34~"}}}
+
+@ merging | Merging segments | Writing and durability
+sum: **In the background, small segments are combined into larger ones.** This keeps searches fast and finally removes deleted documents. [[M|Smaller segments are periodically merged into larger segments to keep the index size at bay and to expunge deletes]]
+src: M=e:elasticsearch/index-settings/merge P=j:index/MergePolicyConfig L=l:index/TieredMergePolicy G=g:DistributedArchitectureGuide Z=d:deploy-manage/production-guidance/optimize-performance/size-shards F=d:deploy-manage/production-guidance/optimize-performance/indexing-speed B=e:elasticsearch/mapping-reference/eager-global-ordinals I=j:index/shard/IndexShard
+rel: segments, deletes-updates, disk-space, readahead, page-cache
+par: index.merge.scheduler.max_thread_count, index.merge.scheduler.max_merge_count, indices.merge.disk.watermark.high
+# plain
+Each refresh can leave a small segment. After an hour there could be thousands, and each search would have to look into all of them. [[G|small segments accumulate from successive flushes]] [[G|by reducing the number of segments a search must visit]]
+A merge reads several segments and writes one new, clean segment. Deleted documents are left out. Then the old files are removed. [[G|Merges both reclaim space from obsolete documents]]
+# ops
+- **It costs disk space for a while.** Old and new files exist side by side. See {disk-space}. [[M|temporary disk space, which is required while merges are executed]]
+- **Spinning disks:** set `index.merge.scheduler.max_thread_count` to 1. The default is made for SSDs. [[M|spinning platter drives instead, decrease this to 1]]
+- **If merges cannot keep up,** Elasticsearch slows down indexing for that shard on purpose. [[M|indexing for the shard will itself be throttled until merging catches up]]
+- **`_forcemerge` only for finished indices,** and at quiet times. It uses many resources. [[B|only force-merge an index to which you will never write to again]] [[Z|run the force merge during off-peak hours]]
+# dev
+- **`TieredMergePolicy`** is used for indices without a `@timestamp` field. It picks segments of similar size. It allows 8 per tier, treats all below 16 MB as equal, and does not build segments above 5 GB. [[L|Merges segments of approximately equal size]] [[P|DEFAULT_SEGMENTS_PER_TIER = 8.0d]] [[P|DEFAULT_FLOOR_SEGMENT = ByteSizeValue.of(16, ByteSizeUnit.MB)]] [[P|DEFAULT_MAX_MERGED_SEGMENT = ByteSizeValue.of(5, ByteSizeUnit.GB)]]
+- **The best merge** has segments of similar size, is small, and removes many deletes. [[L|merges with lower skew, smaller size and those reclaiming more deletes, are favored]]
+- **Indices with a `@timestamp` field** use `LogByteSizeMergePolicy`. It merges only neighbours, so that segments cover mostly separate time ranges. Its size limit is 100 GB. [[I|mapperService.mappingLookup().getTimestampFieldType() != null]] [[P|which only merges adjacent segments]] [[P|DEFAULT_MAX_TIME_BASED_MERGED_SEGMENT = ByteSizeValue.of(100, ByteSizeUnit.GB)]]
+- **One pool per node.** Merges of all shards share the `merge` thread pool. Small merges go first, and disk use is throttled. [[M|Merges run on the dedicated merge thread pool]] [[M|Smaller merges are prioritized over larger ones]] [[M|Merges are disk IO throttled]]
+- **Deletes.** By default, `TieredMergePolicy` tolerates up to 20% deleted documents. The other policy has no such option. [[P|LogByteSizeMergePolicy doesn't have a similar configuration option]] [[P|DEFAULT_DELETES_PCT_ALLOWED = 20.0d]] [[P|maximum percentage of deleted documents that is tolerated in the index]]
+# scene
+rows: ["a b c", "m", "n"]
+nodes:
+  a: {t: "_5", k: strip, cells: "1|2~|3"}
+  b: {t: "_6", k: strip, cells: "4|5"}
+  c: {t: "_7", k: strip, cells: "6~|7|8"}
+  m: {t: "Merge thread", k: actor}
+  n: {t: "_8", k: strip, cells: ".|.|.|.|.|."}
+steps:
+- {t: "Three small segments of similar size. Documents 2 and 6 are marked as deleted. [[L|Merges segments of approximately equal size]]", on: "a b c"}
+- {t: "A merge thread reads all three and writes a new segment. Searches still use the old ones. [[G|Merges combine multiple segments into fewer, larger ones]]", on: "a b c m n", fl: "a>m b>m c>m m>n", set: {n: {cells: "1*|3*|4*|5*|7*|8*"}}}
+- {t: "The deleted documents were not copied. [[G|reclaim space from obsolete documents]]", on: "n", set: {n: {cells: "1+|3+|4+|5+|7+|8+"}}}
+- {t: "The new segment replaces the old ones, and their files are deleted when nobody reads them any more. [[G|removed once they are no longer referenced]]", on: "a b c n", set: {a: {cells: "~|~|~"}, b: {cells: "~|~"}, c: {cells: "~|~|~"}}}
+
+@ deletes-updates | Updates and deletes | Writing and durability
+sum: **An update is a delete plus a new document.** The old version is only marked. A later merge removes it when no copy needs it any more. [[H|Updates are implemented by atomically deleting the old document and then indexing the new document]] [[G|updates and deletes cannot modify documents in place]] [[G|can be selectively retained]]
+src: H=e:elasticsearch/index-settings/history-retention G=g:DistributedArchitectureGuide Z=d:deploy-manage/production-guidance/optimize-performance/size-shards I=d:deploy-manage/production-guidance/optimize-performance/indexing-speed V=j:index/engine/LiveVersionMap S=j:index/IndexSettings N=d:manage-data/data-store/near-real-time-search
+rel: merging, segments, concurrency-control, seq-nos, ccr
+par: index.soft_deletes.retention_lease.period, index.gc_deletes
+# plain
+Segments never change. So Elasticsearch cannot rub out a document. It puts a mark on the old one and writes the new version into a new segment. [[G|atomically marks the previous version of a document as soft-deleted]]
+That is why an index can get bigger when you delete. The space comes back later, with a {merging|merge}. [[Z|will continue to use resources until it’s removed during a periodic segment merge]]
+# ops
+- **Changing one field rewrites the whole document.** So a counter in a large document costs much more than its few bytes. [[H|atomically deleting the old document and then indexing the new document]]
+- **Old data?** Delete whole indices, not single documents. [[Z|When possible, delete entire indices instead]]
+- **Let Elasticsearch create the IDs** if you only add data. With your own IDs, it must look up whether the ID exists. [[I|By using auto-generated ids, Elasticsearch can skip this check]]
+# dev
+- **Soft deletes.** The mark is a doc values field `__soft_deletes`. A merge may keep such documents as long as a replica or a follower cluster needs the history. [[G|by setting a __soft_deletes numeric doc-values field to 1]] [[G|can be selectively retained]]
+- **Retention leases** say what must be kept. By default, a lease expires after 12 hours if it is not renewed. [[H|shard history retention leases]] [[H|defaults to 12h]]
+- **A delete writes a tombstone,** so that the deletion itself can be replayed. [[G|preserving delete operations in the Lucene index]]
+- **`LiveVersionMap`** maps recent IDs to their version. It is swapped for an empty one at each refresh. [[V|Maps _uid value to its version information]] [[G|safely swaps the old map with a new empty map]]
+# scene
+rows: ["u", "a b", "q"]
+nodes:
+  u: {t: "Update document 3", k: actor}
+  a: {t: "Segment _0", k: strip, cells: "1|2|3|4"}
+  b: {t: "Segment _1 (new)", k: strip, cells: ".|."}
+  q: {t: "Search", k: actor}
+steps:
+- {t: "Document 3 is in segment _0, which cannot be changed. [[G|cannot modify documents in place]]", on: "u a", fl: "u>a", set: {a: {cells: "1|2|3^|4"}}}
+- {t: "The old version is marked, and the new version goes to a new segment. Both happen as one step. [[G|writes the new version or a delete tombstone into the current segment]]", on: "a b", fl: "u>b", set: {a: {cells: "1|2|3~|4"}, b: {cells: "3 new*|."}}}
+- {t: "After the next refresh, a search skips the marked version and finds the new one. Until then, it still finds the old one. [[N|document changes are not visible to search immediately]] [[G|marks the previous version of a document as soft-deleted]]", on: "q a b", fl: "q>a q>b", set: {b: {cells: "3 new^|."}}}
+- {t: "A later merge copies only what is alive. [[G|Merges both reclaim space from obsolete documents]]", on: "a b", set: {a: {cells: "~|~|~|~"}, b: {t: "Segment _2 (merged)", cells: "1+|2+|4+|3 new+"}}}
+
+@ crash-recovery | After a crash | Writing and durability
+sum: **On restart, a shard opens its last safe commit and then replays the translog.** With the default settings, together they contain every confirmed write. [[G|replaying the translog onto the last flushed commit of the shard]] [[T|instead recovered from the translog when the shard recovers]]
+src: G=g:DistributedArchitectureGuide T=e:elasticsearch/index-settings/translog L=l:index/SegmentInfos K=e:elasticsearch/configuration-reference/local-gateway H=e:elasticsearch/index-settings/history-retention R=l:index/IndexFileDeleter E=j:index/engine/InternalEngine P=j:index/engine/CombinedDeletionPolicy I=j:index/IndexService A=d:deploy-manage/maintenance/start-stop-services/full-cluster-restart-rolling-restart-procedures
+rel: translog, flush, write-once, peer-recovery, fsync
+par: gateway.expected_data_nodes, gateway.recover_after_time, index.translog.durability
+# plain
+Imagine a notebook and a clean copy. The clean copy is the last commit. The notebook is the log. After an accident, you take the clean copy and add everything from the notebook that is missing. [[G|can be recovered up to at least the last acknowledged operation]]
+Segments that were searchable but not yet flushed may be gone. That is fine, because their operations are in the log. [[T|will be removed from the index by Lucene in the event of process exit or hardware failure]]
+# ops
+- **With `async` durability** the last seconds can be missing. [[T|may be lost when the node recovers]]
+- **Shut down cleanly.** When a node shuts down, its shards flush first, so little is left to replay. [[I|only flush if we are closed (closed index or shutdown) and if we are not deleted]]
+- **Full cluster restart.** Before a planned one, limit allocation to primaries, and allow all of it again afterwards. Also set `gateway.expected_data_nodes`, so that recovery waits for the nodes. [[A|You can avoid racing the clock by disabling allocation of replicas before shutting down data nodes]] [[K|Number of data nodes expected in the cluster]] [[K|Recovery of local shards begins when the expected number of data nodes join the cluster]]
+# dev
+- **Finding the commit.** Lucene takes the `segments_N` with the highest number. Before that, Elasticsearch removes commits with changes that are not known to be on all in-sync copies. The remaining newest one is the **safe commit**. Often it is simply the last commit. [[E|store.trimUnsafeCommits(config().getTranslogConfig().getTranslogPath())]] [[P|The max sequence number of a safe commit point should be at most the global checkpoint]] [[L|the one with the largest generation is the active one]]
+- **`StoreRecovery`** checks the files, drops commits that are incomplete, opens the engine and replays the log. [[G|potentially dropping any incomplete commits that may not have been fsynced to disk before shutdown]]
+- **Unlisted files are deleted.** Files that no commit refers to are removed when the writer opens the index. [[R|This will remove any files not referenced by any of the commits]]
+- **A replica** then asks the primary for what it missed. See {peer-recovery}. [[G|if there is any local data, then peer recovery starts by using EXISTING_STORE recovery]]
+# scene
+rows: ["mem", "seg", "tl", "res"]
+nodes:
+  mem: {t: "In memory only", k: strip, cells: "_5*|_6*"}
+  seg: {t: "Last commit on disk", k: strip, cells: "_0+|_1+|_2+"}
+  tl: {t: "Translog on disk", k: strip, cells: "op 21+|op 22+|op 23+"}
+  res: {t: "Shard after restart", k: strip, cells: ".|.|.|."}
+steps:
+- {t: "Before the crash: the commit has three segments. Newer documents are in memory and in the log. [[T|Changes that happen after one commit and before another]]", on: "mem seg tl"}
+- {t: "Power cut. Everything that was only in memory is gone. [[T|will be removed from the index by Lucene in the event of process exit or hardware failure]]", on: "mem", set: {mem: {cells: "_5~|_6~"}}}
+- {t: "The node starts and opens the last safe commit. [[G|expects to find Lucene files and a translog already present]] [[E|store.trimUnsafeCommits(config().getTranslogConfig().getTranslogPath())]]", on: "seg res", fl: "seg>res", set: {res: {cells: "_0+|_1+|_2+|."}}}
+- {t: "It replays operations 21 to 23 from the log. Nothing that was confirmed is missing. [[G|replays the transaction log]]", on: "tl res", fl: "tl>res", set: {res: {cells: "_0+|_1+|_2+|21-23*"}}}
+
+@ corruption | Checksums and broken files | Writing and durability
+sum: **Every Lucene index file ends with a checksum. If it does not match, the data on the disk is not what Elasticsearch wrote.** The usual cause is the storage below, not Elasticsearch. [[C|followed by a checksum using a simple algorithm known as CRC32]] [[U|Writes a codec footer, which records both a checksum]] [[C|a very strong indicator that your storage subsystem is not working correctly]]
+src: C=d:troubleshoot/elasticsearch/corruption-troubleshooting G=g:DistributedArchitectureGuide U=l:codecs/CodecUtil B=b:ch-checksumming X=e:elasticsearch/index-settings/index-modules S=b:ch-scrub-intro Z=z:Basic~Concepts/Copy-on-write R=d:troubleshoot/elasticsearch/red-yellow-cluster-status V=z:Basic~Concepts/Operations/Scrub~and~Resilver
+rel: file-systems, fsync, snapshots, primary-replica, write-once
+par: index.shard.check_on_startup
+# plain
+A checksum is a small number computed from the content of a file. If a single bit changes, the number no longer fits. [[C|good at detecting the kinds of random corruption that may happen when using faulty storage]]
+Checking means reading the whole file, so it is not done all the time. Damage can stay hidden for months until a merge or a move reads the file again. [[C|Verifying a checksum is expensive]] [[C|Corruptions can remain undetected for many months]]
+# ops
+- **A merge that reports corruption did not cause it.** It was only the first to read the file. [[C|This does not mean that these processes are causing corruption]]
+- **Known causes:** file system bugs, firmware, a wrong `fsync` setting, faulty disks or memory, and programs that change the files, such as virus scanners. [[C|Bugs in firmware running on the drive or RAID controller]] [[C|configuring fsync() to report success before all durable writes have completed]] [[C|Third-party software which modifies the files that Elasticsearch writes]]
+- **Test the storage** with `fio` or `stress-ng`, and check power cuts with `diskchecker.pl`. [[C|fio and stress-ng tools]] [[C|diskchecker.pl]]
+- **Repair:** If there is a healthy copy, Elasticsearch builds a new copy from it. If not, you have to restore a snapshot yourself. Without either, data is lost. [[G|recovered from another source (e.g. a primary or a snapshot)]] [[R|restore the missing data from snapshot]] [[R|accept data loss on the index-level]]
+# dev
+- **The footer** is written by `CodecUtil.writeFooter`. The checksum is computed while the file is written, because files are written from start to end. [[U|Writes a codec footer, which records both a checksum]] [[C|can happen on-the-fly as the file is initially written]]
+- **Markers.** On a mismatch, a file `corrupted_...` with the error is written. As long as it exists, the shard cannot be opened. [[G|special files prefixed with corrupted_]] [[G|preventing any further operations on a known-bad shard]]
+- **Checksums below help too.** Btrfs and ZFS check each block when it is read. A regular scrub reads everything, so it can find damage early. See {file-systems}. [[B|calculated before writing and verified after reading]] [[V|Every read verifies the block's checksum]] [[S|a validation pass over all filesystem data and metadata]]
+# scene
+rows: ["f", "m", "s", "r"]
+nodes:
+  f: {t: "_7.dvd on disk", k: strip, cells: "a|b|c|d|sum 9f3"}
+  m: {t: "Merge", s: "reads the whole file", k: actor}
+  s: {t: "Shard copy", s: "healthy", c: disk}
+  r: {t: "Copy on another node", s: "healthy", c: disk}
+steps:
+- {t: "Lucene writes the file from start to end and adds the checksum last. [[C|written sequentially from start to end]]", on: "f"}
+- {t: "Months later, a faulty disk changes one block. Nobody notices. [[C|rare for faulty storage to show any evidence of problems]]", on: "f", set: {f: {cells: "a|b|X*|d|sum 9f3"}}}
+- {t: "A merge reads the whole file. The computed checksum does not match the stored one. [[C|corruptions are often detected during merges, shard movements, and snapshots]]", on: "f m", fl: "f>m", set: {f: {cells: "a^|b^|X*|d^|sum 9f3*"}}}
+- {t: "The copy is marked as corrupted and taken out of service. [[G|a marker file is written containing the serialized exception]]", on: "s", set: {s: {s: "corrupted, not used", c: ghost}}}
+- {t: "Elasticsearch builds a new copy from a healthy one. [[G|only after the shard has been successfully recovered from another source]]", on: "s r", fl: "r>s", set: {s: {s: "rebuilt", c: disk}, f: {cells: "a|b|c|d|sum 9f3"}}}
+
+@ concurrency-control | Two writers, one document | Writing and durability
+sum: **Every change gets a number, and you can say: write only if nobody changed it since.** Without this condition, a new version simply replaces the one before. [[O|every operation performed to a document is assigned a sequence number]] [[O|only change the document if no other change was made to it since you retrieved it]]
+src: O=e:elasticsearch/rest-apis/optimistic-concurrency-control G=g:DistributedArchitectureGuide V=j:index/engine/LiveVersionMap E=j:index/engine/InternalEngine U=j:action/update/UpdateHelper R=j:action/update/TransportUpdateAction C=j:index/engine/VersionConflictEngineException
+rel: seq-nos, primary-replica, deletes-updates, life-of-a-get
+par:
+# plain
+Anna and Ben open the same document. Anna saves first. If Ben saves now, Anna's change would be lost. To prevent that, Ben can send along the number that he saw. If it has changed, his write is refused, and he can read again. This is **optimistic concurrency control**. [[O|make sure to only change the document if no other change was made to it since you retrieved it]] [[C|{}: version conflict, {}]]
+# ops
+- **How to use it.** Read `_seq_no` and `_primary_term` with a GET, or with a search that has `seq_no_primary_term` set to `true`. Send them back as `if_seq_no` and `if_primary_term`. A conflict returns status 409. [[O|returned in the _seq_no and _primary_term fields in the response of the GET API]] [[O|by setting seq_no_primary_term parameter]] [[C|return RestStatus.CONFLICT]]
+- **The update API checks by itself.** It reads the document, changes it and writes it with the number that it saw. If someone else was faster, you get a conflict. `retry_on_conflict` makes it try again. [[U|.setIfSeqNo(getResult.getSeqNo())]] [[R|retryCount < request.retryOnConflict()]]
+- **Not on every index.** The feature is not available if sequence numbers are disabled for the index. [[O|not available on indices that have sequence numbers disabled]]
+```http
+PUT products/_doc/1567?if_seq_no=362&if_primary_term=2
+{ "name": "r2d2", "tags": ["droid"] }
+```
+# dev
+- **The primary decides.** All writes to a document go to one primary shard, which applies them in order and gives out the numbers. [[G|The primary shard copy defines the ordered write history]]
+- **Replicas may get changes out of order.** They compare the numbers and never replace a newer version by an older one. [[O|may arrive at their destination out of sequence]] [[O|a newer document version is never overridden by a change that has a smaller sequence number]]
+- **Per-document lock.** Inside the engine, changes to the same ID are done one after the other. [[V|We serialize changes in the engine that will prevent concurrent updates to the same document ID]]
+# scene
+rows: ["a b", "d"]
+nodes:
+  a: {t: "Anna", s: "has nothing yet", k: actor}
+  b: {t: "Ben", s: "has nothing yet", k: actor}
+  d: {t: "Document 1567", s: "price 10, number 362", c: disk}
+steps:
+- {t: "Both read the document and see number 362. [[O|sequence number and primary term are returned]]", on: "a b d", fl: "d>a d>b", set: {a: {s: "saw 362"}, b: {s: "saw 362"}}}
+- {t: "Anna writes: price 12, if the number is still 362. It is, so the change gets a new, higher number, for example 363. [[O|sequence number is increased with each operation]]", on: "a d", fl: "a>d", set: {d: {s: "price 12, number 363"}}}
+- {t: "Ben writes: price 9, if the number is still 362. It is not. The write is refused. [[O|catch: conflict]]", on: "b d", fl: "b>d", set: {b: {s: "conflict"}}}
+- {t: "Ben reads again, sees Anna's price, and decides anew. [[O|since you retrieved it]]", on: "b d", fl: "d>b", set: {b: {s: "saw 363"}}}
+
+@ snapshots | Snapshots | Writing and durability
+sum: **A snapshot copies segment files to other storage, and only those that are not there yet.** That works because segments never change. [[S|Since segments are immutable, the snapshot only needs to copy any new segments]]
+src: S=d:deploy-manage/tools/snapshot-and-restore G=g:DistributedArchitectureGuide P=e:elasticsearch/configuration-reference/node-settings R=d:deploy-manage/tools/snapshot-and-restore/self-managed
+rel: write-once, searchable-snapshots, crash-recovery, peer-recovery, corruption
+par: snapshot.max_concurrent_operations, indices.recovery.max_bytes_per_sec
+# plain
+The first snapshot copies everything. The next one copies only new segments and refers to the old ones. So daily or hourly snapshots stay small. [[S|Snapshots are automatically deduplicated to save storage space]]
+Still, each snapshot is complete by itself. You can delete an old one without harm to the others. [[S|Each snapshot is logically independent]] [[S|doesn’t delete segments used by other snapshots]]
+# ops
+- **Never back up the data folder with file system tools.** Such a copy cannot be restored reliably. Snapshots are the supported way. [[P|attempt to take filesystem backups of the data directory; there is no supported way to restore such a backup]]
+- **One writer per repository.** If several clusters use it, only one may write. Otherwise the repository can be damaged. [[G|registering a repository as writeable with multiple clusters can lead to data corruption]]
+- **Do not change files in the repository.** If the root file `index-N` is broken, another program almost certainly changed it. [[G|almost certain that some other external process has modified it]]
+- **Automate it** with snapshot lifecycle management. [[S|automatically take and manage snapshots]]
+- **Not one exact moment.** Each shard is saved at some time between start and end of the snapshot. [[S|doesn’t represent a cluster at a precise point in time]]
+# dev
+- **Only primaries** are copied, by the data nodes. The master coordinates through the cluster state. [[S|copies segments from an index’s primary shards]] [[G|coordinated by the master node, while index data transfer is done by the data nodes]]
+- **From a commit.** A snapshot takes the files of a Lucene commit, so it needs no translog. [[G|the snapshot is taken from a Lucene commit, and so it does not need to store the shard translog]]
+- **The root file** `index-N` lists everything. New files are uploaded first, then the root is replaced, and only then are old files deleted. [[G|We add new blobs before they become reachable from the root]]
+- **Fake S3?** Storage that only claims to be compatible can be tested with the repository analysis API. [[G|proactively test the compatibility]]
+# scene
+rows: ["sh", "repo", "s1 s2"]
+nodes:
+  sh: {t: "Primary shard", k: strip, cells: "_0|_1|_2|."}
+  repo: {t: "Repository", k: strip, cells: ".|.|.|."}
+  s1: {t: "Snapshot Monday", s: "not taken", c: ghost}
+  s2: {t: "Snapshot Tuesday", s: "not taken", c: ghost}
+steps:
+- {t: "On Monday all three segments are copied. [[S|makes a copy of the index’s segments and stores them in the snapshot repository]]", on: "sh repo s1", fl: "sh>repo", set: {repo: {cells: "_0*|_1*|_2*|."}, s1: {s: "_0 _1 _2", c: disk}}}
+- {t: "By Tuesday there is one new segment. Only this one is copied. [[S|only needs to copy any new segments created since the repository’s last snapshot]]", on: "sh repo s2", fl: "sh>repo", set: {sh: {cells: "_0|_1|_2|_3*"}, repo: {cells: "_0+|_1+|_2+|_3*"}, s2: {s: "_0 _1 _2 _3", c: disk}}}
+- {t: "Monday's snapshot is deleted. All its files are still needed by Tuesday's, so none is removed. [[S|only deletes the segments used exclusively by that snapshot]]", on: "s1 repo", set: {s1: {s: "deleted", c: ghost}, repo: {cells: "_0+|_1+|_2+|_3+"}}}

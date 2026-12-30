@@ -1,0 +1,206 @@
+@ index-types | Index types | Indexes
+sum: **MongoDB indexes are sorted trees.** [[M1|MongoDB indexes use a B-tree data structure]] [[M1|ordered by the value of the field]] The types differ in what they put into the tree. [[M2|store hashes of the values]] [[M3|only index the documents in a collection that meet]]
+src: M1=m:indexes M2=m:core/indexes/index-types/index-hashed M3=m:core/index-partial M4=m:core/indexes/index-types/index-multikey M5=m:core/indexes/index-types/index-compound R1=r:query/plan_enumerator M6=m:reference/limits R2=r:storage R3=r:storage/key_string M7=m:core/indexes/index-types M8=m:core/hashed-sharding
+rel: btree, keystring, scans, index-builds, ttl
+# plain
+An index stores a small part of your data a second time, [[M1|store a small portion of the collection's data set]] in sorted order. [[M1|ordered by the value of the field]] Each entry points back to its document. [[M4|each entry points back to the same document]]
+Change what goes in, and you get a different tool: a hash of the value, [[M2|store hashes of the values]] one entry for each different array element, [[M4|MongoDB creates a separate entry in the index, and each entry points back]] or only the documents that match a filter. [[M3|only index the documents in a collection that meet]]
+# ops
+- **Compound.** Several fields in one key. [[M5|you can create a compound index on both|You can create a compound index on both]] The order matters. [[M5|order of the indexed fields impacts the effectiveness of a compound index]] See {scans|ESR}. [[-]]
+- **Multikey.** Indexing an array field creates an entry for each different value in the array. [[M4|MongoDB creates a separate entry in the index, and each entry points back]] This happens by itself. [[M4|MongoDB automatically creates the index as a multikey index]]
+- **Partial.** Only documents that match a filter. [[M3|only index the documents in a collection that meet]] Smaller, and cheaper to build and maintain. [[M3|lower storage requirements and reduced performance costs]]
+- **Hashed.** Useful as a shard key. [[M2|support sharding using hashed shard keys]] It cannot serve ranges, [[R1|Hashed indexes can only be used with sets of equalities]] and it cuts decimals to integers first. [[M2|truncate floating-point numbers to 64-bit]]
+- **Limits.** 64 indexes per collection, [[M6|no more than 64 indexes|no more* than 64|64 indexes]] 32 fields per compound index. [[M6|32 fields in a compound index]]
+```js
+db.orders.createIndex({ customer: 1, day: -1 })
+db.orders.createIndex({ status: 1 }, { partialFilterExpression: { status: "open" } })
+db.orders.aggregate([{ $indexStats: {} }])
+```
+# dev
+- **One interface.** Indexes are implemented with a `SortedDataInterface`. [[R2|implemented with a RecordStore and indexes are implemented]] The key is a {keystring|KeyString}, [[R3|Indexes store key value pairs where the key is the KeyString]] and it leads to a RecordId. [[R2|as indexes map to the RecordId]]
+- **An array of a thousand different values** is a thousand index entries for one document. [[M4|MongoDB creates a separate entry in the index, and each entry points back]] All of them point to its RecordId, [[R2|as indexes map to the RecordId]] so changing that RecordId would be very expensive. [[R2|single document with a large array may have thousands]]
+# scene
+rows: ["doc", "one", "multi", "hash", "part"]
+nodes:
+  doc: {t: "Document", s: "{ item: \"pen\", tags: [\"red\",\"new\"], open: false }", k: actor}
+  one: {t: "Single field: item", k: strip, cells: "cup|.|rug"}
+  multi: {t: "Multikey: tags", k: strip, cells: "blue|.|.|soft"}
+  hash: {t: "Hashed: item", k: strip, cells: "03f1|.|c771"}
+  part: {t: "Partial: only where open is true", k: strip, cells: "cup|rug"}
+steps:
+- {t: "One document is inserted. [[-]] The insert must also update the indexes. [[M1|each insert must also update any indexes]]", on: "doc"}
+- {t: "The single-field index gets one entry, in sorted position. [[M7|collect and sort data from a single field]] [[M1|ordered by the value of the field]]", on: "one", set: {one: {cells: "cup|pen*|rug"}}}
+- {t: "The multikey index gets one entry for each tag. [[M4|MongoDB creates a separate entry in the index, and each entry points back]]", on: "multi", set: {multi: {cells: "blue|new*|red*|soft"}}}
+- {t: "The hashed index stores a hash, [[M2|store hashes of the values]] so neighbours rarely stay close together. [[M8|are unlikely to be on the same chunk or shard]]", on: "hash", set: {hash: {cells: "03f1|8a20*|c771"}}}
+- {t: "The partial index ignores this document, because it does not match the filter. [[M3|only index the documents in a collection that meet]]", on: "part"}
+
+@ keystring | KeyString: index keys as bytes | Indexes
+sum: **Index values are turned into bytes that sort correctly on their own.** [[R1|KeyString is binary comparable]] Comparing two keys becomes a plain memory comparison. [[R1|x < y ⇔ memcmp(t(x),t(y)) < 0]]
+src: R1=r:storage/key_string M1=m:reference/bson-type-comparison-order
+rel: index-types, btree, compression
+# plain
+Is 42 the same as 42.0? [[M1|all numeric types are considered equivalent in comparisons]] Does "a" come before 7? [[M1|MongoDB uses the following comparison order for field types]] MongoDB has rules for this, but they are complicated and can be expensive to compute. [[R1|complicated and can be computationally expensive]]
+So each key is translated into a string of bytes [[R1|KeyString is binary comparable]] with a useful property: if one value sorts before another, so do its bytes. [[R1|x < y ⇔ memcmp(t(x),t(y)) < 0]]
+# ops
+- **Directions can be mixed.** For a descending field all bytes are flipped, [[R1|have all their KeyString bytes negated]] and the direction is recorded for each field of the index. [[R1|class encodes the direction of each component]]
+- **Numbers of different types meet.** `42`, `NumberLong(42)` and `42.0` compare equal, [[R1|all compare equal]] and equal values have equal bytes. [[R1|x = y ⇔ memcmp(t(x),t(y)) = 0]]
+# dev
+- **Layout.** For each field a type byte and the data, [[R1|CType (1st elem) ¦ Data (1st elem) ¦ CType (2nd elem)]] then an end byte `0x04`, [[R1|The end byte is 0x4]] then the RecordId, except in the `_id` index. [[R1|For indexes other than _id]] Field names are left out. [[R1|excluding field names]]
+- **TypeBits** remember which number type it was, so that the original can be restored. [[R1|all compare equal]]
+- **RecordId at the end** makes every key unique, except in the `_id` index, which leaves it out. [[R1|For indexes other than _id]] It can be read backwards without parsing the rest. [[R1|decoded in reverse from the end]]
+- **Discriminators.** For searches, a byte lower or higher than the end byte is used instead. [[R1|The end byte is 0x4]] It finds everything strictly after a value [[R1|perform an exclusive lower-bound search]] or everything from that value on. [[R1|will return keys greater than or equal to]]
+# scene
+rows: ["val", "ks", "cmp", "res"]
+nodes:
+  val: {t: "Index { x: 1, y: -1 }", s: "x = 42.0, y = \"hi\"", k: actor}
+  ks: {t: "KeyString", k: strip, cells: ".|.|.|.|.|."}
+  cmp: {t: "Other key", k: strip, cells: "type|42|type|~\"ho\"|04|id 9"}
+  res: {t: "Which one is first?", s: ""}
+steps:
+- {t: "The first field becomes a type byte and its data. [[R1|CType (1st elem) ¦ Data (1st elem) ¦ CType (2nd elem)]] 42.0 gives the same bytes as 42. [[R1|all compare equal]] [[R1|x = y ⇔ memcmp(t(x),t(y)) = 0]]", on: "val ks", fl: "val>ks", set: {ks: {cells: "type|42|.|.|.|."}}}
+- {t: "The second field is descending, so its bytes are inverted. [[R1|have all their KeyString bytes negated]]", on: "ks", set: {ks: {cells: "type|42|type|~\"hi\"|.|."}}}
+- {t: "An end byte and the RecordId complete the key. [[R1|The end byte is 0x4]] [[R1|For indexes other than _id]]", on: "ks", set: {ks: {cells: "type|42|type|~\"hi\"|04|id 7"}}}
+- {t: "Compared byte by byte, [[R1|lexicographical order over their byte representation]] the first difference is in y. [[-]] Because of the inversion, ho sorts before hi. [[R1|have all their KeyString bytes negated]]", on: "ks cmp res", set: {ks: {cells: "type|42|type|~\"hi\"^|04|id 7"}, cmp: {cells: "type|42|type|~\"ho\"^|04|id 9"}, res: {s: "the key with \"ho\""}}}
+
+@ index-builds | Building an index while the system runs | Indexes
+sum: **The build scans the collection while writes go on, and catches up at the end.** [[R1|intercepting new writes into an internal storage engine table]] [[R1|applied directly to the index in three phases]] New writes wait in a side table. [[R1|index keys for documents are generated and intercepted]]
+src: R1=r:index_builds M1=m:core/index-creation
+rel: index-types, locks, recovery, oplog
+par: maxIndexBuildMemoryUsageMegabytes, maxNumActiveUserIndexBuilds, enableIndexBuildCommitQuorum
+# plain
+Building an index can take from moments to days. [[R1|Index builds can take anywhere from moments to days]] So MongoDB does it without blocking reads or writes for long. [[R1|without blocking reads or writes for extended periods]] It scans the collection and notes every change made in the meantime. [[R1|intercepting new writes into an internal storage engine table]] [[R1|index keys for documents are generated and intercepted]]
+At the end it applies the notes. [[R1|applied directly to the index in three phases]] The collection is locked exclusively only for a moment at the start and at the end. [[M1|holds an exclusive lock on the collection briefly]]
+# ops
+- **All data-bearing members build at the same time.** [[M1|build simultaneously across all data-bearing]] The primary waits until enough of them are ready. [[R1|a minimum number of data-bearing nodes are ready to commit]] The default is all data-bearing voting members. [[M1|commit quorum of "votingMembers"]]
+- **One slow voting member holds up the result** with the default quorum. [[M1|commit quorum of "votingMembers"]] [[R1|delays commit of an index build on the primary node until secondaries]] The quorum can be changed while the build runs. [[M1|To modify the commit quorum required for an in-progress]]
+- **Restarts are survivable.** After a clean shutdown with the default quorum the build continues from a saved checkpoint. [[M1|recovers the index build when restarted and continues from the saved checkpoint]] [[M1|the index build progress is saved to disk]] After a crash it starts from the beginning. [[M1|index build restarts from the beginning when the mongod comes back online]]
+- **How many at once.** Limited by `maxNumActiveUserIndexBuilds`. [[M1|reaches the limit specified by maxNumActiveUserIndexBuilds]]
+```js
+db.currentOp({ "command.createIndexes": { $exists: true } })
+```
+# dev
+- **Sorted loading.** Keys go through an external sorter [[R1|Insert the generated keys into the external sorter]] and are bulk-loaded in order, which gives better filled pages than random inserts. [[R1|more efficiently filled than with random insertion]]
+- **Draining.** Three passes: [[R1|applied directly to the index in three phases]] twice with a light lock, [[R1|Drain the side table while holding a collection IX lock]] [[R1|Continue draining the side table while holding a collection IX lock]] the last one with an exclusive lock. [[R1|Drain the side table while holding a collection X lock]]
+- **Unique indexes** allow duplicates during the build [[R1|temporarily allow duplicate key violations]] and check them again at the end. [[R1|duplicate keys are re-checked]]
+- **Oplog.** `startIndexBuild`, [[R1|replicates a startIndexBuild oplog entry]] then `commitIndexBuild` or `abortIndexBuild`. [[R1|either an abortIndexBuild or commitIndexBuild]]
+```flow
+X lock:  add catalog entry, ready: false
+IX lock: scan documents, sort keys, bulk load
+IX lock: drain side writes
+         vote, wait for the commit quorum, keep draining
+X lock:  final drain, check duplicates, ready: true
+```
+# scene
+rows: ["w coll", "sort side", "ix", "lock"]
+nodes:
+  w: {t: "Application writes", k: actor}
+  coll: {t: "Collection", k: strip, cells: "7|2|9|4"}
+  sort: {t: "Sorter", k: strip, cells: ".|.|.|."}
+  side: {t: "Side table", k: strip, cells: ".|."}
+  ix: {t: "New index", k: strip, c: disk, cells: ".|.|.|.|.|."}
+  lock: {t: "Collection lock", s: "exclusive, for a moment"}
+steps:
+- {t: "The build registers itself in the catalog under a short exclusive lock. [[R1|While holding a collection X lock, write a new index entry]] [[M1|holds an exclusive lock on the collection briefly]]", on: "lock"}
+- {t: "It scans the collection [[R1|Scan all documents on the collection]] and sorts the keys. [[R1|Insert the generated keys into the external sorter]] Reads and writes go on. [[M1|yields to interleaving read and write operations]]", on: "coll sort", fl: "coll>sort", set: {lock: {s: "light (IX)"}, sort: {cells: "2|4|7|9"}}}
+- {t: "Someone inserts 5 and deletes 9. [[-]] Both are noted in the side table. [[R1|Both inserted and removed keys are recorded]]", on: "w side", fl: "w>side", set: {side: {cells: "+5*|-9*"}}}
+- {t: "The sorted keys are loaded into the index. [[R1|load them into the storage engine index]]", on: "ix", fl: "sort>ix", set: {ix: {cells: "2+|4+|7+|9+|.|."}, sort: {cells: ".|.|.|."}}}
+- {t: "The side table is drained into the index. [[R1|applied directly to the index in three phases]]", on: "side ix", fl: "side>ix", set: {ix: {cells: "2+|4+|5+|7+|.|."}, side: {cells: ".|."}}}
+- {t: "A last short exclusive lock, and the index is ready. [[R1|make a final ready: true write]] [[M1|holds an exclusive lock on the collection briefly]]", on: "lock ix", set: {lock: {s: "exclusive, then free", c: disk}}}
+
+@ clustered | Clustered collections | Indexes
+sum: **Documents are stored in order of `_id`, together with the `_id` index.** [[M1|stores the index and the documents together in _id value order]] One table does the work of two. [[R1|must access two different tables to read or write]]
+src: M1=m:core/clustered-collections R1=r:shard_role/shard_catalog R2=r:storage/wiredtiger/wiredtiger_record_store.cpp R3=r:storage
+rel: btree, index-types, ttl, time-series
+# plain
+In a normal collection, a search by `_id` goes through two trees: the `_id` index and then the documents. [[M1|stores the _id index separately from the documents]] [[M1|and two reads for queries]] In a clustered collection the documents are sorted by `_id` directly, [[M1|Clustered collections store documents ordered by the clustered index key value]] so one search is enough. [[R1|must access two different tables to read or write]]
+# ops
+- **Good for** range queries on the cluster key, [[M1|Faster queries on clustered collections]] less storage, and faster bulk inserts. [[M1|have a lower storage size]]
+- **It can expire data without a secondary TTL index.** [[M1|eliminate the need for a secondary TTL]] Set `expireAfterSeconds` on the collection. [[R1|created with the expireAfterSeconds collection creation option]] This works only if `_id` holds dates. [[M1|the _id field must be a supported date type]]
+- **Decide at creation.** [[M1|can only be created when you create the collection]] You cannot turn a normal collection into a clustered one later. [[M1|cannot transform a non-clustered collection to a clustered collection]]
+```js
+db.createCollection("logs", {
+  clusteredIndex: { key: { _id: 1 }, unique: true }
+})
+```
+# dev
+- **Table format.** The WiredTiger key is a byte string (`key_format=u`) [[R2|This is a clustered record store]] [[R2|key_format=u]] made from `_id`, not a 64-bit integer. [[R1|encoded as binary strings using each document's cluster key value]]
+- **Internal use.** Time series buckets use this form, [[R1|internal clustered collection]] and so do change stream pre-images. [[R3|pre-images collection is clustered by]]
+# scene
+rows: ["q", "id", "coll", "cl"]
+nodes:
+  q: {t: "Find _id 42", k: actor}
+  id: {t: "Normal: _id index", k: strip, cells: "40 → r9|42 → r3|45 → r1"}
+  coll: {t: "Normal: documents by RecordId", k: strip, cells: "r1|r3|r9"}
+  cl: {t: "Clustered: documents by _id", k: strip, cells: "40 doc|42 doc|45 doc"}
+steps:
+- {t: "Normal collection, search one: the _id index gives RecordId r3. [[R3|indexes map to the RecordId]] [[M1|stores the _id index separately from the documents]]", on: "q id", fl: "q>id", set: {id: {cells: "40 → r9|42 → r3^|45 → r1"}}}
+- {t: "Search two: r3 is looked up in the document tree. [[R1|must access two different tables to read or write]] [[R3|unique identifier for a specific document|A RecordId is a unique identifier]]", on: "coll", fl: "id>coll", set: {coll: {cells: "r1|r3^|r9"}}}
+- {t: "Clustered: one search, and the document is there. [[R1|must access two different tables to read or write]]", on: "cl", set: {id: {cells: "40 → r9|42 → r3|45 → r1"}, coll: {cells: "r1|r3|r9"}, cl: {cells: "40 doc|42 doc^|45 doc"}}}
+
+@ time-series | Time series collections | Indexes
+sum: **Measurements are packed into buckets, column by column.** [[M1|compressed into organized groups]] [[M1|use an underlying columnar storage format]] You see one document per measurement. [[M1|logical form with one document per measurement]] MongoDB stores one document for a whole set of them. [[R1|Each document in the bucket collection represents a set of time-series data]]
+src: M1=m:core/timeseries-collections R1=r:timeseries M2=m:data-modeling/best-practices M3=m:core/timeseries/timeseries-considerations M4=m:core/timeseries/timeseries-compression M5=m:core/wiredtiger R2=r:query/timeseries M6=m:core/timeseries/timeseries-bucketing
+rel: row-column, compression, clustered, ttl
+par: timeseriesBucketMaxCount, timeseriesBucketMaxSize, timeseriesIdleBucketExpiryMemoryUsageThreshold
+# plain
+A sensor sends the same fields every second. [[-]] Storing each reading as its own document repeats the field names each time. [[M2|MongoDB stores all field names in every document]] Instead, MongoDB collects readings from the same source into **buckets**. [[M3|Documents within a bucket share an identical metaField value]]
+Inside a bucket, all temperatures are together and all times are together. [[R1|the measurements for that field are stored in a BSONColumn]] For values that change slowly, only the difference from one to the next is stored, which saves space. [[M4|assumes that the measurements will not change rapidly]] [[M4|only storing the difference between measurements]]
+# ops
+- **Choose the `metaField` well.** It decides which readings share a bucket. [[M3|Documents within a bucket share an identical metaField value]] Use something that rarely changes. [[M3|should rarely change and can be any data type]]
+- **Compression is zstd by default** for these collections. [[M5|time-series collections is zstd]]
+- **An index on `metaField` and `timeField`** is created automatically. [[M1|MongoDB automatically creates a compound index on both]]
+```js
+db.createCollection("weather", {
+  timeseries: { timeField: "ts", metaField: "sensor", granularity: "minutes" }
+})
+```
+# dev
+- **Buckets hold min and max.** [[R1|Some statistics on the measurements such as min/max values]] A query can skip a whole bucket without unpacking it. [[R2|triggers an additional filter in the COLLSCAN or FETCH]] [[R2|prevents completely irrelevant buckets from being returned, unpacked]]
+- **The bucket catalog** keeps open buckets in memory [[R1|we maintain the set of open buckets in the BucketCatalog]] [[M6|bucket catalog is a specialized in-memory cache]] and is asked first where a new measurement goes. [[R1|attempt to insert each document in its input batch to the BucketCatalog]]
+- **Granularity** sets how long a time span one bucket may cover. [[M6|parameters control the time span covered by each bucket]]
+# scene
+rows: ["in", "b1 b2", "col", "q"]
+nodes:
+  in: {t: "Measurements", k: strip, cells: "A 20.1*|B 18.0*|A 20.2*|A 20.2*"}
+  b1: {t: "Bucket: sensor A", s: "empty", c: ghost}
+  b2: {t: "Bucket: sensor B", s: "empty", c: ghost}
+  col: {t: "Bucket A by column", k: strip, c: disk, cells: ".|.|."}
+  q: {t: "Query: temp > 25", s: "", k: actor}
+steps:
+- {t: "Four measurements arrive from two sensors. [[-]]", on: "in"}
+- {t: "Each one goes to the open bucket of its sensor. [[R1|all measurements within a bucket have a common meta-data value]]", on: "b1 b2", fl: "in>b1 in>b2", set: {b1: {s: "3 measurements", c: dirty}, b2: {s: "1 measurement", c: dirty}}}
+- {t: "Inside a bucket, values are stored by field. [[R1|the measurements for that field are stored in a BSONColumn]]", on: "col", fl: "b1>col", set: {col: {cells: "times|20.1 20.2 20.2|min max"}}}
+- {t: "The query asks for more than 25. [[-]] Bucket A has a maximum of 20.2 and is skipped as a whole. [[R2|triggers an additional filter in the COLLSCAN or FETCH]] [[R2|prevents completely irrelevant buckets from being returned, unpacked]]", on: "q col", set: {q: {s: "bucket A: max 20.2, skip"}}}
+
+@ ttl | TTL: documents that expire | Indexes
+sum: **A background thread wakes once a minute and deletes what is too old.** [[M1|runs every 60 seconds]] [[M2|reads the values in the index and removes expired documents]]
+src: M1=m:includes/fact-ttl-collection-background-timing M2=m:core/index-ttl M3=m:reference/parameters R1=r:ttl
+rel: index-types, clustered, oplog
+par: ttlMonitorEnabled, ttlMonitorSleepSecs, ttlIndexDeleteTargetDocs, ttlIndexDeleteTargetTimeMS
+# plain
+Sessions, logs and similar data are often needed only for a limited time. [[M2|only need to persist in a database for a finite amount of time]] Put a TTL index on a date field [[M2|doesn't contain one or more date values, the document will not expire]] and say how many seconds the document may live. [[M2|expire documents after the specified number of seconds has passed]]
+A document is not deleted at that exact second. [[M1|does not guarantee that expired data is deleted immediately upon expiration]] The cleaner comes by every minute [[M1|runs every 60 seconds]] and may need longer, depending on the workload. [[M1|expired data may exist for some time]]
+# ops
+- **Do not use it as an exact timer.** [[M1|does not guarantee that expired data is deleted immediately upon expiration]] An expired document stays in the collection until the task has run. [[M1|documents may remain in a collection]]
+- **Adding a TTL index to old data** can start a wave of deletes. [[M2|very large number of qualifying documents to delete at once]] Secondaries have to repeat them. [[M2|Secondary members replicate deletion operations from the primary]]
+- **It can be turned off** with `ttlMonitorEnabled`. [[M3|ttlMonitorEnabled]] The manual says not to do this in production without guidance from MongoDB support. [[M3|Do not run production mongod instances with ttlMonitorEnabled disabled]]
+```js
+db.sessions.createIndex({ lastSeen: 1 }, { expireAfterSeconds: 3600 })
+db.serverStatus().metrics.ttl
+```
+# dev
+- **Fairness.** Work is done in sub-passes, [[R1|sub-pass|subpass]] and each one goes round the TTL indexes in turn. [[R1|index in a round-robin fashion until there are no more expired documents]] The older way could get stuck on one index and starve the others. [[R1|starving other indexes of deletes at regular intervals]]
+- **Batched deletes.** By default deletes are grouped. [[R1|the TTLMonitor batches TTL deletions]] After 50,000 documents [[M2|deletes 50000 documents from the current index]] or one second [[M2|spends one second deleting documents from the current index]] the process moves on to the next index. [[M2|Then, the process moves on to the next index]]
+- **Primary only.** [[M2|only deletes documents when a member is in state primary]] Secondaries get the deletes through replication. [[M2|Secondary members replicate deletion operations from the primary]]
+# scene
+rows: ["clk", "ix", "mon", "coll"]
+nodes:
+  clk: {t: "Seconds", k: line, max: 130, m: {now: 5}}
+  ix: {t: "TTL index: expires at", k: strip, cells: "20|45|70|110"}
+  mon: {t: "TTL monitor", s: "asleep", k: actor}
+  coll: {t: "Collection", k: strip, cells: "A|B|C|D"}
+steps:
+- {t: "Four documents, each with its own expiry time. [[M2|expire documents after the specified number of seconds has passed]]", on: "ix"}
+- {t: "At second 50, A and B are expired but still there. [[M1|documents may remain in a collection]] The monitor is asleep. [[R1|continuously runs in a loop that sleeps for]]", on: "clk coll", set: {clk: {m: {now: 50}}, ix: {cells: "20~|45~|70|110"}}}
+- {t: "At 60 it wakes, [[M1|runs every 60 seconds]] reads the index, and deletes A and B. [[M2|reads the values in the index and removes expired documents]]", on: "mon ix coll", fl: "mon>ix mon>coll", set: {clk: {m: {now: 60}}, mon: {s: "deleting"}, ix: {cells: ".|.|70|110"}, coll: {cells: ".|.|C|D"}}}
+- {t: "It goes back to sleep. [[R1|continuously runs in a loop that sleeps for]] C expires at 70 and stays until the next round. [[M1|documents may remain in a collection]]", on: "mon", set: {clk: {m: {now: 75}}, mon: {s: "asleep"}, ix: {cells: ".|.|70~|110"}}}

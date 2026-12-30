@@ -1,0 +1,133 @@
+@ big-picture | The big picture | Start here
+sum: **Elasticsearch spreads your documents over many computers. On each one, the Lucene library does the searching.** Lucene stores its data in files, and the operating system keeps the important parts of them in memory. [[C|each shard is a self-contained Lucene index containing a subset of the documents in the index]] [[S|Elasticsearch relies heavily on the filesystem cache to make search fast]]
+src: C=d:deploy-manage/distributed-architecture/clusters-nodes-shards S=d:deploy-manage/production-guidance/optimize-performance/search-speed B=d:manage-data/data-store/index-basics G=g:DistributedArchitectureGuide N=d:manage-data/data-store/near-real-time-search T=e:elasticsearch/index-settings/translog V=j:Version X=j:index/IndexVersions I=e:elasticsearch/index-settings/index-modules
+rel: life-of-an-index, life-of-a-search, life-of-a-get, segments, directory
+par:
+# plain
+Picture a library with several branches. The **index** is the whole collection. It is divided into **shards**, and each branch (a **node**) looks after some of them. By default, each shard has one copy in another branch. [[C|distributing those shards across multiple nodes]] [[C|A replica shard is a copy of a primary shard]] [[I|number of replicas each primary shard has. Defaults to 1]]
+In each shard there are **segments**: finished booklets with an alphabetical register at the back. A booklet is never changed. New documents go into new booklets. [[N|a collection of segments plus a commit point]] [[G|Because Lucene segments are immutable]]
+A **translog** is the notebook at the counter. Everything new is also written there. It is needed after a crash, until Lucene has saved the change safely to disk itself. [[T|not yet included in the last Lucene commit are instead recovered from the translog when the shard recovers]]
+# ops
+- **Three layers to look after:** the cluster (who does what), the Java memory of each node, and the memory of the operating system for files. Start with {heap}, {page-cache} and {shard-sizing}. [[S|make sure that at least half the available memory goes to the filesystem cache]]
+- **You can ask any node.** It passes your request on to the right ones. [[C|can forward client requests to the appropriate node]]
+- **Fixed at the start:** the number of primary shards. The number of replicas can be changed at any time. [[C|The number of primary shards in an index is fixed at the time that an index is created]]
+# dev
+- **From top to bottom:** `IndexShard` is one copy of a shard, its `Engine` works with Lucene, the `Translog` keeps recent operations, and the `Store` wraps the Lucene directory with the files. [[G|the single entry point for shard-level work]] [[G|manages all indexing and search operations for this shard, writing to both the Translog and the Lucene files managed by the Store]]
+- **This guide** follows version 9.6.0 of Elasticsearch, with Lucene 10.5.2. [[V|Version CURRENT = V_9_6_0]] [[X|COLUMNAR_CODEC_NO_FEATURE_FLAG = def(9_127_0_00, Version.LUCENE_10_5_2)]]
+# scene
+rows: ["cl", "n1 n2 n3", "sh", "sg tl"]
+nodes:
+  cl: {t: "Index: products", s: "2 shards, 1 replica each", k: actor}
+  n1: {t: "Node 1", k: strip, cells: "P0|R1"}
+  n2: {t: "Node 2", k: strip, cells: "P1"}
+  n3: {t: "Node 3", k: strip, cells: "R0"}
+  sh: {t: "Inside shard P0", s: "one Lucene index", c: mem, hide: true}
+  sg: {t: "Segments (files)", k: strip, cells: "_0+|_1+|_2+", hide: true}
+  tl: {t: "Translog (file)", k: strip, cells: "op 7+|op 8+", hide: true}
+steps:
+- {t: "An index is divided into shards: P0 and P1. [[C|subdividing an index into shards]]", on: "cl n1 n2", fl: "cl>n1 cl>n2"}
+- {t: "Each primary has a copy on another node: R0 and R1. [[C|Replicas maintain redundant copies of your data across the nodes in your cluster]]", on: "n1 n3", fl: "n1>n3 n2>n1"}
+- {t: "Look inside P0: it is a complete Lucene index of its own. [[C|a self-contained Lucene index]]", on: "n1 sh", fl: "n1>sh", show: "sh"}
+- {t: "It consists of segments and a translog. Both are files on node 1. The newest ones may still be only in memory. [[N|a collection of segments plus a commit point]] [[N|The new segment is written to the filesystem cache first]] [[T|each shard copy also writes operations into its transaction log known as the translog]]", on: "sh sg tl", fl: "sh>sg sh>tl", show: "sg tl"}
+
+@ life-of-an-index | The life of a write | Start here
+sum: **You send a document. When the answer comes back, it is safe in the log of every up-to-date copy.** That is the default. On an index that is being searched, a search can find it about a second later by default. [[T|By default, index.translog.durability is set to request]] [[T|committed on the primary and on every allocated replica]] [[N|periodically refreshes indices every second, but only on indices that have received one search request or more]]
+src: G=g:DistributedArchitectureGuide R=d:deploy-manage/distributed-architecture/reading-and-writing-documents N=d:manage-data/data-store/near-real-time-search T=e:elasticsearch/index-settings/translog I=d:deploy-manage/production-guidance/optimize-performance/indexing-speed J=j:action/bulk/TransportAbstractBulkAction B=j:action/bulk/TransportShardBulkAction P=j:action/support/replication/TransportReplicationAction
+rel: routing, analysis, translog, refresh, flush, primary-replica
+par: index.translog.durability, index.refresh_interval
+# plain
+Follow one document through the system: from the node that receives it to the primary shard, into memory and into the log, on to the copies, and back with the answer. Each stage has its own page here. [[G|is routed to the appropriate primary shard, is applied to the shard's engine and translog, and is finally replicated across replicas before an ack is sent back to the client]]
+# ops
+- **Send documents in bulk.** One request with many documents is much faster than many requests. Try 100, then 200, then 400 documents, until it no longer gets faster. [[I|Bulk requests will yield much better performance than single-document index requests]] [[I|First try to index 100 documents at once, then 200, then 400]]
+- **An error 429 means: slow down.** Wait and send again, a little later each time. [[I|TOO_MANY_REQUESTS (429)]]
+- **"Created" does not mean "can be found".** See {refresh}. [[N|document changes are not visible to search immediately]]
+# dev
+- **1. Coordinating node:** computes the shard with {routing} and groups the documents by shard. If there is an ingest pipeline, an ingest node runs it first. A node without that role forwards the request to one. [[G|BulkOperation groups items by shard before dispatching]] [[J|ingestForwarder.forwardIngestRequest(bulkAction, bulkRequest, l)]]
+- **2. Primary:** checks the primary term and parses the document. If there is a new field, it first asks the master to add it to the mapping. [[P|if (actualTerm != primaryRequest.getPrimaryTerm())]] [[G|create the mapping (if not already existing), parse the source]] [[B|mappingUpdatedAction.updateMappingOnMaster(shardId.getIndex(), update, mappingListener)]]
+- **3. Engine:** first into the Lucene buffer, then into the translog. [[G|the translog write happens after the Lucene update]]
+- **4. Replicas:** the same operation with the same sequence number. [[G|applies the same operation (using the same seq_no and primary term) to its engine]]
+- **5. Answer:** with the default durability, after the `fsync` of the translog on all these copies. [[G|The client only gets an ack after that coordinated completion]] [[T|successfully fsynced and committed on the primary and on every allocated replica]]
+# scene
+rows: ["c", "co", "p r", "pb rb", "pt rt"]
+nodes:
+  c: {t: "Client", k: actor}
+  co: {t: "Coordinating node", s: "hash of the ID", k: actor}
+  p: {t: "Primary P1", s: "node 2", c: mem}
+  r: {t: "Replica R1", s: "node 3", c: mem}
+  pb: {t: "Buffer", k: strip, cells: ".|."}
+  rb: {t: "Buffer", k: strip, cells: ".|."}
+  pt: {t: "Translog", k: strip, cells: ".|."}
+  rt: {t: "Translog", k: strip, cells: ".|."}
+steps:
+- {t: "The client sends a document to any node. [[G|The node that received the request is the coordinating node for this request]]", on: "c co", fl: "c>co"}
+- {t: "This node computes the shard from the ID and passes the document to the primary. [[G|hashed to a shard number]]", on: "co p", fl: "co>p"}
+- {t: "The primary analyses it and puts it into its Lucene buffer and then into its log. [[G|the translog write happens after the Lucene update]]", on: "p pb pt", fl: "p>pb pb>pt", set: {pb: {cells: "doc*|."}, pt: {cells: "doc*|."}}}
+- {t: "The replica does the same. [[R|Each in-sync replica copy performs the indexing operation locally]]", on: "r rb rt", fl: "p>r r>rb rb>rt", set: {rb: {cells: "doc*|."}, rt: {cells: "doc*|."}}}
+- {t: "With the default settings, both logs are synced to disk. Then the client gets the answer. [[T|successfully fsynced and committed on the primary and on every allocated replica]]", on: "pt rt co c", fl: "p>co co>c", set: {pt: {cells: "doc+|."}, rt: {cells: "doc+|."}}}
+- {t: "A refresh turns the buffer into a segment. On an index that is being searched, this happens about once per second by default. Now a search finds the document. [[N|written to the filesystem cache first]] [[N|periodically refreshes indices every second, but only on indices that have received one search request or more]]", on: "pb rb", set: {pb: {t: "New segment", cells: "doc^|."}, rb: {t: "New segment", cells: "doc^|."}}}
+
+@ life-of-a-search | The life of a search | Start here
+sum: **Your search runs on one copy of each shard that it needs, many of them in parallel. The best hits are merged, and only these are loaded.** [[Q|only the relevant shards are asked for the actual document content]] [[R|Select an active copy of each relevant shard]]
+src: Q=j:action/search/SearchType R=d:deploy-manage/distributed-architecture/reading-and-writing-documents C=j:action/search/CanMatchPreFilterSearchPhase S=d:deploy-manage/production-guidance/optimize-performance/search-speed P=e:elasticsearch/configuration-reference/shard-request-cache-settings F=l:search/ConjunctionDISI I=l:search/ImpactsDISI A=e:elasticsearch/rest-apis/search-shard-routing N=d:manage-data/data-store/text-analysis M=e:query-languages/query-dsl/query-dsl-match-query T=j:action/search/TransportSearchAction L=j:action/search/SearchRequest E=e:text-analysis/analysis-lang-analyzer
+rel: query-then-fetch, can-match, query-execution, top-k, analysis, page-cache
+par: indices.requests.cache.size
+# plain
+You type "red shoes". The words are brought into the form that is in the index. With an English analyzer, "shoes" becomes "shoe". Each shard looks the words up in its register. By default a document matches if it has at least one of them, and the shard calculates which documents fit best. [[N|Elasticsearch performs text analysis when indexing or searching text fields]] [[E|The english analyzer could be reimplemented as a custom analyzer]] [[M|capital of Hungary is interpreted as capital OR of OR Hungary]]
+Then the lists from all shards are merged, and the ten best documents are read from disk. [[Q|The results are then sorted and ranked]]
+# ops
+- **Slow? Ask three questions.** How many shards are asked? Do the files fit into the memory of the operating system? Which part of the query takes the time? [[S|the number of indices and shards involved]] [[S|the filesystem cache is probably Elasticsearch's number one performance factor]]
+- **The first search after a restart is slow,** because the file system cache is empty. [[S|When the machine running Elasticsearch restarts, the filesystem cache is empty]]
+- **Same user, same copy.** With the `preference` parameter, repeated searches reach the same copy and its caches, as long as the cluster does not change. [[A|searches using the same preference string are routed to the same shards in the same order]] [[A|If the cluster state or selected shards change]]
+# dev
+- **1. Sometimes, leave out shards** that cannot match, for example when a search asks very many shards: {can-match}. [[C|pre-filter search shards based on query rewriting]] [[T|preFilterShardSize < numShards]]
+- **2. Choose copies** by response time and queue length. [[A|By default, Elasticsearch uses adaptive replica selection to route search requests]]
+- **3. Query phase** on each shard, segment by segment: {query-execution} and {top-k}. By default at most 5 shards per node work on one search at the same time. [[A|control maximum number of concurrent shards a search request can hit per node]] [[A|The parameter defaults to a maximum of 5]] [[F|Sort the list first to allow the sparser iterator to lead the matching]] [[I|skips non-competitive docs]]
+- **4. Fetch phase** for the winners: read {stored-fields}. [[Q|only the relevant shards are asked for the actual document content]]
+# scene
+rows: ["c", "co", "s0 s1 s2", "l0 l1 l2"]
+nodes:
+  c: {t: "Client: red shoes", k: actor}
+  co: {t: "Coordinating node", s: "waiting", k: actor}
+  s0: {t: "Shard 0", s: "January", c: idle}
+  s1: {t: "Shard 1", s: "February", c: idle}
+  s2: {t: "Shard 2", s: "March", c: idle}
+  l0: {t: "Hits", k: strip, cells: ".|."}
+  l1: {t: "Hits", k: strip, cells: ".|."}
+  l2: {t: "Hits", k: strip, cells: ".|."}
+steps:
+- {t: "The search asks for red shoes since February. In some cases Elasticsearch checks first which shards can match. Here shard 0 cannot, so it is left out. [[C|shards might be able to be excluded from the search]]", on: "c co s0", fl: "c>co", set: {s0: {c: ghost}}}
+- {t: "One copy of each remaining shard gets the query. [[R|Send shard level read requests to the selected copies]]", on: "co s1 s2", fl: "co>s1 co>s2", set: {s1: {c: mem}, s2: {c: mem}}}
+- {t: "Each one walks through its lists and keeps the best two. [[Q|only enough information is returned (not the document content)]]", on: "s1 s2 l1 l2", fl: "s1>l1 s2>l2", set: {l1: {cells: "A 7.1|B 5.0"}, l2: {cells: "C 6.3|D 2.2"}}}
+- {t: "The coordinating node merges: A and C are the best. [[Q|The results are then sorted and ranked]]", on: "co", fl: "s1>co s2>co", set: {co: {s: "A 7.1, C 6.3"}}}
+- {t: "Only A and C are loaded in full and sent to the client. [[Q|only the relevant shards are asked for the actual document content]]", on: "co c l1 l2", fl: "s1>co s2>co co>c", set: {l1: {cells: "A full^|B"}, l2: {cells: "C full^|D"}}}
+
+@ life-of-a-get | The life of a read by ID | Start here
+sum: **If you know the ID, only one shard is asked, and by default you get the newest version.** You do not have to wait for the next refresh. [[R|in the case of get by ID look up, only one shard is relevant]] [[Q|boolean realtime = true]] [[G|even recently ingested documents that have not yet been refreshed and not searchable]]
+src: G=g:DistributedArchitectureGuide R=d:deploy-manage/distributed-architecture/reading-and-writing-documents M=e:elasticsearch/mapping-reference/mapping-routing-field B=e:elasticsearch/configuration-reference/thread-pool-settings F=j:index/codec/bloomfilter/ES87BloomFilterPostingsFormat I=j:index/engine/InternalEngine Q=j:action/get/GetRequest
+rel: routing, refresh, translog, deletes-updates, stored-fields
+par:
+# plain
+A search is like asking in a library "do you have something about harps?". A read by ID is like giving the exact shelf mark. One clerk goes to one shelf. [[R|only one shard is relevant and this step can be skipped]]
+If the document has just arrived and is not on the shelf yet, the clerk looks into the notebook at the counter. [[G|we can return the document by reading the translog operation]]
+# ops
+- **Use GET and `_mget` if you know the IDs.** They are lighter than a search. [[R|very lightweight lookups by ID]]
+- **Own routing value?** Then you must send it with the GET as well. [[M|The same routing value needs to be provided when getting, deleting, or updating the document]]
+# dev
+- **`LiveVersionMap`** knows for each recent ID where its operation is in the translog. [[G|maps recently ingested documents by their ID to the translog location that encodes their indexing operation]]
+- **Not tracked from the start.** The first real-time GET causes a refresh and switches the tracking on. From then on, the translog is used. [[G|The first real-time GET induces a refresh of the index shard]] [[G|The tracking in the version map is not enabled by default]]
+- **After a refresh** the map is emptied, because Lucene now has the documents. [[G|we do not need them in the version map anymore]]
+- **With `realtime=false`** the GET sees only what a search would see. [[I|we expose what has been externally expose in a point in time]]
+- **Own thread pool.** GET requests use the `get` pool, not the `search` pool. [[B|For get operations]]
+# scene
+rows: ["c", "sh", "vm", "tl seg"]
+nodes:
+  c: {t: "GET document 42", k: actor}
+  sh: {t: "Shard 1", s: "found with the hash of the ID", c: mem}
+  vm: {t: "Map of recent IDs", k: strip, cells: "17|42|."}
+  tl: {t: "Translog", k: strip, cells: "op 17|op 42|."}
+  seg: {t: "Segments (Lucene)", k: strip, cells: "1-9|10-16"}
+steps:
+- {t: "The ID leads to exactly one shard. [[R|only one shard is relevant]]", on: "c sh", fl: "c>sh"}
+- {t: "Document 42 is new. The map of recent IDs is already switched on and knows it. [[G|going first through the version map]]", on: "sh vm", fl: "sh>vm", set: {vm: {cells: "17|42^|."}}}
+- {t: "Its content is read from the log. No refresh is needed. [[G|we can return the document by reading the translog operation]]", on: "vm tl c", fl: "vm>tl tl>sh", set: {tl: {cells: "op 17|op 42^|."}}}
+- {t: "Later, after a refresh, the map is empty and the document is in a segment. A GET then reads it from Lucene. [[G|any documents in the old map are now searchable in Lucene]]", on: "sh seg vm", fl: "sh>seg", set: {vm: {cells: ".|.|."}, seg: {t: "Segments (Lucene)", cells: "1-9|10-16|17, 42^"}}}

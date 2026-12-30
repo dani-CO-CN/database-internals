@@ -1,0 +1,23 @@
+{
+"includes/extracts-wired-tiger": "core/wiredtiger",
+"includes/fact-ttl-collection-background-timing": "core/index-ttl",
+"includes/clustered-collections-introduction": "core/clustered-collections",
+"includes/quiesce-period": "reference/command/shutdown",
+"includes/fact-election-latency": "core/replica-set-elections",
+"includes/extracts-4.2-changes": "core/replica-set-oplog",
+"includes/extracts-changestream": "changeStreams",
+"includes/fact-sharded-cluster-components": "core/sharded-cluster-components",
+"includes/fact-aes": "core/security-encryption-at-rest",
+"includes/extracts-transactions": "core/transactions",
+"includes/fact-explain-verbosity-queryPlanner": "reference/command/explain",
+"includes/fact-explain-verbosity-executionStats": "reference/command/explain",
+"includes/fact-explain-verbosity-allPlansExecution": "reference/command/explain",
+"includes/note-insert-id-field": "core/document",
+"includes/8.0-write-concern-majority-reads": "release-notes/8.0",
+"includes/LDAP-deprecated-introduction": "core/LDAP-deprecation",
+"includes/fact-log-slow-queries": "tutorial/manage-the-database-profiler",
+"includes/slowms-log-levels": "tutorial/manage-the-database-profiler",
+"includes/extracts-concurrency-consistency-recency": "core/read-isolation-consistency-recency",
+"includes/persistent-query-settings-avoid-index-filters-intro": "reference/method/PlanCache.list",
+"includes/fact-wiredtiger-locks": "core/wiredtiger"
+}

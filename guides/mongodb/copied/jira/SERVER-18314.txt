@@ -1,0 +1,23 @@
+Stall during fdatasync phase of checkpoints under WiredTiger and EXT4
+
+YCSB 30M documents, 10 fields, ~1kB/document, total ~30GB
+
+50/50 read/update workload
+
+40 GB cache, 128 GB memory, 32 CPUs
+
+slow SSD disk (~80-100 MB/s)
+
+no journal (to simplify the situation)
+
+per mongostat, cache is at 100% utilization, 80% dirty pretty much throughout the test
+
+During each checkpoint two calls to fdatasync are made.
+
+and during both fdatasync calls throughput falls to exactly 0 for the duration of the fdatasync.
+
+In many, but not all, such cases WT bumps the "eviction server unable to reach goal" counter.
+
+Similar test with a larger cache (the default 64GB) does *not* show this issue.
+
+Created May 04 2015, affects version 3.0.2

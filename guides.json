@@ -1,0 +1,35 @@
+{
+  "guides": [
+    {
+      "id": "mongodb",
+      "name": "MongoDB",
+      "brand": "MongoDB internals atlas",
+      "covers": "MongoDB 9.0 and its storage engine WiredTiger, down to the file system.",
+      "color": "#f47521",
+      "ink": "#17120d",
+      "scene": "journal",
+      "settings": "params.json",
+      "settings_word": "server parameters",
+      "settings_link": "#parameters/{name}"
+    },
+    {
+      "id": "elasticsearch",
+      "name": "Elasticsearch",
+      "brand": "Elasticsearch internals atlas",
+      "covers": "Elasticsearch 9.6 and the Lucene library inside it, down to the file system.",
+      "color": "#ffd84d",
+      "ink": "#14171c",
+      "scene": "translog",
+      "settings": "settings.json",
+      "settings_word": "settings",
+      "settings_link": "#setting-{slug}"
+    }
+  ],
+  "elsewhere": [
+    {
+      "name": "PostgreSQL",
+      "url": "https://dbinternals.dev/",
+      "text": "PostgreSQL already has a guide like this, by another author: DB Internals Atlas. It gave these guides the idea for their format."
+    }
+  ]
+}

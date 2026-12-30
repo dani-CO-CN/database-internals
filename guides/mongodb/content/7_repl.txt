@@ -1,0 +1,358 @@
+@ oplog | The oplog | Replication
+sum: **Every change to the data is written to a list, [[M1|keeps a rolling record of all operations]] and the other members replay that list. [[M1|copy and apply these operations in an asynchronous]]** The oplog is a capped collection, [[R1|capped collection called oplog.rs]] `local.oplog.rs`. [[M1|contain a copy of the oplog, in the local.oplog.rs collection]]
+src: M1=m:core/replica-set-oplog R1=r:repl R2=r:repl/README R3=r:storage/wiredtiger M2=m:tutorial/resync-replica-set-member M3=m:reference/configuration-options M4=m:administration/production-checklist-operations M5=m:reference/command/replSetResizeOplog R4=r:storage
+rel: repl-pipeline, write-concern, change-streams, journal, initial-sync
+par: oplogMinRetentionHours?, oplogSamplingAsyncEnabled
+# plain
+The primary writes down what changed. [[M1|records the operations on the primary's oplog]] The secondaries copy these entries and apply them to their own copy of the data. [[M1|copy and apply these operations in an asynchronous]] [[R2|apply those oplog entries to their own copy of the data]]
+Entries are written so that repeating them does no harm. [[M1|produce the same results whether applied once or multiple times]] For example, add 1 to the counter becomes set the counter to 8. [[R1|updates with $inc are changed to use $set]]
+The list has a size limit, and when it is reached, the oldest entries go. [[R3|causes the oldest oplog entries to be deleted]] It may grow past the limit to keep the majority commit point. [[M1|can grow past its configured size limit to avoid deleting]] A member that was away for longer than the oplog reaches back must be synced again from scratch. [[M2|removing its data and performing an initial sync]] [[R1|too stale to sync from]]
+# ops
+- **Size.** By default typically 5% of the free disk space, [[M3|the oplog is typically 5% of available disk space]] but at least 990 MB [[M1|5% of free disk space]] and at most 50 GB. [[M1|The maximum default oplog size is 50 GB]] On macOS it is 192 MB. [[M1|The default oplog size is 192 MB]]
+- **Think in hours, not in gigabytes.** [[M1|fills up in 24 hours of operations]] The window should cover your normal maintenance and downtime. [[M4|oplog window should cover normal maintenance and downtime windows]] Check it with `rs.printReplicationInfo()`. [[M1|including the size and the time range of operations]]
+- **Resize while running** with `replSetResizeOplog`. [[M5|resize the oplog or its minimum retention period]] It can also set a minimum retention time. [[M5|also supports specifying the minimum number of hours to preserve]]
+- **One multi-update can use a lot of it.** [[M1|This can use a great deal of oplog space]] It is split into individual operations, so an update of a million documents becomes a million operations. [[M1|translate multi-updates into individual operations]]
+```js
+rs.printReplicationInfo()
+db.adminCommand({ replSetResizeOplog: 1, size: Double(16000) })
+```
+# dev
+- **Written with the data.** On a primary, the `OpObserver` adds the entry [[R2|OpObserver that inserts a document to the oplog]] in the same storage transaction. [[R4|is written in the same storage transaction as the write it logs]] A secondary writes the entry first and applies it in a separate transaction. [[R4|is written in the same storage transaction as the write it logs]]
+- **OpTime.** A timestamp plus a term, [[R1|OpTimes include a timestamp and a term field]] which counts elections. [[R2|indicates how many elections have occurred]]
+- **Holes.** Timestamps are handed out before the commit, [[R4|Timestamps are assigned prior to storage transaction commit.]] so a later entry may commit first. [[R4|there are out-of-order commits and]] Readers stop at a point without holes behind it. [[R4|fetch a timestamp guaranteed not to have holes behind it]]
+- **Truncation in ranges.** Markers divide the oplog into ranges. [[R4|Each truncate marker tracks a range in the collection.]] When the oplog is too big, the range of the oldest marker is deleted. [[R3|the oldest truncate marker's oplog is deleted]]
+# scene
+rows: ["w1 w2", "op", "vis", "sec"]
+nodes:
+  w1: {t: "Writer 1", s: "", k: actor}
+  w2: {t: "Writer 2", s: "", k: actor}
+  op: {t: "Oplog", k: strip, cells: "T3|T4|.|.|."}
+  vis: {t: "Readable up to", s: "T4"}
+  sec: {t: "Secondary has", k: strip, c: disk, cells: "T3|T4|.|.|."}
+steps:
+- {t: "Two writers reserve the places T5 and T6 in the oplog. [[R4|then Writer B opens a transaction and acquires a commit timestamp T6]]", on: "w1 w2", fl: "w1>op w2>op", set: {w1: {s: "T5, working"}, w2: {s: "T6, working"}}}
+- {t: "Writer 2 is faster and commits T6. [[R4|happens to commit first]] T5 is still missing, so there is a hole. [[R4|The oplog now has a 'hole' for timestamp T5.]]", on: "w2 op", set: {w2: {s: "T6, committed"}, op: {cells: "T3|T4|T5 ?~|T6+|."}}}
+- {t: "Secondaries may read only up to the hole. [[R4|fetch a timestamp guaranteed not to have holes behind it]] Otherwise they could miss T5. [[R4|unknowingly read past these holes and miss the data therein]]", on: "vis"}
+- {t: "Writer 1 commits, so the hole is closed and both entries become readable. [[R4|continually advanced as new oplog writes occur and holes disappear]]", on: "w1 op vis", set: {w1: {s: "T5, committed"}, op: {cells: "T3|T4|T5+|T6+|."}, vis: {s: "T6"}}}
+- {t: "The secondary pulls both [[R1|Secondaries drive oplog replication]] and applies them. [[R2|apply those oplog entries to their own copy of the data]]", on: "sec", fl: "op>sec", set: {sec: {cells: "T3|T4|T5+|T6+|."}}}
+
+@ repl-pipeline | How a secondary keeps up | Replication
+sum: **Fetch, [[R1|puts them into a buffer]] write, [[R1|Write the batch of oplog entries into the oplog]] apply: three stages with buffers between them. [[R2|Push the written oplog batches to the OplogApplier's buffer.]]** Applying is done by several threads at once. [[R1|Use multiple threads to apply the batch in parallel]]
+src: R1=r:repl R2=r:repl/README M1=m:tutorial/troubleshoot-replica-sets M2=m:core/replica-set-oplog M3=m:tutorial/manage-chained-replication
+rel: oplog, flow-control, elections, write-concern
+par: replWriterThreadCount, maxSyncSourceLagSecs, changeSyncSourceThresholdMillis, replBatchLimitOperations
+# plain
+A secondary picks another member to copy from. [[R1|choose the closest node that satisfies]] This need not be the primary. [[R1|or another secondary off of which it is chaining]]
+New oplog entries stream in. [[R2|continuously receives and processes batches of oplog entries]] First they are written to the secondary's own oplog. [[R1|Write the batch of oplog entries into the oplog]] Then a group of threads makes the changes to the data. [[R1|Use multiple threads to apply the batch in parallel]] Changes to the same document go to the same thread, so their order is kept. [[R1|put on the same thread to be serialized]]
+# ops
+- **Replication lag** is the delay between a change on the primary and on the secondary. [[M1|Replication lag is a delay between]] See it with `rs.printSecondaryReplicationInfo()`. [[M1|call the printSecondaryReplicationInfo() method]] Check the network, [[M1|no packet loss or network routing issue]] the disk of the secondary, [[M1|unable to flush data to disk as quickly as the primary]] and long operations on the primary. [[M1|long-running operations on the primary can block]]
+- **Slow entries are logged.** Oplog entries that take longer than the slow threshold to apply appear in the secondary's log. [[M2|take longer than the slow operation threshold]]
+- **Chaining.** A secondary may copy from another secondary, [[R1|or another secondary off of which it is chaining]] which can take load off the primary. [[M3|Chained replication can reduce load on the primary]] You can turn it off if it causes lag. [[M3|to disable chained replication for situations where]]
+```js
+rs.printSecondaryReplicationInfo()
+rs.status().members.map(m => [m.name, m.stateStr, m.syncSourceHost])
+```
+# dev
+- **Fetcher.** `BackgroundSync` chooses the source and starts an `OplogFetcher`, [[R1|first chooses a sync source]] which reads through an exhaust cursor. [[R1|establish an exhaust cursor]] The source then sends batch after batch without being asked again. [[R2|A will keep sending all subsequent batches without needing B]]
+- **Writer.** `OplogWriter` stores the batch, [[R1|Write the batch of oplog entries into the oplog]] moves `lastWritten` forward [[R1|Advance the node's lastWritten]] and asks for a journal flush. [[R1|Tell the storage engine to flush the journal]]
+- **Applier.** `OplogApplier` applies batches in parallel, [[R1|Use multiple threads to apply the batch in parallel]] then moves `lastApplied` forward. [[R1|Finalize the batch by advancing]] Some commands need a batch of their own. [[R1|so it must be in a batch of size one]]
+- **Local reads during a batch** use the time of the last complete one, so they never see it half done. [[R1|does not see writes from the batch that is currently being applied]]
+- **Changing the source.** This happens if the source falls more than 30 seconds behind another member, [[R2|more than maxSyncSourceLagSecs seconds behind another member's latest oplog entry]] [[R1|has a default value of 30 seconds]] or if a much closer member appears. [[R2|has discovered another eligible sync source that is significantly closer]]
+# scene
+rows: ["src", "buf", "op", "t1 t2 t3", "la"]
+nodes:
+  src: {t: "Sync source", k: actor}
+  buf: {t: "Buffer in memory", k: strip, cells: ".|.|.|."}
+  op: {t: "Own oplog", k: strip, c: disk, cells: ".|.|.|."}
+  t1: {t: "Thread 1", s: "", k: actor}
+  t2: {t: "Thread 2", s: "", k: actor}
+  t3: {t: "Thread 3", s: "", k: actor}
+  la: {t: "Applied up to", s: "T10"}
+steps:
+- {t: "The fetcher receives a batch of four entries and puts them into the buffer. [[R1|puts them into a buffer]]", on: "src buf", fl: "src>buf", set: {buf: {cells: "11 A|12 B|13 A|14 C"}}}
+- {t: "The writer stores them in the local oplog [[R1|Write the batch of oplog entries into the oplog]] and has the journal flushed. [[R1|Tell the storage engine to flush the journal]]", on: "op", fl: "buf>op", set: {op: {cells: "11 A+|12 B+|13 A+|14 C+"}, buf: {cells: ".|.|.|."}}}
+- {t: "Entries are shared out by document. [[R2|has to do with the documents that the operation applies to]] Both changes to A go to thread 1. [[R1|put on the same thread to be serialized]]", on: "t1 t2 t3", fl: "op>t1 op>t2 op>t3", set: {t1: {s: "11 A, 13 A"}, t2: {s: "12 B"}, t3: {s: "14 C"}}}
+- {t: "The threads work in parallel. [[R1|Use multiple threads to apply the batch in parallel]] Local reads still see the state of T10. [[R1|does not see writes from the batch that is currently being applied]]", on: "t1 t2 t3 la"}
+- {t: "When all threads are done, the applied time moves to T14, [[R1|Finalize the batch by advancing]] so local reads now see the whole batch. [[R1|does not see writes from the batch that is currently being applied]]", on: "la", set: {la: {s: "T14", c: disk}, t1: {s: "idle"}, t2: {s: "idle"}, t3: {s: "idle"}}}
+
+@ elections | Elections | Replication
+sum: **If a secondary sees no primary for ten seconds, it calls a vote for a new one.** [[R1|hasn't seen a primary within the election timeout]] A majority has to agree. [[R1|the candidate wins the election]] There are never two winners in one term. [[R1|two primaries will not be elected in the same term]]
+src: R1=r:repl M1=m:core/replica-set-elections M2=m:includes/fact-election-latency M3=m:core/replica-set-architectures M4=m:core/replica-set-members R2=r:repl/README M5=m:core/replica-set-rollbacks
+rel: write-concern, repl-rollback, repl-pipeline, startup-shutdown
+par: enableElectionHandoff
+# plain
+Members send each other a heartbeat every two seconds. [[M1|heartbeats (pings) to each other every two seconds]] When a secondary has seen no primary for ten seconds, it stands for election. [[R1|hasn't seen a primary within the election timeout]]
+A member votes no if the candidate is behind its own last written entry. [[R1|older than the voter's lastWritten]] So a winner must be at least as up to date as a majority of the voting members. [[R1|must be at least as up to date as a majority]]
+# ops
+- **The median time to a new primary should be no more than 12 seconds** with default settings. [[M2|should not typically exceed 12 seconds]] A slow network can make it longer. [[M2|Factors such as network latency may extend]]
+- **An odd number of votes.** [[M3|Ensure that the replica set has an odd number of voting members.]] Up to 7 of the 50 possible members may vote. [[M4|up to 50 members but only 7 voting members]]
+- **Three data-bearing members** is the recommended minimum. [[M4|The minimum recommended configuration]] An arbiter votes but holds no data. [[M4|does not hold data]]
+- **Planned changes are faster.** After `rs.stepDown()`, [[R2|a node is stepped down via the replSetStepDown command]] the primary picks a secondary to run for election at once. [[R2|it will choose an eligible secondary to run the replSetStepUp command]] So nobody waits for the election timeout. [[R2|shorten failover time, since it skips waiting for the election timeout]]
+- **Priority 0** means never primary. [[M1|priority value of 0 cannot become primary]]
+```js
+rs.stepDown(60)
+rs.status().electionCandidateMetrics
+```
+# dev
+- **Dry run first.** [[R1|A candidate node first runs a dry-run]] The candidate asks without raising the term, [[R1|if a primary ever sees a higher term than its own, it steps down]] so that a hopeless attempt does not depose the primary for nothing. [[R1|prevent needless primary stepdowns]]
+- **Real election.** The candidate raises the term, votes for itself [[R1|first increments its term and votes for itself]] and sends `replSetRequestVotes` to every node. [[R1|to send a replSetRequestVotes command to every single node]]
+- **Votes are durable.** They are kept in `local.replset.election`, [[R1|records that "LastVote" information durably]] so no member votes for two nodes in one term, not even after a restart. [[R2|it does not vote for two nodes in the same term]]
+- **Catch-up and drain.** The winner tries to fetch what it still lacks, [[R1|Newly elected primaries attempt to catchup]] applies its buffer, [[R1|the node goes into "drain mode"]] [[R2|when it completely drains the buffer, it signals]] and then accepts writes. [[R2|The node marks that it can begin to accept writes.]]
+- **PV1 is based on Raft.** [[R1|two primaries will not be elected in the same term]]
+# scene
+rows: ["a", "b c", "term", "silence"]
+nodes:
+  a: {t: "Member A", s: "primary", c: mem}
+  b: {t: "Member B", s: "secondary, at T20", c: idle}
+  c: {t: "Member C", s: "secondary, at T19", c: idle}
+  term: {t: "Term", s: "4"}
+  silence: {t: "Seconds without a primary", k: gauge, v: 0, max: 12, m: {10: "10 s"}}
+steps:
+- {t: "All is well, and heartbeats go around every two seconds. [[M1|heartbeats (pings) to each other every two seconds]]", on: "a b c", fl: "a>b a>c"}
+- {t: "A fails, so B and C get no answer to their heartbeats. [[M1|does not return within 10 seconds]]", on: "a silence", set: {a: {s: "down", c: ghost}, silence: {v: 6}}}
+- {t: "After ten seconds without a primary [[R1|hasn't seen a primary within the election timeout]] B runs a dry election and asks: would you vote for me? [[R1|A candidate node first runs a dry-run]] The term stays at 4. [[R1|if a primary ever sees a higher term than its own, it steps down]]", on: "b c", fl: "b>c", set: {silence: {v: 10}, b: {s: "candidate, at T20", c: dirty}}}
+- {t: "C agrees, because B is not behind C. [[R1|older than the voter's lastWritten]] B raises the term to 5 and asks for real. [[R1|first increments its term and votes for itself]]", on: "b c term", fl: "c>b", set: {term: {s: "5"}}}
+- {t: "Two of three votes are a majority, so B becomes primary. [[R1|the candidate wins the election]]", on: "b", set: {b: {s: "primary", c: mem}, silence: {v: 0}}}
+- {t: "A returns and sees the higher term, so it cannot stay primary. [[R1|if a primary ever sees a higher term than its own, it steps down]] It joins as a secondary. [[M5|When the primary rejoins the set as a secondary]]", on: "a", fl: "b>a", set: {a: {s: "secondary", c: idle}}}
+
+@ write-concern | Write concern and the commit point | Replication
+sum: **Write concern says how many members must have your write before you get an answer.** [[M1|describes the level of acknowledgment]] [[M1|has propagated to a specified number of]] Data that a majority has durably stored is not rolled back. [[M2|durable and guaranteed to not roll back]]
+src: M1=m:reference/write-concern M2=m:reference/read-concern-majority M3=m:core/replica-set-rollbacks R1=r:repl R2=r:repl/README
+rel: read-concern, oplog, repl-rollback, journal
+par: enableDefaultWriteConcernUpdatesForInitiate?
+# plain
+`w: 1` means that the primary has it. [[M3|only provides acknowledgment of write operations on the primary]] If the primary steps down before anyone copied the write, the write can be rolled back. [[M1|Data can be rolled back if the primary steps down before]] The level `majority` waits until a majority of the voting members with data have the write in their oplog. [[M1|members have durably written the change to their local oplog]]
+Majority is the default [[M1|The default global write concern is majority]] for most deployments. [[M1|is the default write concern for most MongoDB deployments]]
+# ops
+- **`j: true`** waits for the journal as well. [[M1|written to the on-disk journal]] With majority this is implied by default. [[M1|writeConcernMajorityJournalDefault defaults to true]] [[R1|after a majority has written to the on-disk journal]]
+- **Without `wtimeout` a write can wait for ever,** if the write concern cannot be reached. [[M1|is unachievable, the write operation will block indefinitely]] A timeout does not undo the write. [[M1|MongoDB does not undo successful data modifications]] The write concern may still be reached later. [[M1|even if the required write concern will eventually succeed]]
+- **With an arbiter the default may be `w: 1`.** [[R1|for replica sets with arbiters]] [[R2|the DWCF will have preemptively set the IDWC]] In a primary, secondary, arbiter set, a majority cannot be reached when the secondary is down. [[R1|the primary cannot successfully acknowledge a majority write]]
+```js
+db.orders.insertOne(doc, { writeConcern: { w: "majority", wtimeout: 5000 } })
+db.adminCommand({ getDefaultRWConcern: 1 })
+```
+# dev
+- **Commit point.** The newest OpTime up to which a majority has all entries. [[R2|majority commit point refers to an OpTime such that]] The primary works it out [[R1|checking what the highest lastWritten or lastDurable is]] when it learns of the progress of the secondaries. [[R2|it learns that the commit point should be moved forward]]
+- **Reports.** Nodes send `replSetUpdatePosition` to their sync source [[R2|actually sends the replSetUpdatePosition command to the sync source]] whenever they learn that a node has replicated more. [[R2|a node in the replica set has replicated more operations]]
+- **Waking up.** When the commit point moves, waiting threads check whether they can answer. [[R1|Any threads blocking on a writeConcern are woken up]]
+# scene
+rows: ["cl", "p", "s1 s2", "cp"]
+nodes:
+  cl: {t: "Client", s: "w: \"majority\"", k: actor}
+  p: {t: "Primary oplog", k: strip, cells: "T7+|T8+|."}
+  s1: {t: "Secondary 1", k: strip, cells: "T7+|T8+|."}
+  s2: {t: "Secondary 2", k: strip, cells: "T7+|.|."}
+  cp: {t: "Commit point", s: "T8", c: disk}
+steps:
+- {t: "The client writes with majority, but only the primary has T9 yet, so the client waits. [[R1|the command will just block in its own thread]]", on: "cl p", fl: "cl>p", set: {p: {cells: "T7+|T8+|T9*"}, cl: {s: "waiting"}}}
+- {t: "Secondary 1 fetches T9 [[R2|by fetching oplog entries from its sync source]] and journals it. [[R1|Tell the storage engine to flush the journal]]", on: "s1", fl: "p>s1", set: {s1: {cells: "T7+|T8+|T9+"}}}
+- {t: "It reports its position. [[R2|actually sends the replSetUpdatePosition command to the sync source]] Two of three members have T9 now. [[-]]", on: "s1 p", fl: "s1>p", set: {p: {cells: "T7+|T8+|T9+"}}}
+- {t: "Two of three is a majority, so the commit point moves to T9. [[R1|checking what the highest lastWritten or lastDurable is]] The client gets its answer. [[R1|Any threads blocking on a writeConcern are woken up]]", on: "cp cl", fl: "p>cl", set: {cp: {s: "T9"}, cl: {s: "acknowledged"}}}
+- {t: "Secondary 2 follows later, and the client did not have to wait for it, because the primary and one secondary are enough. [[M1|the write must propagate to the oplogs of the primary and one]]", on: "s2", fl: "p>s2", set: {s2: {cells: "T7+|T8+|T9+"}}}
+
+@ read-concern | Read concern and read preference | Replication
+sum: **Read preference chooses the member, read concern chooses the version.** Read preference sends a read to the primary or to secondaries. [[M1|clients can specify a read preference to send read operations to secondaries]] Read concern says how consistent the result must be. [[R1|specify at what consistency level the read should be satisfied]] They are separate settings. [[M2|Read preference does not affect the visibility of data]]
+src: M1=m:replication R1=r:repl M2=m:core/read-preference M3=m:reference/read-concern-majority R2=r:repl/README M4=m:core/read-preference-use-cases M5=m:reference/read-concern-local M6=m:reference/read-concern-linearizable M7=m:core/read-isolation-consistency-recency M8=m:reference/read-concern-snapshot M9=m:core/causal-consistency-read-write-concerns M10=m:core/replica-set-rollbacks
+rel: write-concern, snapshots, timestamps, repl-rollback
+par: minSnapshotHistoryWindowInSeconds
+# plain
+A member keeps two views of the data: the newest it knows, [[R1|whatever the most up-to-date data is on the node]] and the newest that a majority has confirmed. [[M3|a view of the data at the majority-commit point]] **local** gives you the first. [[R1|whatever the most up-to-date data is on the node]] **majority** gives you the second, [[R2|have been replicated to a majority of nodes in the replica set]] which can no longer be undone. [[R1|Any data seen in majority reads cannot roll back]]
+Reading from a secondary can shorten the way for distant clients, [[M4|This allows the client to read from the lowest-latency members]] but the answer may be a little old. [[M2|may return stale data]] The manual advises against using secondaries for extra read capacity. [[M4|do not use secondary and secondaryPreferred to provide extra capacity for reads]]
+# ops
+- **local** is the default. [[R1|Local read concern is the default]] It may show a write that is rolled back later. [[M5|no guarantee that the data has been written to a majority]]
+- **majority** is usually as fast as local, [[R2|majority reads usually return as fast as local reads]] because it does not wait for a commit and only reads a different snapshot. [[R1|they just use different snapshots from local reads]] It can block right after startup or a rollback, or when secondaries lag. [[R2|startup or rollback when we do not have a committed snapshot]] [[R2|secondaries are unavailable or lagging, majority reads could slow down]]
+- **linearizable** shows all majority writes that were finished before the read began. [[M6|all successful majority-acknowledged writes that completed prior to the start]] It works only on the primary and for single documents. [[R1|only apply to single document reads]] It may be much slower than the others, [[M6|may be significantly slower than reads with]] because each read waits until a majority has a new oplog entry. [[R1|wait for it to be replicated to a majority]]
+- **snapshot** shows data from one moment [[M7|returns data from a specific point in time, and read concern]] that a majority has confirmed. [[M8|reads are guaranteed to read from majority-committed data]] In a transaction this holds if it commits with write concern majority. [[M8|to have read from a snapshot of majority-committed data.]]
+- **available** differs from local only for sharded collections, on secondaries. [[R2|The exception is reads for sharded collections from secondary shard nodes]] It may be faster and copes better with network failures than any other level, [[R2|serves reads faster and is more tolerant to network partitions]] but it may return orphaned documents. [[R1|could potentially return orphan documents]]
+- **Read your own writes.** Use a causally consistent session [[M7|A causally consistent session ensures that read operations with]] with majority reads [[M9|Read operations with "majority" read concern; in other words]] and majority writes. [[M9|Write operations with "majority" write concern; in other words]] A read from a secondary then shows your write too. [[M7|reflects the state of the database after the write operation]]
+# dev
+- **majority** reads at the stable timestamp. [[R1|Majority does a timestamped read at the stable timestamp]] It does not wait for anything to be committed. [[R1|they just use different snapshots from local reads]]
+- **local on a secondary** reads at `lastApplied`, so it does not see a batch that is only partly applied. [[R1|performs a timestamped read at the lastApplied]]
+- **linearizable** writes a no-op to the oplog and waits for a majority. [[R1|wait for it to be replicated to a majority]] This makes sure that the node is still primary after the read. [[R2|current node remains the primary after the read is complete]]
+- **snapshot** stays on one snapshot through {engines|yields}, while at all other levels a read may continue on a newer one. [[R1|the read may continue on a newer snapshot]]
+# scene
+rows: ["line", "vals", "l m", "x"]
+nodes:
+  line: {t: "Oplog time on this member", k: line, max: 12, m: {majority: 7, newest: 10}}
+  vals: {t: "Versions of the price", k: strip, cells: "T5: 100+|T7: 110+|T9: 120*"}
+  l: {t: "local", s: "", k: actor}
+  m: {t: "majority", s: "", k: actor}
+  x: {t: "Then the primary fails", s: "", c: ghost}
+steps:
+- {t: "The newest price, 120, was written at T9 but is only on this member. [[-]] The majority has everything up to T7. [[-]]", on: "vals line"}
+- {t: "A local read returns 120, the newest data on this node. [[R1|whatever the most up-to-date data is on the node]]", on: "l vals", fl: "vals>l", set: {l: {s: "reads 120"}, vals: {cells: "T5: 100+|T7: 110+|T9: 120^"}}}
+- {t: "A majority read returns 110, the newest confirmed price. [[R2|have been replicated to a majority of nodes in the replica set]] It does not wait for T9. [[R1|they just use different snapshots from local reads]]", on: "m vals", fl: "vals>m", set: {m: {s: "reads 110"}, vals: {cells: "T5: 100+|T7: 110^|T9: 120*"}}}
+- {t: "If this primary fails now, T9 is rolled back when it returns. [[M10|reverts write operations on a former primary when the member rejoins]] The local reader has seen a price that was undone. [[M3|can return data that may be lost]]", on: "x vals l", set: {x: {s: "T9 is undone", c: dirty}, vals: {cells: "T5: 100+|T7: 110+|T9: 120~"}}}
+
+@ initial-sync | Initial sync | Replication
+sum: **A new member copies all data, then replays what changed while it was copying.** First it copies all data of another member. [[R1|will copy all of another node's data]] Then it applies the oplog entries that were written since the copy began. [[R1|written since it started copying data]]
+src: R1=r:repl R2=r:repl/README M1=m:core/replica-set-oplog M2=m:core/replica-set-sync M3=m:tutorial/expand-replica-set
+rel: oplog, repl-pipeline, elections, index-builds
+par: initialSyncMethod, collectionClonerBatchSize, numInitialSyncAttempts
+# plain
+You cannot photograph a moving object with a slow camera. [[-]] The data goes on changing while it is copied. [[R2|oplog entries that were written since it started copying data]] So the new member starts to collect the oplog before it starts copying. [[R2|Before the data clone phase begins, the node will do the following]] [[R1|start fetching and buffering oplog entries]]
+After the copy it replays all entries that were written since the copy began. [[R1|written since it started copying data]] If the copy already contains such a change, that is fine: applying an entry twice gives the same result as applying it once. [[M1|same results whether applied once or multiple times]]
+# ops
+- **When it is needed.** For a new member, [[M2|Add a new node to a replica set]] and for one that is too far behind to catch up. [[M2|becomes stale when it falls too far behind]]
+- **The oplog must reach back far enough** to cover the time from the start to the end of the sync. [[M2|must be long enough so that a]]
+- **The new member does not count** for write concern [[R1|do not contribute to write concern acknowledgment]] and does not vote until the sync is done. [[R1|we prevent new members from voting]]
+- **Faster ways.** Start from a backup or snapshot of another member, [[M3|If you have a backup or snapshot of an existing member]] or use file copy based initial sync, [[M2|This sync method can be faster than logical initial sync]] which needs MongoDB Enterprise. [[R1|File Copy Based Initial Sync, which is available only]]
+```js
+db.adminCommand({ replSetGetStatus: 1, initialSync: 1 }).initialSyncStatus
+```
+# dev
+- **A flag on disk** marks a sync in progress. [[R2|record that initial sync is in progress and make it durable]] If the member restarts in the middle, the sync begins again. [[R1|If a node restarts while this flag is set]]
+- **Two timestamps.** `beginFetchingTimestamp` is early enough for transactions that are still open. [[R1|used as the beginFetchingTimestamp]] `beginApplyingTimestamp` is where replay starts after the copy. [[R1|This will be the beginApplyingTimestamp]]
+- **Rollback check.** The new member reads the source's rollback id at the start, to make sure at the end that no rollback happened. [[R1|ensure at the end that no rollbacks occurred]]
+# scene
+rows: ["src", "log", "neu", "st"]
+nodes:
+  src: {t: "Source", k: strip, cells: "A1|B1|C1"}
+  log: {t: "Collected oplog entries", k: strip, cells: ".|.|."}
+  neu: {t: "New member", k: strip, c: disk, cells: ".|.|."}
+  st: {t: "State", s: "STARTUP2", c: ghost}
+steps:
+- {t: "The new member first starts to collect oplog entries. [[R1|start fetching and buffering oplog entries]]", on: "log"}
+- {t: "It copies A. [[R1|will copy all of another node's data]] Meanwhile, B and then A are changed on the source. [[-]] Both changes are collected. [[R1|start fetching and buffering oplog entries]]", on: "src neu log", fl: "src>log", set: {src: {cells: "A2*|B2*|C1"}, neu: {cells: "A1+|.|."}, log: {cells: "B=2|A=2|."}}}
+- {t: "It copies B and C. [[R1|will copy all of another node's data]] B already comes in its new form, A is still old. [[-]]", on: "neu", set: {neu: {cells: "A1+|B2+|C1+"}}}
+- {t: "Now the entries are replayed. [[R1|written since it started copying data]] B is set to 2 again, which changes nothing. [[M1|same results whether applied once or multiple times]] A becomes current. [[-]]", on: "log neu", fl: "log>neu", set: {neu: {cells: "A2+|B2+|C1+"}, log: {cells: "B=2~|A=2~|."}}}
+- {t: "The copy is up to date. [[M2|data set to reflect the current state of the replica set]] The member becomes a secondary [[M2|the member transitions from STARTUP2 to SECONDARY]] and may vote. [[R1|we prevent new members from voting]]", on: "st", set: {st: {s: "SECONDARY", c: disk}}}
+
+@ repl-rollback | Rollback after a failover | Replication
+sum: **Writes that never reached a majority are undone when the old primary comes back.** [[M1|reverts write operations on a former primary]] [[R1|A node with uncommitted writes will roll back its changes]] By default the affected documents are saved to files. [[R2|we begin writing rollback files]] Undone deletes and drops are not. [[M1|is not written to the rollback data directory]]
+src: M1=m:core/replica-set-rollbacks R1=r:repl/README R2=r:repl M2=m:replication
+rel: elections, write-concern, rollback-to-stable, oplog
+par: createRollbackDataFiles
+# plain
+The primary accepts a write and fails before a secondary has copied it. [[M1|had not successfully replicated before the primary stepped down]] The others choose a new primary and go on. [[M2|calls for an election to nominate itself as the new primary]] When the old one returns, its history differs from the others. [[R2|creating two different branches of history]]
+A write that only a minority has does not count as committed. [[R1|accepts writes during this time, those writes will be uncommitted]] The old primary goes back to the last common point [[R1|must remove all oplog entries after the common point]] and then follows the others. [[R2|roll back its changes and roll forward to match]]
+# ops
+- **How to avoid it.** Use write concern `majority` and run all voting members with journaling. [[M1|run all voting members with journaling enabled]] [[M1|to guarantee that the write operations propagate to a majority]] It is the default write concern for most deployments. [[M1|is the default write concern for most]]
+- **Where the data goes.** To BSON files [[M1|MongoDB writes the rollback data to BSON files]] in the `rollback` directory below the database path. [[M1|the rollback files are located in a]] Read them with `bsondump`. [[M1|To read the contents of the rollback files, use bsondump]]
+- **Reads are refused** while a member is in the `ROLLBACK` state. [[R2|Reads are prohibited while we are in the ROLLBACK]]
+# dev
+- **Trigger.** The first entry that the source sends does not match the last entry of this member. [[R1|the first document returned does not match the last entry in]] If this member is not simply too old for the source, the histories have diverged and it rolls back. [[R2|B's oplog has diverged from A's]]
+- **Steps.** Kill user operations, [[R1|transition to the ROLLBACK state and kill all user operations]] find the common point, [[R2|find the common point between]] raise the rollback id, [[R2|incremented every time a rollback occurs]] write rollback files, [[R2|we begin writing rollback files]] recover to the stable timestamp, [[R2|tell the storage engine to recover to the last stable_timestamp]] cut the oplog after the common point [[R2|must remove all oplog entries after the common point]] and replay what is left of it. [[R1|truncates the oplog after the common point and applies all oplog entries]]
+- **The storage part** goes back to the stable timestamp. [[R2|uses the WiredTiger storage engine to recover to a stable_timestamp]] See {rollback-to-stable|rollback to stable}. [[-]]
+# scene
+rows: ["a", "b", "f", "st"]
+nodes:
+  a: {t: "Member A, old primary", k: strip, cells: "T5+|T6+|T7*|T8*"}
+  b: {t: "Member B, new primary", k: strip, cells: "T5+|T6+|.|."}
+  f: {t: "Rollback files", s: "empty", c: ghost}
+  st: {t: "State of A", s: "down", c: ghost}
+steps:
+- {t: "A accepted T7 and T8 with w: 1, then lost its connection. [[-]] Nobody else has them. [[-]] Only such writes can be rolled back. [[M1|had not successfully replicated before the primary stepped down]]", on: "a"}
+- {t: "B is elected [[R1|no longer hear from the primary and subsequently runs for an election]] and accepts new writes. [[R2|creating two different branches of history]]", on: "b", set: {b: {cells: "T5+|T6+|T9+|T10+"}}}
+- {t: "A comes back and finds that its history has diverged. [[R2|B's oplog has diverged from A's]] The common point is T6: after it the two oplogs differ. [[R2|the OpTime after which the nodes' oplogs start to differ]]", on: "a b st", fl: "b>a", set: {st: {s: "ROLLBACK", c: dirty}, a: {cells: "T5+|T6^|T7*|T8*"}}}
+- {t: "The affected documents are saved to files. [[R2|we begin writing rollback files]]", on: "f", set: {f: {s: "documents of T7, T8", c: disk}}}
+- {t: "Storage goes back to the stable timestamp, [[R2|tell the storage engine to recover to the last stable_timestamp]] and the oplog is cut after T6. [[R2|must remove all oplog entries after the common point]]", on: "a", set: {a: {cells: "T5+|T6+|.|."}}}
+- {t: "A fetches T9 and T10 [[R2|roll back its changes and roll forward to match]] and is a normal secondary again. [[R1|summary of the rollback process and transition to the SECONDARY state]]", on: "a st", fl: "b>a", set: {a: {cells: "T5+|T6+|T9+|T10+"}, st: {s: "SECONDARY", c: disk}}}
+
+@ flow-control | Flow control | Replication
+sum: **If the majority falls behind, the primary slows its own writes.** [[R1|starts throttling writes on the primary once]] The goal is to keep the majority lag at or below a maximum, [[R1|keep replica set majority committed lag]] by default 10 seconds. [[R1|default value for this maximum lag is 10 seconds]]
+src: R1=r:admission/README_flow_control M1=m:replication M2=m:core/replica-set-rollbacks M3=m:reference/command/serverStatus M4=m:includes/extracts-4.2-changes R2=r:admission/README_flow_control.md R3=r:admission/flow_control_parameters.idl
+rel: repl-pipeline, write-concern, admission, eviction
+par: enableFlowControl, flowControlTargetLagSeconds, flowControlThresholdLagPercentage
+# plain
+A fast primary with slow secondaries is a risk: [[M1|significant problems emerge as replication lag grows]] the cache of the primary comes under pressure, [[M1|as replication lag grows, including building cache pressure on the primary]] and a rollback after a failover becomes larger. [[M2|increase the size and impact of the rollback]] So the primary hands out a limited number of write permits every second, [[R1|a fixed number of "flow control tickets"]] and fewer when the gap grows. [[R1|scales down this]]
+# ops
+- **Slow writes on a healthy primary?** Check `isLagged` [[M3|a boolean that indicates whether flow control has engaged]] and the time that writes have waited for a ticket. [[M3|total time write operations have waited to acquire a ticket]] If flow control is engaged, the cause is the lag of the majority. [[M3|Flow control engages when the majority committed lag is greater]]
+- **It is on by default.** [[M4|By default, flow control is enabled]]
+```js
+db.serverStatus().flowControl
+```
+# dev
+- **Where it bites.** An operation needs a flow control ticket before it takes the global lock in IX mode. [[R1|must acquire a flow control ticket in order]] Some system operations are exempt. [[R2|Certain system operations circumvent the ticket admission mechanism]]
+- **How many tickets.** It depends on the lag, [[R2|The current majority committed replication lag with respect to]] on how much the secondary at the commit point applied in the last period, [[R1|How many operations the secondary sustaining the commit point]] and on the locks per operation. [[R1|How many IX locks per operation]]
+- **Not a pool.** The count is set again each second, and nobody gives tickets back. [[R1|there is no "pool" of flow control tickets]]
+# scene
+rows: ["w", "tk", "lag", "s"]
+nodes:
+  w: {t: "Writers on the primary", s: "full speed", k: actor}
+  tk: {t: "Tickets this second", k: strip, cells: "■|■|■|■|■|■"}
+  lag: {t: "Majority lag in seconds", k: gauge, v: 1, max: 12, tone: dirty, m: {5: "threshold", 10: "target"}}
+  s: {t: "Secondaries", s: "keeping up", c: disk}
+steps:
+- {t: "The lag is below the threshold. [[-]] The number of tickets may rise from one second to the next. [[R1|When the majority committed lag is less than the threshold]] [[R2|This number is added to a configurable constant]]", on: "tk lag"}
+- {t: "The secondaries slow down, and the gap grows. [[-]] At half of the 10 seconds, throttling starts. [[R1|starts throttling writes on the primary once]] [[R3|Threshold percentage of target lag where flow control will become engaged]] [[R3|default: 0.5]]", on: "s lag", set: {s: {s: "slow disk", c: dirty}, lag: {v: 6}}}
+- {t: "Past the threshold, fewer tickets are issued each second. [[R1|scales down this]]", on: "tk w", set: {tk: {cells: "■|■|■|.|.|."}, w: {s: "some wait"}, lag: {v: 8}}}
+- {t: "Writers without a ticket wait for the next second. [[R1|will stall until the next 1 second period]]", on: "w", set: {tk: {cells: "■|■|.|.|.|."}, w: {s: "slowed down"}}}
+- {t: "The secondaries catch up, [[-]] and the number of tickets rises again. [[R1|When the majority committed lag is less than the threshold]] [[R2|This number is added to a configurable constant]] [[R1|This product is the new number of tickets]]", on: "s tk lag", set: {s: {s: "keeping up", c: disk}, lag: {v: 2}, tk: {cells: "■|■|■|■|■|■"}, w: {s: "full speed"}}}
+
+@ change-streams | Change streams | Replication
+sum: **An application can subscribe to changes.** [[M1|allow applications to access real-time data changes]] **The source is the oplog.** [[R1|event data is produced from the oplog(s) of the deployment]] Events arrive only once a majority has the write. [[M2|only notifies on data changes that have persisted to a majority]]
+src: M1=m:changeStreams R1=r:docs/change_streams M2=m:reference/method/db.collection.watch M3=m:reference/operator/aggregation/changeStream R2=r:pipeline/document_source_change_stream_oplog_match.cpp R3=r:storage
+rel: oplog, write-concern, routing
+par: changeStreamOptions?
+# plain
+Instead of asking "anything new?" every second, you open a cursor and wait. [[R1|will remain open until it is explicitly closed by the consumer]] [[R1|wait for at most maxTimeMS for new oplog entries to arrive]] Each insert, update or delete arrives as an event. [[R1|operations that insert, update, replace, or delete individual documents]]
+Every event has a **resume token**. [[R1|the resume token (_id field) that accompanies every change event]] If your program stops, it hands in the last token and continues from there, [[M1|resume a change stream after a specific event by passing a resume token]] as long as the oplog still reaches back to that point. [[M1|must have enough history to locate the operation]]
+# ops
+- **Store the token after you have processed the event,** because a resumed stream continues after the event that the token names. [[M1|resume notifications after the operation specified in the resume token]]
+- **The oplog window is your deadline.** If the event of your token has fallen off the oplog, the stream cannot be resumed from it. [[R1|when the resume event has actually fallen off the oplog]] [[M1|must have enough history to locate the operation]]
+- **One connection for each stream.** [[M1|Each change stream holds a connection open]] Make the connection pool larger than the number of open streams. [[M1|pool size is greater than the number of open change streams]]
+- **Updates show only what changed.** [[M1|only return the delta of fields]] Set `fullDocument` to `updateLookup` if you want the document. [[M1|version of the updated document, pass fullDocument:]] [[M1|"updateLookup" to the db.collection.watch() method]] That is the current version, [[M1|return the most current majority-committed version of the updated document]] which may be newer than the event. [[M1|may differ significantly from the document at the time of the update]]
+```js
+const s = db.orders.watch([{ $match: { operationType: "insert" } }])
+while (!s.isClosed()) {
+  if (s.hasNext()) { const e = s.next(); saveToken(e._id) }
+}
+```
+# dev
+- **It is an aggregation** whose first stage is `$changeStream`. [[M3|Must be used as the first stage in an aggregation pipeline]] This stage reads the oplog, [[R1|event data is produced from the oplog(s) of the deployment]] and your stages follow it. [[R1|only present if the user's change stream pipeline contains a $match stage]] If a `$match` comes right after it, [[R2|only attempts to optimize a $match that immediately follows expanded]] the server adds what it can of it to the filter on the oplog. [[R2|additional predicates from the user's $match]]
+- **On a sharded cluster** `mongos` opens a stream on each shard that holds data of what you watch. [[R1|opens cursors only on those shards]] It merges the events of all of them into one ordered stream. [[R1|merged deterministically into a single, ordered stream of change events]]
+- **Pre-images** live in the internal collection `config.system.preimages`. [[R3|collection that uses CollectionTruncateMarkers is named config.system.preimages]] It is trimmed in ranges, [[R3|issues a truncate of all records older than the marker's last record]] like the oplog. [[R3|The oplog - OplogTruncateMarkers]]
+# scene
+rows: ["op", "cp", "st", "app"]
+nodes:
+  op: {t: "Oplog", k: strip, cells: "T1 ins A+|T2 upd B+|T3 ins C*"}
+  cp: {t: "Majority has", s: "up to T2", c: disk}
+  st: {t: "Change stream", s: "filter: inserts", c: mem}
+  app: {t: "Application", s: "token: none", k: actor}
+steps:
+- {t: "The application watches for inserts. [[M1|use the aggregation framework]] The stream reads the oplog. [[R1|event data is produced from the oplog(s) of the deployment]]", on: "st op", fl: "op>st"}
+- {t: "T1 is an insert and a majority has it. [[-]] The event is delivered with its token. [[R1|the resume token (_id field) that accompanies every change event]]", on: "app", fl: "st>app", set: {app: {s: "A, token T1"}, op: {cells: "T1 ins A^|T2 upd B+|T3 ins C*"}}}
+- {t: "T2 is an update and does not match the filter, [[-]] so it is not reported. [[R1|the change stream will wait for matching oplog entries]]", on: "st", set: {op: {cells: "T1 ins A+|T2 upd B~|T3 ins C*"}}}
+- {t: "T3 is an insert, but no majority has it yet. [[-]] The stream waits. [[M2|only notifies on data changes that have persisted to a majority]]", on: "cp"}
+- {t: "A second member confirms T3. [[-]] Now the event goes out. [[M2|only notifies on data changes that have persisted to a majority]]", on: "cp app", fl: "st>app", set: {cp: {s: "up to T3"}, op: {cells: "T1 ins A+|T2 upd B|T3 ins C+"}, app: {s: "C, token T3"}}}
+
+@ transactions | Multi-document transactions | Transactions and MVCC
+sum: **Several writes, all or nothing.** [[M1|apply all data changes or roll back]] The storage part is one storage engine transaction [[R1|begins a storage engine transaction on the RecoveryUnit]] that stays open between your commands. [[R1|storage transaction is updated every time an operation comes in]] [[R2|switch an active recovery unit onto operation contexts]]
+src: M1=m:core/transactions R1=r:repl R2=r:storage M2=m:includes/extracts-transactions M3=m:core/transactions-production-consideration R3=r:s/README_sessions_and_transactions
+rel: write-conflicts, snapshots, two-phase-commit, cache-pressure
+par: transactionLifetimeLimitSeconds, maxTransactionLockRequestTimeoutMillis
+# plain
+A write to a single document is always atomic. [[M1|an operation on a single document is atomic]] A transaction extends that promise to several documents, collections or shards. [[M1|across multiple operations, collections, databases, documents, and shards]]
+Until the commit, nobody else sees the changes. [[M2|not visible outside the transaction]] On one replica set they then appear together. [[M1|all data changes made in the transaction are saved and are visible]] [[R2|all pending writes become visible atomically]] If the transaction wrote to several shards, a reader with read concern `"local"` may see the change on one shard before the other. [[M2|can read the results of write 1 without seeing write 2]]
+# ops
+- **Keep them short.** The limit is one minute by default. [[M3|must have a runtime of less than one minute]] An open transaction that puts too much pressure on the cache is aborted. [[M3|excessive pressure on the WiredTiger cache]]
+- **Plan for retries.** Repeat the transaction when an operation in it fails, [[M3|abort and retry the transaction]] or use the callback API, which has a retry loop. [[M1|incorporates automatic retry logic]]
+- **Often you do not need one.** If related data is embedded in one document, one atomic write is enough, [[M1|reduces the need for multi-document transactions]] [[M1|an operation on a single document is atomic]] and in most cases it costs less. [[M2|incurs a greater performance cost over single document writes]]
+```js
+const s = db.getMongo().startSession()
+s.withTransaction(() => {
+  const d = s.getDatabase("bank")
+  d.accounts.updateOne({ _id: "a" }, { $inc: { v: -10 } })
+  d.accounts.updateOne({ _id: "b" }, { $inc: { v: 10 } })
+}, { writeConcern: { w: "majority" } })
+```
+# dev
+- **Session.** A transaction belongs to a logical session (`lsid`) and has a `txnNumber`. [[R1|must include an lsid, which is a unique ID for a session, a txnNumber]]
+- **In the oplog.** The whole transaction is written at commit as an `applyOps` entry. [[R1|will write a single applyOps oplog entry]] If it is larger than 16 MB, it becomes a chain of entries. [[R1|to link multiple applyOps oplog entries together]]
+- **On stepdown** open transactions are aborted, [[R1|Unprepared transactions that are in-progress will be aborted]] but prepared ones survive. [[R1|prepared transactions need to survive stepdown]]
+- **State table.** `config.transactions` keeps the state of each session on disk. [[R3|made durable in the node's config.transactions]]
+# scene
+rows: ["cl", "a b", "op", "oth"]
+nodes:
+  cl: {t: "Client session", s: "txnNumber 1", k: actor}
+  a: {t: "Account A", k: strip, cells: "50|."}
+  b: {t: "Account B", k: strip, cells: "20|."}
+  op: {t: "Oplog", k: strip, cells: ".|."}
+  oth: {t: "Another reader sees", s: "A 50, B 20", k: actor}
+steps:
+- {t: "The transaction takes 10 from A. [[-]] This is a new version that only this transaction can see. [[M2|not visible outside the transaction]]", on: "cl a", fl: "cl>a", set: {a: {cells: "50|40*"}}}
+- {t: "It adds 10 to B. [[-]] The storage transaction stays open between the two commands. [[R2|switch an active recovery unit onto operation contexts]] [[R1|storage transaction is updated every time an operation comes in]]", on: "cl b", fl: "cl>b", set: {b: {cells: "20|30*"}}}
+- {t: "Others still see the old values. [[M2|not visible outside the transaction]]", on: "oth"}
+- {t: "At commit, one oplog entry holds both changes. [[R1|will write a single applyOps oplog entry]]", on: "op a b", fl: "cl>a cl>b", set: {op: {cells: "applyOps: A, B+|."}, a: {cells: "50~|40+"}, b: {cells: "20~|30+"}}}
+- {t: "Now everybody sees both changes at the same moment. [[M1|all data changes made in the transaction are saved and are visible]] [[R2|all pending writes become visible atomically]]", on: "oth", set: {oth: {s: "A 40, B 30"}}}

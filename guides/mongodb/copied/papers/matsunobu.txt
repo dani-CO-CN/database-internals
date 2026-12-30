@@ -1,0 +1,11 @@
+Why buffered writes are sometimes stalled
+
+When a dirty page is written to disk, write() to the same dirty page is blocked until flushing to disk is done.
+
+This happens when write() waits for journal block allocation.
+
+Another annoying issue is while write() is blocked, the write() holds an exclusive inode mutex.
+
+It blocks all writes and disk reads to/from the same file (all pages within the same file).
+
+Easier workaround is using xfs, which gives no such stalls.

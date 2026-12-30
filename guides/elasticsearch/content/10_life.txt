@@ -1,0 +1,88 @@
+@ data-streams | Data streams and rollover | Data lifecycle
+sum: **For logs and metrics, data goes into a chain of indices with one common name.** New data normally goes to the newest index. When it is large enough, the next one begins. [[D|stores data across multiple backing indices while giving you a single named resource]] [[R|replaces your active write index with a new one whenever your index grows beyond a specified size, age, or number of documents]]
+src: D=d:manage-data/data-store/data-streams R=d:manage-data/lifecycle/index-lifecycle-management/rollover Z=d:deploy-manage/production-guidance/optimize-performance/size-shards L=d:manage-data/data-store/data-streams/logs-data-stream T=d:manage-data/data-store/data-streams/time-series-data-stream-tsds M=d:manage-data/data-store/data-streams/modify-data-stream
+rel: ilm, shard-sizing, deletes-updates, tiers, can-match
+par: index.mode, indices.lifecycle.rollover.only_if_has_documents
+# plain
+Think of a diary. When the book is full, you put it on the shelf and start a new one. You still say "my diary", even if it has twelve volumes. [[D|a layer of abstraction over a set of indices]]
+It has a big advantage: to get rid of old data, you throw away a whole volume. That is much cheaper than crossing out single lines. [[Z|When possible, delete entire indices instead]]
+# ops
+- **Roll over by size.** A good size is 10 to 50 GB per primary shard. One index per day often gives many tiny shards. [[R|keeps shard sizes within recommended limits (10-50 GB)]] [[R|Rolling over at an arbitrary time often results in many small indices]]
+- **Made for adding data.** You cannot change or delete single documents through the stream, only in the index behind it. [[D|You cannot send update or deletion requests for existing documents directly to a data stream]]
+- **Special modes save space.** For logs, `logsdb` needed up to 60% less space in Elastic's own tests. For metrics, a time series stream needed 70% less. [[L|reduced the storage footprint of log data by up to 60%]] [[T|used 70% less disk space than a regular data stream]]
+- **Every document needs `@timestamp`.** [[D|must contain a @timestamp field, mapped as a date or date_nanos field type]]
+# dev
+- **Names.** Behind the stream are hidden indices such as `.ds-web-logs-2099.03.07-000034`. Do not rely on these names. [[D|consists of one or more hidden, auto-generated backing indices]] [[D|You should not derive any intelligence from the backing indices names]]
+- **Changes.** A changed template applies to indices made later, for example after a rollover. Data that is already there stays as it is. To change the type of a field, the manual advises a new data stream and a reindex. A new field can be added to the existing indices at once. [[M|it does not affect the data stream’s existing backing indices or existing data]] [[M|If you need to change the mapping of an existing field, create a new data stream and reindex]] [[M|this adds the mapping to the stream’s existing backing indices, including the write index]] [[D|contains the mappings and settings used to configure the stream's backing indices]]
+- **Time series streams** are different. They write to the index whose time range fits the `@timestamp` of the document. [[D|they write to the backing index whose time range includes the document's @timestamp]]
+- **Forced rollover** happens at 200 million documents in a shard, whatever the size. [[R|Forced rollover occurs if any shard reaches 200 million documents]]
+# scene
+rows: ["w", "a b c", "q"]
+nodes:
+  w: {t: "New log lines", k: actor}
+  a: {t: "000001", s: "50 GB, full", c: disk}
+  b: {t: "000002", k: gauge, max: 50, v: 44, tone: dirty}
+  c: {t: "000003", s: "does not exist", c: ghost}
+  q: {t: "Search on the stream", k: actor}
+steps:
+- {t: "New data goes to the newest index. [[D|The most recently created backing index is the data stream's write index]]", on: "w b", fl: "w>b", set: {b: {v: 50}}}
+- {t: "It has reached 50 GB. The rollover creates the next one. [[R|an index will rollover when its shards reach a set size, for example 50 GB]]", on: "b c", set: {c: {s: "empty, new write index", c: mem}, b: {tone: disk}}}
+- {t: "From now on, writes go to 000003. [[D|A rollover creates a new backing index that becomes the stream's new write index]]", on: "w c", fl: "w>c", set: {c: {s: "1 GB", c: dirty}}}
+- {t: "A search on the stream asks all three. [[D|the stream routes the request to all its backing indices]]", on: "q a b c", fl: "q>a q>b q>c"}
+
+@ ilm | Index lifecycle management | Data lifecycle
+sum: **You write down once how data should age, and Elasticsearch does the rest.** Phases are hot, warm, cold, frozen and delete. [[I|transitions through phases (hot, warm, cold, frozen, delete) based on pre-defined conditions]]
+src: I=d:manage-data/lifecycle/index-lifecycle-management P=d:manage-data/lifecycle/index-lifecycle-management/index-lifecycle D=d:manage-data/lifecycle/data-stream C=e:elasticsearch/configuration-reference/index-lifecycle-management-settings Z=d:manage-data/lifecycle/data-stream/dlm-searchable-snapshots
+rel: data-streams, tiers, merging, searchable-snapshots, snapshots
+par: indices.lifecycle.poll_interval
+# plain
+A policy can say: at 50 GB, start a new index. Then merge the old one and move it to slower disks. After 30 days, delete it. You do not have to think about it again. [[I|Delete the index once the required 30 day retention period is reached]]
+# ops
+- **Nothing happens at once.** Elasticsearch checks the policies every 10 minutes by default, and one action can need several rounds. [[C|How often ILM checks for indices that meet policy criteria]] [[P|it could be 20 minutes before the rollover is complete]]
+- **Age counts from the rollover,** not from the creation of the index. [[P|the min_age value is relative to the time the index was rolled over, not the index creation time]]
+- **Rights.** The policy runs with the rights of the user who changed it last. [[P|performs operations as the user who last updated the policy]]
+- **Simpler choice:** the data stream lifecycle. You mainly give the retention time and do not plan warm or cold phases. In current versions it can also move old data to the frozen tier. That part needs a suitable license and a snapshot repository. [[I|Data stream lifecycle is a simpler lifecycle management tool]] [[I|without hardware-centric concepts like data tiers]] [[Z|can automatically convert older backing indices to searchable snapshots on the frozen tier]] [[Z|An appropriate license is required for this feature]] [[Z|A default snapshot repository is registered]]
+# dev
+- **Actions** run in a fixed order per phase, for example rollover, read-only, shrink, force merge, searchable snapshot. [[P|ILM controls the order in which the actions in a phase are executed]]
+- **The phase definition is cached** in the index metadata. A change of the policy may therefore reach a running phase later. [[P|ILM caches the phase definition in the index metadata]]
+- **Tail merge.** The data stream lifecycle merges only the many small segments after a rollover. That is much cheaper than merging down to one. [[D|only targets the long tail of small segments instead of the whole shard]]
+# scene
+rows: ["p", "i", "x"]
+nodes:
+  p: {t: "Policy", s: "hot, warm, delete", k: actor}
+  i: {t: "Index 000001 (hot node)", k: strip, cells: "_0|_1|_2|_3"}
+  x: {t: "Age since rollover", s: "0 days", k: actor}
+steps:
+- {t: "The index is full and is rolled over. Its age starts to count now. [[P|relative to the time the index was rolled over]]", on: "i x"}
+- {t: "Warm phase: it moves to a cheaper node and is merged to one segment. [[I|Triggers a force merge to reduce the number of segments]]", on: "p i x", fl: "p>i", set: {i: {t: "Index 000001 (warm node)", cells: "_4*"}, x: {s: "7 days"}}}
+- {t: "Delete phase: the whole index is removed. [[I|Permanently remove an index, including all of its data and metadata]]", on: "p i x", fl: "p>i", set: {i: {t: "Index 000001 (deleted)", cells: "~"}, x: {s: "30 days"}}}
+
+@ tiers | Hot, warm, cold, frozen | Data lifecycle
+sum: **New data sits on fast nodes, old data on cheap ones.** A tier is a group of nodes with the same role and similar hardware. [[T|Each data tier is a collection of nodes in an Elasticsearch cluster that share the same data node role]]
+src: T=d:manage-data/lifecycle/data-tiers P=d:manage-data/lifecycle/index-lifecycle-management/index-lifecycle
+rel: ilm, nodes-roles, searchable-snapshots, allocation, data-streams
+par: index.routing.allocation.include._tier_preference, node.roles
+# plain
+Your daily things lie on the desk. Last month's papers are in the cupboard, and those of past years are in the cellar. You can still get them, but it takes longer. [[T|fetch frozen data from the snapshot repository, searches on the frozen tier are typically slower than on the cold tier]]
+# ops
+- **Hot:** fast disks (SSD), because this tier must be fast for writes and reads. Keep at least one replica for safety. [[T|need to be fast for both reads and writes, which requires more hardware resources and faster storage (SSDs)]] [[T|For resiliency, indices in the hot tier should be configured to use one or more replicas]]
+- **Warm:** data of the last weeks, on slower nodes. [[T|The warm tier typically holds data from recent weeks]]
+- **Cold:** can hold {searchable-snapshots|mounted snapshots} instead of replicas. That may halve the space. [[T|This potentially halves the local storage needed for the data]]
+- **Frozen:** the data stays in the snapshot repository, and only parts are cached on local disks. Use dedicated nodes. [[T|uses partially mounted indices to store and load data from the snapshot repository]] [[T|We recommend you use dedicated nodes in the frozen tier]]
+- **Content:** for data that does not age, such as a product catalogue. [[T|the value of the content remains relatively constant over time]]
+- **Same hardware within a tier.** Otherwise the weakest node is overloaded. [[T|Data tiers with unequally resourced nodes have a higher risk of hot spotting]]
+# dev
+- **`_tier_preference`** is a list, for example cold, then warm, then hot. The first tier that has nodes is used. [[T|it sets the index _tier_preference to data_cold,data_warm,data_hot]] [[T|This prevents indices from remaining unallocated if there are no nodes in the cluster for the preferred tier]]
+- **Default.** Normal indices start in the content tier, indices of a data stream in the hot tier. [[T|sets the _tier_preference to data_content]] [[T|sets the _tier_preference to data_hot]]
+# scene
+rows: ["h", "w", "c", "f"]
+nodes:
+  h: {t: "Hot: fast SSD", k: strip, cells: "today|."}
+  w: {t: "Warm", k: strip, cells: "last week|."}
+  c: {t: "Cold: mounted snapshots", k: strip, cells: "last month|."}
+  f: {t: "Frozen: in the repository", k: strip, cells: "last year|."}
+steps:
+- {t: "New data is written to the hot tier. [[T|holds your most-recent, most-frequently-searched time series data]]", on: "h", set: {h: {cells: "today^|."}}}
+- {t: "After some days it moves to warm nodes. [[T|once it is being queried less frequently than the recently-indexed data in the hot tier]]", on: "h w", fl: "h>w", set: {h: {cells: "today|."}, w: {cells: "last week|new*"}}}
+- {t: "Later it becomes a mounted snapshot without a replica. [[T|don't require replicas for reliability]]", on: "w c", fl: "w>c", set: {w: {cells: "last week|."}, c: {cells: "last month|new*"}}}
+- {t: "At the end it is only in the repository, and parts are loaded when somebody searches. [[T|must sometimes fetch frozen data from the snapshot repository]]", on: "c f", fl: "c>f", set: {c: {cells: "last month|."}, f: {cells: "last year|new*"}}}

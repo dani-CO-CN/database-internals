@@ -1,0 +1,163 @@
+@ update-chains | Versions of a record | Transactions and MVCC
+sum: **An update adds a newer version in front of the old one.** [[W1|singly linked list with the newest update at the head]] Readers walk back until they find a version that they may see. [[W1|traverses all the updates of that key still in memory]]
+src: W1=w:arch-transaction M1=m:core/wiredtiger W2=w:arch-hs W3=w:arch-timestamp M2=m:faq/concurrency W4=w:arch-cache
+rel: snapshots, history-store, page-in-memory, timestamps
+# plain
+Two people open the same document. [[-]] One reads slowly while the other changes it. [[-]] The reader should not see the document change halfway through. [[M1|WiredTiger provides a point-in-time snapshot]] So WiredTiger keeps the old version for as long as an older reader needs it. [[W2|required to service older readers]]
+Versions form a chain, newest first. [[W1|singly linked list with the newest update at the head]] Each carries the id of the transaction that wrote it, [[W1|this id is written to each operation]] and usually a timestamp. [[W1|user specified sequence numbers that are associated with each operation]] [[W3|Non-timestamped writes in timestamped tables are also permitted]]
+Normally readers do not block writers here, and writers do not block readers. [[M2|do not block other readers and writers]] Each looks at its own snapshot. [[M1|WiredTiger provides a point-in-time snapshot]]
+# ops
+- **Old readers have a longer way.** A reader with an old snapshot goes through all newer versions in memory first. [[W1|traverses all the updates of that key still in memory]]
+- **The search order is fixed.** The chain in memory, [[W2|WiredTiger first searches the update chain]] then the value on the page, [[W2|WiredTiger then inspects the on-disk version]] then the {history-store|history store}. [[W2|searches the history store table for a visible update]] That last step reads a table that is kept on disk. [[W2|writes the history store on the disk as a standard row-store table]]
+- **Rollback is cheap.** WiredTiger only marks the updates as aborted in memory. [[W1|only needs to mark all the write operations]]
+# dev
+- **The structures.** Updates to an existing record are `WT_UPDATE` entries. [[W4|inserts a WT_UPDATE in this array]] Deletes are updates with a tombstone. [[W4|special tombstone value]]
+- **Both tests must pass.** An update is visible only if its transaction id and its timestamp are both visible. [[W1|visible only when both its transaction id and its timestamp]]
+```flow
+read(key, snapshot, read_ts)
+  for update in chain:          newest first
+      if visible(update): return it
+  if visible(on-disk value): return it
+  search history store: newest version first
+```
+# scene
+rows: ["chain", "disk hs", "r1 r2"]
+nodes:
+  chain: {t: "Update chain, newest first", k: strip, cells: ".|.|."}
+  disk: {t: "Value on page", k: strip, c: disk, cells: "v2 @20"}
+  hs: {t: "History store", k: strip, c: disk, cells: "v1 @10"}
+  r1: {t: "Reader at 35", k: actor}
+  r2: {t: "Reader at 15", k: actor}
+steps:
+- {t: "The page on disk has version 2, the newest one written. [[W2|only the newest update to a key is written to the user table]] Version 1 was moved to the history store earlier. [[W2|only the newest update to a key is written to the user table]]", on: "disk hs"}
+- {t: "Two updates arrive. [[-]] Each one goes to the front of the chain. [[W1|singly linked list with the newest update at the head]]", on: "chain", set: {chain: {cells: "v4 @40*|v3 @30*|."}}}
+- {t: "A reader at time 35 skips v4, which is too new, and takes v3. [[W1|timestamps smaller or equal to its read timestamp]]", on: "r1 chain", fl: "chain>r1", set: {chain: {cells: "v4 @40~|v3 @30^|."}}}
+- {t: "A reader at time 15 finds nothing in the chain. [[W1|timestamps smaller or equal to its read timestamp]] The value on the page, v2, is too new as well. [[W2|WiredTiger then inspects the on-disk version]] [[W1|timestamps smaller or equal to its read timestamp]]", on: "r2 disk", fl: "disk>r2", set: {chain: {cells: "v4 @40~|v3 @30~|."}, disk: {cells: "v2 @20~"}}}
+- {t: "So it goes to the history store and finds v1. [[W2|searches the history store table for a visible update]]", on: "r2 hs", fl: "hs>r2", set: {hs: {cells: "v1 @10^"}}}
+
+@ snapshots | Snapshots and visibility | Transactions and MVCC
+sum: **A snapshot is a short list: who was still working when I started.** [[W1|A list of transaction IDs that are concurrently active]] With it, WiredTiger decides in a few ordered checks which versions are visible. [[W1|applies the below checks]]
+src: W1=w:arch-snapshot W2=w:arch-transaction W3=w:arch-hs R1=r:storage
+rel: update-chains, timestamps, write-conflicts, checkpoints
+# plain
+A snapshot notes three things: the next transaction number to be given out, [[W1|reading the global current transaction ID/counter at the time of snapshot creation]] the lowest one still running, [[W1|usually taken to be the smallest transaction ID]] and the numbers of all that are running. [[W1|A list of transaction IDs that are concurrently active]]
+Everything committed before that moment counts. [[W2|able to see updates done by other transactions that are committed before it starts]] Everything unfinished [[W1|If found, the transaction ID is invisible]] or later [[W1|If satisfied, the transaction ID is invisible]] does not count. [[W1|will only read versions of records before the transaction started]] The snapshot stays the same for the whole transaction. [[W1|sustained throughout the entire life cycle]]
+# ops
+- **Long reads hold history.** The oldest reader and the oldest timestamp decide which old versions have to be kept. [[W3|required to serve the oldest reader]]
+- **Three isolation levels exist in WiredTiger.** [[W2|supports three isolation levels]] Snapshot is the default [[W2|By default, WiredTiger runs in snapshot isolation]] and the only one that allows writes. [[W2|only snapshot is supported for write operations]]
+# dev
+- **The four checks, in order.** [[W1|applies the below checks]] (1) Id at or above the maximum: invisible. [[W1|If satisfied, the transaction ID is invisible]] (2) Id below the minimum: visible. [[W1|If satisfied, the transaction ID is visible]] (3) Id in the concurrent list: invisible. [[W1|If found, the transaction ID is invisible]] (4) Otherwise visible. [[W1|Otherwise the ID is visible]]
+- **A transaction always sees its own writes.** [[W1|A transaction will always read its own updates]] Its own id is left out of the list. [[W1|WiredTiger will ignore a transaction ID]]
+- **Lazy start.** In MongoDB the snapshot opens with the first read or write, [[R1|implicitly open snapshots on the first read or write operation]] not at the start of the unit of work. [[R1|are not started at the beginning of a WriteUnitOfWork block]]
+- **Ids are handed out late.** A transaction receives an id only before its first write. [[W2|before doing the first write operation]]
+# scene
+rows: ["ids", "snap:1.2 lim:1", "v"]
+nodes:
+  ids: {t: "Transaction ids, running ones marked", k: strip, cells: "1|2|3*|4|5*|6|7*|8*|9"}
+  snap: {t: "Snapshot of txn 8", s: "being built", c: ghost}
+  lim: {t: "Limits", s: "", c: ghost}
+  v: {t: "Is this version visible?", s: "", k: actor}
+steps:
+- {t: "Transactions 3, 5, 7 and 8 are running. [[W1|the concurrent running transactions are 3, 5, 7, 8]] The next id is 9. [[W1|the concurrent running transactions are 3, 5, 7, 8]]", on: "ids"}
+- {t: "Transaction 8 takes a snapshot. [[W1|constructing a snapshot for a transaction with ID 8]] It lists the others and leaves itself out. [[W1|WiredTiger will ignore a transaction ID]]", on: "snap", fl: "ids>snap", set: {snap: {s: "list: 3, 5, 7", c: mem}}}
+- {t: "The maximum is 9, [[W1|the concurrent running transactions are 3, 5, 7, 8]] and the minimum is 3, the smallest id in the list. [[W1|usually taken to be the smallest transaction ID]]", on: "lim", set: {lim: {s: "min 3, max 9", c: mem}}}
+- {t: "Written by 2: below the minimum, so it was committed before and is visible. [[W1|If satisfied, the transaction ID is visible]]", on: "v lim", set: {v: {s: "txn 2: visible"}, ids: {cells: "1|2^|3*|4|5*|6|7*|8*|9"}}}
+- {t: "Written by 5: in the list, so it was not committed yet and is invisible. [[W1|If found, the transaction ID is invisible]]", on: "v snap", set: {v: {s: "txn 5: not visible"}, ids: {cells: "1|2|3*|4|5~|6|7*|8*|9"}}}
+- {t: "Written by 6: between the limits and not in the list, so it is visible. [[W1|Otherwise the ID is visible]]", on: "v", set: {v: {s: "txn 6: visible"}, ids: {cells: "1|2|3*|4|5*|6^|7*|8*|9"}}}
+
+@ timestamps | Timestamps | Transactions and MVCC
+sum: **MongoDB stamps every replicated write with a time that matches its oplog entry.** [[R1|corresponding to an oplog entry with a timestamp]] WiredTiger keeps the versions of a key in the order of these stamps. [[W1|every write must commit with a timestamp later than the latest existing timestamp]] Two markers, *oldest* and *stable*, [[W1|manipulating two global timestamps]] say what may be forgotten [[W2|allowing WiredTiger to discard history before the specified point]] and what will never be rolled back. [[W2|data is known to be stable and will never be rolled back]]
+src: R1=r:storage/wiredtiger W1=w:arch-timestamp W2=w:timestamp-global R2=r:repl M1=m:reference/parameters M2=m:core/wiredtiger M3=m:reference/read-concern-snapshot W3=w:arch-transaction R3=r:storage W4=w:arch-hs
+rel: update-chains, checkpoints, rollback-to-stable, oplog
+par: minSnapshotHistoryWindowInSeconds
+# plain
+The clock here need not be a wall clock. [[W1|need not be real time or any clock time]] The application sets the time, [[W1|under application control]] and in our case the application is MongoDB. [[R2|Replication informs the storage engine of where it is safe to take]]
+**Oldest**: nobody may start reading before this point, [[W1|Attempting to read before this point is an application error]] so older history can be thrown away. [[W2|allowing WiredTiger to discard history before the specified point]] **Stable**: everything up to this point is settled. [[W2|transactions committed at or before the stable time cannot be rolled back]] Everything after it could still be undone. [[W1|considered provisional]]
+# ops
+- **How long history is kept.** `minSnapshotHistoryWindowInSeconds` sets the minimum window. [[M1|minimum time window in seconds for which the storage engine keeps]] A longer window needs more disk space. [[M2|increases disk usage]]
+- **Snapshot reads must fit the window.** [[M3|can only be performed within the time period specified by]] A read that lasts longer may be ended. [[M3|lasts longer than minSnapshotHistoryWindowInSeconds may terminate]]
+- **A stable timestamp should not stand still.** [[W2|The stable_timestamp should be updated frequently]] Nothing written after it goes into a checkpoint. [[R1|None of the data writes later than the stable_timestamp]] The oldest timestamp cannot pass it, [[W2|must be less than or equal to the stable_timestamp]] and much data may be pinned in memory. [[W3|may cause excessive amounts of data to be pinned in memory]]
+# dev
+- **Pinned timestamp.** The lower of oldest and the read timestamps of running transactions. [[W1|minimum over the oldest timestamp and the read timestamps]] This is the real limit for cleaning up. [[W1|"real" lower bound]]
+- **Time windows.** Each value has a start and a stop. [[W1|stops when it is next overwritten]] When a value is overwritten, its stop is the next value's start. [[W1|stop time is the same as the next value's start time]]
+- **Form.** 64-bit unsigned integers, 0 is reserved. [[W1|64-bit unsigned integers, where 0 is reserved]]
+- **In the server.** `RecoveryUnit` sets a commit timestamp for writes, [[R3|used by write transactions to label any forthcoming writes with a timestamp]] and a `ReadSource` chooses the timestamp for reads. [[R3|opened with or without a timestamp when using a ReadSource]]
+# scene
+rows: ["line", "vals", "rd ck"]
+nodes:
+  line: {t: "Application time", k: line, max: 60, m: {oldest: 10, stable: 30}}
+  vals: {t: "Versions of one key", k: strip, cells: "@5|@12|@25|@40*|@50*"}
+  rd: {t: "Reader", s: "", k: actor}
+  ck: {t: "Checkpoint", s: "", c: ghost}
+steps:
+- {t: "Writes carry increasing timestamps. [[W1|every write must commit with a timestamp later than the latest existing timestamp]] Oldest is at 10, stable at 30. [[W1|manipulating two global timestamps]]", on: "line vals"}
+- {t: "A reader at 20 sees the version written at 12. [[W3|timestamps smaller or equal to its read timestamp]]", on: "rd vals", fl: "vals>rd", set: {rd: {s: "reads at 20"}, vals: {cells: "@5|@12^|@25|@40*|@50*"}}}
+- {t: "A checkpoint includes everything up to stable, [[R1|corresponding to an oplog entry with a timestamp]] and nothing after it. [[R1|None of the data writes later than the stable_timestamp]]", on: "ck vals", fl: "vals>ck", set: {ck: {s: "up to 30", c: disk}, vals: {cells: "@5+|@12+|@25+|@40*|@50*"}}}
+- {t: "Both markers move forward. [[-]] Oldest passes 25, so the versions at 5 and 12 can go. [[W4|WiredTiger is only keeping the relevant historical data]] [[W2|allowing WiredTiger to discard history before the specified point]]", on: "line vals", set: {line: {m: {oldest: 28, stable: 45}}, vals: {cells: ".|.|@25+|@40*|@50*"}, rd: {s: "done"}}}
+
+@ history-store | The history store | Transactions and MVCC
+sum: **Old versions that somebody may still need go into one shared file.** [[W1|tracks historical versions of records]] [[W1|backed by a single history store table]] That lets old versions leave the cache while long transactions keep working. [[W1|be evicted as necessary]]
+src: W1=w:arch-hs W2=w:arch-cache M1=m:core/wiredtiger W3=w:timestamp-global W4=w:arch-transaction
+rel: update-chains, eviction, timestamps, snapshots
+par: minSnapshotHistoryWindowInSeconds
+# plain
+A page in memory can hold many versions of one record. [[W2|chains them together in a linked list]] The page on disk holds only the newest, and the older ones go to a separate table, [[W1|only the newest update to a key is written to the user table]] `WiredTigerHS.wt`. [[W1|uses WiredTigerHS.wt as the filename]]
+When nobody can need an old version any more, it is cleaned up. [[W1|only keeping the relevant historical data]] [[W1|created without records which have globally visible tombstones]]
+# ops
+- **What makes this file grow.** Long-running reads hold old versions back, [[W1|only keeping the relevant historical data]] and so does a wide snapshot window. [[M1|increases disk usage]] A stable point that lags behind does it too, because the oldest timestamp cannot pass it. [[W3|must be less than or equal to the stable_timestamp]] [[W3|no historic data at or after the oldest timestamp will be discarded]]
+- **One for all.** All collections share a single history store. [[W1|backed by a single history store table]]
+- **It is internal.** Applications cannot see it. [[W1|no outward visibility to the application code]]
+# dev
+- **Key.** B-tree id, [[W1|btree ID of user table]] record key, [[W1|record key (byte-string for row-store]] start timestamp, [[W1|start timestamp for the update]] and a counter for ties. [[W1|monotonically increasing counter]]
+- **Value.** Stop timestamp, durable timestamp, update type and the old value. [[W1|stop timestamp]] [[W1|durable timestamp]] [[W1|update type]] When a newer version exists, the stop time is the start time of that version. [[W1|the stop timestamp in the value is the start timestamp for the update U2]]
+- **Search.** Always `search_near`, [[W1|search_near() is used for all search operations]] because the caller cannot know the exact timestamp and counter. [[W1|caller can not possibly know the exact values for both fields]]
+- **Clean-up.** Reconciliation leaves out records whose tombstones are visible to all. [[W1|created without records which have globally visible tombstones]] Checkpoints can drop whole pages. [[W1|A checkpoint can delete history store pages]]
+# scene
+rows: ["chain", "page", "hs"]
+nodes:
+  chain: {t: "Chain for key AAA in memory", k: strip, cells: "U4 @100*|U3 @90*|U2 @80*|U1 @70*"}
+  page: {t: "Collection file", k: strip, c: disk, cells: "."}
+  hs: {t: "WiredTigerHS.wt: start to stop", k: strip, c: disk, cells: ".|.|."}
+steps:
+- {t: "Key AAA was updated four times, at 70, 80, 90 and 100. [[W1|Consider the following update chain]] [[W1|rectangle \" U4 \\n @ts 100\" as U4]]", on: "chain"}
+- {t: "The page is written, and the latest committed value, U4, goes to the collection file. [[W1|latest committed update is chosen]]", on: "page", fl: "chain>page", set: {page: {cells: "U4 @100+"}}}
+- {t: "U1, U2 and U3 go to the history store. [[W1|updates U1, U2 and U3 will be added]] Each one gets a stop time. [[W1|the stop timestamp in the value is the start timestamp for the update U2]]", on: "hs", fl: "page>hs", set: {hs: {cells: "U1 70-80+|U2 80-90+|U3 90-100+"}, chain: {cells: ".|.|.|."}}}
+- {t: "A reader at 85 does not see U4. [[W4|only see updates with timestamps smaller or equal to its read timestamp]] It looks in the history store and finds U2. [[W1|searches the history store table for a visible update]]", on: "hs", set: {hs: {cells: "U1 70-80|U2 80-90^|U3 90-100"}}}
+- {t: "Later the oldest timestamp passes 95. [[-]] U1 and U2 are of no use to anyone and are dropped. [[W1|A tombstone becomes globally visible]] [[W1|created without records which have globally visible tombstones]]", on: "hs", set: {hs: {cells: ".|.|U3 90-100+"}}}
+
+@ write-conflicts | Write conflicts | Transactions and MVCC
+sum: **If two operations change the same document at once, one gets a conflict and is tried again.** [[M1|one will incur a write conflict causing MongoDB to transparently retry]] [[R1|more than one operation stages an uncommitted write]] A single write that meets a document changed by an open transaction waits until that transaction ends. [[M2|the write waits until the transaction ends]]
+src: M1=m:includes/fact-wiredtiger-locks R1=r:storage M2=m:includes/extracts-transactions M3=m:core/wiredtiger R2=r:storage/wiredtiger/wiredtiger_index.cpp M4=m:reference/database-profiler M5=m:core/transactions M6=m:core/transactions-production-consideration
+rel: snapshots, transactions, cache-pressure, locks
+par: temporarilyUnavailableMaxRetries, maxTransactionLockRequestTimeoutMillis
+# plain
+WiredTiger does not lock single documents in advance. [[M1|uses only intent locks at the global, database and collection levels]] It lets everyone go ahead [[R1|referred to as optimistic concurrency control]] and reacts when it detects a clash. [[M1|When the storage engine detects conflicts between two operations]]
+The loser's changes are rolled back. [[R1|indicates that a storage transaction rolled back due to resource contention]] For a single write MongoDB starts it again by itself, and you normally do not see it. [[R1|MongoDB will handle the exception, abort and restart]] [[M1|one will incur a write conflict causing MongoDB to transparently retry]]
+# ops
+- **Writes to different documents normally do not conflict.** [[M3|multiple clients can modify different documents]] Control works for each document. [[M3|uses document-level concurrency control]] One exception: two writes that put the same value into a unique index at the same time. [[R2|prohibit concurrent insertions of same key]] [[R2|entry will continue to conflict with any concurrent]]
+- **Conflicts point to a shared document.** They come up when several operations change the same document at the same time. [[R1|more than one operation stages an uncommitted write]] The profiler counts them for each write. [[M4|number of conflicts encountered during the write operation]]
+- **In a transaction the whole transaction is repeated.** A write conflict aborts it. [[M2|the transaction aborts because of a write conflict]] The callback API of the driver retries by itself. [[M5|callback API, which incorporates automatic retry logic]] With the core API your own code must do it. [[M5|core API does not incorporate retry logic]] [[M6|abort and retry the transaction]]
+# dev
+- **`WriteConflictException`** can be thrown at any point, up to and including `commit()`. [[R1|at any point, up to and including the call to commit]]
+- **`writeConflictRetry`** wraps most units of work in a loop with a bounded, growing pause. [[R1|enclosed in a writeConflictRetry loop]]
+- **`WriteUnitOfWork`** makes all writes inside it one storage transaction, [[R1|performed within its scope are part of the same storage transaction]] for example a document and its index entries. [[R1|guarantee of atomic updates on a document and all its indexes]] If it ends without `commit()`, everything is rolled back. [[R1|falls out of scope before commit()]]
+```flow
+writeConflictRetry:
+  WriteUnitOfWork wuow
+    update document, update index entries
+    wuow.commit()        ok: done
+  WriteConflictException: roll back, pause, repeat
+```
+# scene
+rows: ["a b", "doc", "st"]
+nodes:
+  a: {t: "Operation A", s: "qty - 1", k: actor}
+  b: {t: "Operation B", s: "qty - 1", k: actor}
+  doc: {t: "Document: qty", k: strip, cells: "10|."}
+  st: {t: "Result", s: ""}
+steps:
+- {t: "A and B both start and both see qty 10. [[M3|WiredTiger provides a point-in-time snapshot]]", on: "a b", fl: "doc>a doc>b"}
+- {t: "A writes 9 but has not committed yet. [[R1|more than one operation stages an uncommitted write]]", on: "a doc", fl: "a>doc", set: {doc: {cells: "10|9*"}}}
+- {t: "B tries to write the same document and gets a WriteConflict. [[R1|more than one operation stages an uncommitted write]] [[R1|the storage engine may throw a WriteConflictException]]", on: "b", fl: "b>doc", set: {st: {s: "B: conflict, rolled back", c: dirty}}}
+- {t: "A commits. [[R1|atomically commit the transaction]]", on: "a doc", set: {doc: {cells: "10~|9+"}, st: {s: "A committed", c: disk}}}
+- {t: "B starts again [[R1|MongoDB will handle the exception, abort and restart]] with a new snapshot, [[M3|WiredTiger provides a point-in-time snapshot]] sees 9 and writes 8. [[R1|enclosed in a writeConflictRetry loop]] Both updates count: 10 minus 2 is 8. [[-]]", on: "b doc", fl: "b>doc", set: {doc: {cells: "9~|8+"}, st: {s: "both applied"}}}

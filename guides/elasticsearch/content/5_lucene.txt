@@ -1,0 +1,334 @@
+@ segments | Segments: small indexes inside a shard | Inside a Lucene index
+sum: **A shard is a Lucene index, and a Lucene index is a set of segments.** Each segment is a small, complete index that never changes after it is written. [[G|Each shard is a Lucene index]] [[P|Each segment is a fully independent index, which could be searched separately]] [[M|are immutable]]
+src: G=g:DistributedArchitectureGuide P=l:codecs/lucene104/package-info M=e:elasticsearch/index-settings/merge Z=d:deploy-manage/production-guidance/optimize-performance/size-shards L=l:codecs/lucene90/Lucene90LiveDocsFormat S=l:index/PendingSoftDeletes H=e:elasticsearch/index-settings/history-retention D=d:deploy-manage/production-guidance/optimize-performance/disk-usage I=l:index/SegmentCommitInfo
+rel: segment-files, merging, refresh, deletes-updates, write-once
+par:
+# plain
+Imagine a library that never edits its catalogue. For new books it prints an extra booklet. To find a book, you look through all booklets. From time to time, several booklets are combined into one. [[P|Creating new segments for newly added documents]] [[P|Merging existing segments]]
+Each booklet is a **segment**. Because it never changes, many searches can read it at the same time, and it can be cached safely. [[M|are immutable]] [[P|Searches may involve multiple segments]]
+# ops
+- **See them** with `GET /_cat/segments`. Many small segments make searches slower and cost heap. [[Z|less metadata is kept in heap memory]] [[G|improve query performance by reducing the number of segments a search must visit]]
+- **Deletes do not free space at once.** The document is only marked. It goes away with a later {merging|merge}. Elasticsearch may keep it a little longer, so that other copies can catch up. [[P|Deleted documents are dropped when segments are merged]] [[H|Shard history retention leases ensure that soft deletes are retained during merges]]
+- **Force-merge only indices that no longer change.** [[D|We recommend only force merging a read-only index]]
+# dev
+- **Document numbers.** Inside a segment, documents are numbered from 0. The number in the whole shard is the segment's base plus this number. [[P|The first document added to an index is numbered zero]] [[P|the segment's base document number is added]]
+- **Numbers are not stable.** A merge closes the gaps that deletes left, so numbers change. Never store them outside Lucene. [[P|a document's number may change]] [[P|A freshly-merged segment thus has no gaps in its numbering]]
+- **Two kinds of marks.** Elasticsearch marks an old document in a hidden doc values field, `__soft_deletes`. Lucene's own list of living documents, the `.liv` file, is for hard deletes, which Elasticsearch does not use for documents. [[G|by setting a __soft_deletes numeric doc-values field to 1]] [[G|Elasticsearch never hard-deletes documents from Lucene]] [[S|it will only write if somebody used it]] [[L|only exists when a segment contains deletions]]
+# scene
+rows: ["sh", "s0 s1 s2", "q"]
+nodes:
+  sh: {t: "Shard = Lucene index", s: "segments_3 lists the segments"}
+  s0: {t: "Segment _0", k: strip, cells: "0|1|2|3|4"}
+  s1: {t: "Segment _1", k: strip, cells: "0|1|2"}
+  s2: {t: "Segment _2", k: strip, cells: "0|1", hide: true}
+  q: {t: "Search", k: actor}
+steps:
+- {t: "The shard has two segments. Each numbers its own documents from 0. [[P|unique only within the segment]]", on: "sh s0 s1"}
+- {t: "Document 2 of segment _1 is number 7 in the shard: base 5 plus 2. [[P|the segment's base document number is added]]", on: "s1", set: {s1: {cells: "0|1|2^"}}}
+- {t: "New documents make a new segment. The old ones are not touched. [[P|Creating new segments for newly added documents]]", on: "s2", show: "s2", set: {s1: {cells: "0|1|2"}, s2: {cells: "0*|1*"}}}
+- {t: "Someone deletes a document. It is only marked, in a small new file. The segment itself stays as it is. [[G|marks the previous version of a document as soft-deleted]] [[I|DocValues generation number (used to name doc-values updates files)]]", on: "s0", set: {s0: {cells: "0|1|2~|3|4"}, s2: {cells: "0|1"}}}
+- {t: "A search asks every segment and skips the marked document. [[P|Searches may involve multiple segments]]", on: "q s0 s1 s2", fl: "q>s0 q>s1 q>s2"}
+
+@ segment-files | What each file is for | Inside a Lucene index
+sum: **One segment is a group of files with the same name and different endings.** Each ending holds one kind of data, so a search reads only what it needs. [[P|All files belonging to a segment have the same name with varying extensions]] [[G|each responsible for a different data structure]]
+src: P=l:codecs/lucene104/package-info G=g:DistributedArchitectureGuide C=l:codecs/lucene90/Lucene90CompoundFormat T=l:index/TieredMergePolicy E=d:deploy-manage/production-guidance/optimize-performance/disk-usage N=j:env/NodeEnvironment F=l:codecs/perfield/PerFieldPostingsFormat M=j:index/MergePolicyConfig R=e:elasticsearch/configuration-reference/path S=l:index/SegmentCommitInfo
+rel: segments, inverted-index, doc-values, stored-fields, points, vectors, directory
+par: index.codec
+# plain
+If you look into the folder of a shard, you see names such as `_4.fdt` and `_4_Lucene104_0.tim`. They all belong to segment `_4`. The middle part names the format. A small new segment is packed into `_4.cfs`, `_4.cfe` and `_4.si`. Later deletes can add small files next to them. This page shortens the names to the number and the ending. [[S|deletion generation number (used to name deletion files)]] [[S|DocValues generation number (used to name doc-values updates files)]] [[P|All files belonging to a segment have the same name]] [[F|return formatName + "_" + suffix]] [[P|collapsed into a single .cfs file]]
+Some files answer "which documents contain this word?". Others answer "what is the value in this document?". And one group holds the original documents. [[G|term dictionary, postings lists, positions, and payloads]] [[G|columnar storage for sorting, aggregations, scripting]] [[G|original JSON _source, stored field values]]
+# ops
+- **Which fields use the space?** The analyze index disk usage API tells you, field by field. [[E|Analyze index disk usage API]]
+- **Never edit these files.** A shard folder contains `index`, `translog` and `_state`. Elasticsearch expects to be the only program that changes them. [[G|Lucene segment files + write.lock]] [[R|Don’t modify anything within the data directory or run processes that might interfere with its contents]]
+# dev
+- **`.tim` `.tip` `.tmd`** hold the terms of the {inverted-index|inverted index}. **`.doc` `.pos` `.pay`** hold the {postings}. [[G|.tim, .tip, .doc, .pos, .pay]]
+- **`.dvd` `.dvm`** are {doc-values}. **`.nvd` `.nvm`** are {norms}. [[G|.dvd, .dvm]] [[G|.nvm, .nvd]]
+- **`.fdt` `.fdx` `.fdm`** are {stored-fields}. [[G|.fdm, .fdt]] [[P|Contains pointers to field data]]
+- **`.kdd` `.kdi` `.kdm`** are {points}. **`.vec` `.vex` `.vem`** and others are {vectors}. [[G|.kdm, .kdi, .kdd]] [[G|.vec, .vex, .vem]]
+- **`.si` `.fnm`** describe the segment and its fields. **`segments_N`** lists the segments of a commit. [[G|Segment metadata (doc count, unique id, diagnostics, Lucene version)]] [[G|records which segments belong to the latest commit]]
+- **Compound files.** Segments up to 1 GB are packed into one `.cfs` with a table of contents in `.cfe`, which saves file handles. Larger segments stay as separate files. [[P|collapsed into a single .cfs file]] [[C|systems that frequently run out of file handles]] [[M|INDEX_COMPOUND_FORMAT_SETTING_KEY = "index.compound_format"]] [[M|"1gb",]]
+# scene
+rows: ["q1 q2 q3", "ti po dv st", "seg"]
+nodes:
+  q1: {t: "Find 'fox'", k: actor}
+  q2: {t: "Sort by price", k: actor}
+  q3: {t: "Show the document", k: actor}
+  ti: {t: "_4.tim", s: "terms", c: disk}
+  po: {t: "_4.doc", s: "postings", c: disk}
+  dv: {t: "_4.dvd", s: "columns", c: disk}
+  st: {t: "_4.fdt", s: "_source", c: disk}
+  seg: {t: "segments_7", s: "names segment _4"}
+steps:
+- {t: "The commit file names the segments. All files of segment _4 start with _4. [[P|Stores information about a commit point]]", on: "seg ti po dv st"}
+- {t: "Finding a word uses the term dictionary and the postings. [[P|Contains the list of docs which contain each term]]", on: "q1 ti po", fl: "q1>ti ti>po"}
+- {t: "Sorting uses the column of the field. [[G|columnar storage for sorting]]", on: "q2 dv", fl: "q2>dv"}
+- {t: "Showing a hit reads the stored document. [[P|The set of stored fields are what is returned for each hit when searching]]", on: "q3 st", fl: "q3>st"}
+
+@ inverted-index | The inverted index and its terms | Inside a Lucene index
+sum: **Instead of listing the words of each document, Lucene lists the documents of each word.** That turns "find every document with this word" into one lookup. [[P|it can list, for a term, the documents that contain it]] [[P|the inverse of the natural relationship, in which documents list terms]]
+src: P=l:codecs/lucene104/package-info B=l:codecs/lucene103/blocktree/Lucene103BlockTreeTermsWriter F=l:codecs/lucene104/Lucene104PostingsFormat V=e:elasticsearch/mapping-reference/doc-values W=e:query-languages/query-dsl/query-dsl-wildcard-query Q=e:query-languages/querydsl R=e:query-languages/query-dsl/query-dsl-prefix-query I=j:index/codec/PerFieldFormatSupplier Y=j:index/codec/postings/Lucene90BlockTreeTermsWriter
+rel: postings, analysis, segment-files, query-execution, doc-values
+par:
+# plain
+A book has an index at the back: a sorted list of words, each with its page numbers. Lucene builds the same thing, with document numbers in place of pages. [[V|look up the search term in unique sorted list of terms]]
+Because the words are sorted, Lucene does not read them all. A small guide in memory tells it which block of the list to open. [[B|contains an index into the term dictionary, so that it can be accessed randomly]]
+# ops
+- **Know where a pattern starts.** `fo*` jumps to one place in the sorted list, but it can still be slow if many terms start with `fo`. `*ox` has no such place and has to go through many terms. For text fields, `index_prefixes` speeds up prefix searches. [[Q|prefix queries (except on wildcard fields, or on text fields with index_prefixes enabled]] [[R|You can speed up prefix queries using the index_prefixes mapping parameter]] [[W|Avoid beginning patterns with * or ?]] [[B|The trie maps a term prefix to the on-disk block]]
+- **Unique values cost space.** Each different term gets its own entry with statistics. [[B|the number of unique terms for the field]] [[F|contains the list of terms in each field along with per-term statistics]]
+- **Do not index what you never search.** Set `index` to `false` for such fields. Numbers and keywords can still be searched slowly through {doc-values}. [[V|can also be queried when they are not indexed but only have doc values enabled]]
+# dev
+- **`.tim`** stores terms in blocks of 25 to 48 entries. An entry is a term or a pointer to a sub-block. [[B|by default 25-48]] [[B|where each entry is either a term or a reference to a sub-block]]
+- **`.tip`** holds one trie per field in standard indices. Logs and time series indices use another postings format, which has an FST there. It leads from a prefix to a block and can also tell that a term does not exist, which saves a disk read. [[B|contains a separate trie for each field]] [[I|our own posting format using PFOR, used for logsdb and tsdb indices by default]] [[Y|contains a separate FST for each field]] [[B|determine when a given term cannot exist on disk]]
+- **`.tmd`** keeps statistics of each field, such as its lowest and highest term. [[B|are the lowest and highest term in this field]]
+- **A field is part of the term.** The same word in two fields is two different terms. [[P|The same sequence of bytes in two different fields is considered a different term]]
+- **Rare terms are stored inline.** If a term is in one document only, its number is in the dictionary itself. [[F|the single document ID is written to the term dictionary]]
+# scene
+rows: ["q", "tip", "tim", "doc"]
+nodes:
+  q: {t: "Search for 'fox'", k: actor}
+  tip: {t: ".tip: trie of prefixes", k: strip, cells: "a|d|f|q"}
+  tim: {t: ".tim: block 'f'", k: strip, cells: "face|fast|fox|fuel"}
+  doc: {t: ".doc: documents with 'fox'", k: strip, cells: "3|8|21|40"}
+steps:
+- {t: "The trie leads from the first letters to the right block. [[B|maps a term prefix to the on-disk block that holds all terms starting with that prefix]]", on: "q tip", fl: "q>tip", set: {tip: {cells: "a|d|f^|q"}}}
+- {t: "Lucene reads this one block and finds the term, with its number of documents. [[B|DocFreq is the count of documents which contain the term]]", on: "tip tim", fl: "tip>tim", set: {tim: {cells: "face|fast|fox^|fuel"}}}
+- {t: "The entry points into the .doc file, where the list of documents is. [[F|pointers to the frequencies, positions, payload and skip data]]", on: "tim doc", fl: "tim>doc", set: {doc: {cells: "3^|8^|21^|40^"}}}
+- {t: "For a word that starts with z, the trie has no path. Lucene stops without reading the .tim file. [[B|saving a disk seek]]", on: "q tip", set: {tip: {cells: "a|d|f|q"}, tim: {cells: "face|fast|fox|fuel"}, doc: {cells: "3|8|21|40"}}}
+
+@ postings | Postings: the lists of documents | Inside a Lucene index
+sum: **For each term, Lucene stores a sorted list of document numbers in small compressed blocks.** Extra notes between the blocks allow it to jump over parts that cannot match. [[F|encodes postings in packed integer blocks for fast decode]] [[F|Skipdata is interleaved with blocks on 2 levels]]
+src: F=l:codecs/lucene104/Lucene104PostingsFormat P=l:codecs/lucene104/package-info S=j:index/codec/PerFieldFormatSupplier O=e:elasticsearch/mapping-reference/index-options X=e:elasticsearch/mapping-reference/match-only-text W=l:codecs/lucene104/Lucene104PostingsWriter E=j:index/codec/postings/ES812PostingsFormat I=j:index/IndexSettings
+rel: inverted-index, top-k, scoring, query-execution
+par:
+# plain
+The list for a common word can have millions of numbers. Lucene does not store the numbers themselves but the **gaps** between them. Gaps are small and need few bits. [[F|Calculate the difference between each document number and previous one]]
+When a search needs two words, it reads both lists side by side. If one list is at document 9,000, Lucene can skip forward in the other. [[F|the skip interval used to accelerate]]
+# ops
+- **Positions cost space.** They are needed for phrases such as `"quick fox"`. If a field never needs phrases or scores, `match_only_text` stores less. Phrase searches still work there, but they are slower. [[X|perform slower as they need to look at the _source document]] [[O|Positions can be used for proximity or phrase queries]] [[X|A variant of text that trades scoring and efficiency of positional queries for space efficiency]]
+- **What is stored** can be chosen with `index_options`: only documents, also frequencies, also positions, also offsets. [[O|Only the doc number is indexed]] [[O|Doc number, term frequencies, positions, and start and end character offsets]]
+# dev
+- **Blocks of 256** in standard indices. Logs and time series indices use blocks of 128. With 259 documents and Lucene's format, the first 256 go into one packed block, and the last 3 are stored one by one. [[F|the first 256 document ids are encoded as one packed block, while the remaining 3 are encoded as one VInt block]] [[E|currently fixed as 128 as a tradeoff]]
+- **Bit width per block.** In Lucene's format, the largest gap in a block usually decides how many bits every number in it gets. A very dense block is stored as a bit set instead, if that is smaller. [[F|bit width is determined by the largest integer]] [[W|to encode block deltas as packed integers (FOR) or unary]]
+- **Two levels of skips** in Lucene's format: after every block and after every 32 blocks. [[F|Level 0 skip data is interleaved between every packed block]] [[F|Level 1 skip data is interleaved between every 32 packed blocks]]
+- **Impacts.** The skip data can also carry the best possible scores of a block. {top-k} uses them. [[F|Level1SkipData --> DocDelta, DocFPDelta, Skip1NumBytes?, ImpactLength?, Impacts?]]
+- **Which format is used.** New standard indices use Lucene's own format. Logs and time series indices use Elasticsearch's own variant by default. [[S|we migrated to using a new postings format for the standard indices with Lucene 10.3]] [[S|our own posting format using PFOR, used for logsdb and tsdb indices by default]] [[I|Setting.boolSetting("index.use_legacy_postings_format"]]
+# scene
+rows: ["raw", "gap", "bl", "sk"]
+nodes:
+  raw: {t: "Documents with 'fox'", k: strip, cells: "100|103|104|110|900|902"}
+  gap: {t: "Gaps", k: strip, cells: ".|.|.|.|.|."}
+  bl: {t: "Blocks on disk", k: strip, cells: "block 1|block 2|block 3"}
+  sk: {t: "Skip notes", k: strip, cells: "last: 110|last: 1800|last: 9200"}
+steps:
+- {t: "The document numbers are sorted. [[F|difference between this document number and the previous document number]]", on: "raw"}
+- {t: "In most blocks, only the gaps are stored. They are small numbers and need few bits. [[F|get a d-gaps list]]", on: "raw gap", fl: "raw>gap", set: {gap: {cells: "100|3|1|6|790|2"}}}
+- {t: "A second word of the query is already at document 2,000. The skip notes show that blocks 1 and 2 end before that. [[F|Skipdata is interleaved with blocks on 2 levels]]", on: "sk", set: {sk: {cells: "last: 110~|last: 1800~|last: 9200^"}}}
+- {t: "Only block 3 is read and unpacked. [[F|the skip interval used to accelerate]]", on: "bl", set: {bl: {cells: "block 1|block 2|block 3^"}}}
+
+@ doc-values | Doc values: columns for sorting and counting | Inside a Lucene index
+sum: **Doc values store one field for all documents together, like a column in a table.** Sorting, aggregations and scripts read them. [[V|in a columnar format that is more efficient for sorting and aggregation]] [[V|Sorting, aggregations, and access to field values in scripts requires a different data access pattern]]
+src: V=e:elasticsearch/mapping-reference/doc-values D=l:codecs/lucene90/Lucene90DocValuesFormat G=e:elasticsearch/mapping-reference/eager-global-ordinals C=d:manage-data/data-store/columnar L=l:codecs/lucene90/Lucene90DocValuesConsumer S=j:index/codec/PerFieldFormatSupplier I=j:index/IndexSettings
+rel: aggregations, sorting-pagination, inverted-index, caches, page-cache
+par: index.sort.field
+# plain
+The {inverted-index|inverted index and its terms} goes from a word to its documents. To sort by price, you need the other direction: from a document to its price. [[V|look up the document and find the terms that it has in a field]]
+Doc values keep all prices next to each other. So a sort reads one compact file instead of every whole document. [[V|on-disk data structure that is built at document index time]]
+# ops
+- **They are on by default** for all fields that support them. `text` fields are an exception. [[V|doc_values are turned on by default]] [[V|support doc values but do not enable them by default]]
+- **Turn them off to save space** only if you are certain you will never sort, aggregate or use the field in a script. [[V|If you're certain you don't need to sort or aggregate on a field]]
+- **The reverse also works.** A field with doc values but no index can still be searched. It is much slower, but it saves disk space. [[V|Query performance on doc values is much slower than on index structures]]
+# dev
+- **Numbers are squeezed** in the way that fits: gaps from the minimum, a table for few different values, a common divisor for dates, or nothing at all if every value is equal. [[D|written as deltas from the minimum value]] [[D|a lookup table is written instead]] [[D|when all numbers share a common divisor, such as dates]] [[D|when there is only one possible value, no per-document data is needed]]
+- **Other index modes.** This describes Lucene's format. Time series and logs indices use Elasticsearch's own format for most fields. [[S|if (useTSDBDocValuesFormat(field))]] [[I|return Boolean.toString(indexMode.isColumnar())]]
+- **Keywords** become numbers. The sorted, unique terms are stored once, and each document stores the position of its term. [[D|a mapping of ordinals to deduplicated terms is written]] [[G|assigning each term an incremental integer or ordinal based on its lexicographic order]]
+- **Missing values.** Documents are grouped into blocks of 65,536. A block stores a short list, a bit set or nothing, depending on how many documents have a value. [[D|at most 4095 documents]] [[D|The lower bits of doc IDs are stored in a bit set]] [[D|exactly 65536 documents, meaning that the block is full]]
+- **Skip index.** Newer indexes can store the minimum and maximum of each interval, so whole intervals can be skipped. [[D|DocValues skip index]]
+# scene
+rows: ["q", "src", "col"]
+nodes:
+  q: {t: "Average price?", k: actor}
+  src: {t: "Whole documents", k: strip, cells: "doc 0: 9 fields|doc 1: 9 fields|doc 2: 9 fields|doc 3: 9 fields"}
+  col: {t: "Doc values of 'price'", k: strip, cells: "20|35|20|50"}
+steps:
+- {t: "Without columns, Elasticsearch would have to open each whole document to find one number. [[V|find the terms that it has in a field]]", on: "q src", fl: "q>src", set: {src: {cells: "doc 0: 9 fields^|doc 1: 9 fields^|doc 2: 9 fields^|doc 3: 9 fields^"}}}
+- {t: "With doc values it reads one short column. [[V|columnar format]]", on: "q col", fl: "q>col", set: {src: {cells: "doc 0: 9 fields|doc 1: 9 fields|doc 2: 9 fields|doc 3: 9 fields"}, col: {cells: "20^|35^|20^|50^"}}}
+- {t: "On disk the column is smaller still. 20 is the minimum, and all distances from it can be divided by 15. So only 0, 1, 0 and 2 are stored. [[D|written as deltas from the minimum value]] [[L|gcd = MathUtil.gcd(gcd, v - firstValue)]]", on: "col", set: {col: {t: "Stored as steps of 15 from 20", cells: "0+|1+|0+|2+"}}}
+
+@ stored-fields | Stored fields and _source | Inside a Lucene index
+sum: **The original JSON is kept in compressed blocks.** To show one hit, Lucene has to unpack the block that contains it. [[S|contains the original JSON document body that was passed at index time]] [[F|compresses blocks of documents]]
+src: S=e:elasticsearch/mapping-reference/mapping-source-field F=l:codecs/lucene90/Lucene90StoredFieldsFormat I=e:elasticsearch/index-settings/index-modules Z=j:index/codec/zstd/Zstd814StoredFieldsFormat Q=d:deploy-manage/production-guidance/optimize-performance/disk-usage D=j:index/store/FsDirectoryFactory N=d:manage-data/ingest/transform-enrich/ingest-pipelines M=j:index/IndexMode L=d:manage-data/data-store/data-streams/logs-data-stream-configure C=j:index/codec/zstd/ZstdCompressionMode
+rel: doc-values, query-then-fetch, life-of-a-get, segment-files, directory
+par: index.codec, index.mapping.source.mode
+# plain
+`_source` is the JSON document that was indexed. An ingest pipeline may have changed it before. It cannot be searched, but it is returned with your results. [[N|perform common transformations on your data before indexing]] [[S|is not indexed (and thus is not searchable)]] [[S|returned when executing fetch requests, like get or search]]
+Similar documents compress well together. That is why Lucene packs many into one block. The price: reading one document unpacks a whole piece. [[F|improve the compression ratio compared to document-level compression]]
+# ops
+- **`best_compression`** uses ZSTD in place of LZ4. Elastic measured up to about 28% less storage for logs, and 10% to 33% slower lookups by ID. Logs indices use it by default. [[L|By default, logsdb index mode uses the best_compression codec]] [[I|which uses ZSTD for a higher compression ratio]] [[I|up to ~28% lower storage usage]]
+- **Existing segments keep their format** until they are merged. [[I|the new one will be applied after segments are merged]]
+- **Synthetic `_source`** saves more. The document is rebuilt from doc values when you ask for it. With a subscription, logs indices do this by default. Without one, they keep the full `_source`. Reading gets slower. [[L|If you have the required subscription, logsdb index mode uses synthetic _source]] [[L|If you don’t have the required subscription, logsdb mode uses the original _source field]] [[S|reconstructs source content at the time of retrieval instead of storing it on disk]] [[S|at the cost of slower access to _source in Get and Search queries]]
+- **Do not switch `_source` off** without thinking. Features that depend on it stop working. [[S|disables features that rely on _source]]
+# dev
+- **LZ4 mode:** documents collect until there are about 80 KB or 1,024 documents. Then they are written in 8 KB blocks with a shared dictionary. [[F|When its size reaches 80KB or more]] [[F|BEST_SPEED_MODE, BEST_SPEED_BLOCK_LENGTH, 1024, 10]] [[F|LZ4 compression algorithm by default in 8KB blocks and shared dictionaries]]
+- **ZSTD mode** has no dictionaries and works on blocks of up to about 256 KB. It always unpacks a whole block. [[C|Decompress into a temporary off-heap buffer]] [[Z|this format does not make use of dictionaries]] [[Z|256kB for BEST_COMPRESSION]]
+- **Finding a document:** `.fdx` holds the first document of each block and its place in `.fdt`. Lucene does a binary search there. [[F|the array containing doc IDs is binary-searched in order to find the block]]
+- **Not memory-mapped.** Elasticsearch reads `.fdt` with ordinary calls, because these files are large and read at random. See {directory}. [[D|are large and have a random access pattern]]
+# scene
+rows: ["q", "fdx", "fdt", "out"]
+nodes:
+  q: {t: "Fetch document 57", k: actor}
+  fdx: {t: ".fdx: first document of each block", k: strip, cells: "0|40|85|130"}
+  fdt: {t: ".fdt: compressed blocks", k: strip, cells: "0 to 39|40 to 84|85 to 129|130 to 170"}
+  out: {t: "_source of 57", c: ghost}
+steps:
+- {t: "The index file shows which block holds document 57. [[F|find the block that contains the expected doc ID]]", on: "q fdx", fl: "q>fdx", set: {fdx: {cells: "0|40^|85|130"}}}
+- {t: "This block is read from disk. The others are not touched. [[F|the associated offset on disk is retrieved from the second array]]", on: "fdx fdt", fl: "fdx>fdt", set: {fdt: {cells: "0 to 39|40 to 84^|85 to 129|130 to 170"}}}
+- {t: "With LZ4, Lucene unpacks it only as far as needed and returns the document. [[F|stop decoding as soon as enough data has been decompressed]]", on: "fdt out", fl: "fdt>out", set: {out: {c: mem, s: "JSON"}}}
+
+@ points | Points: numbers, dates and places | Inside a Lucene index
+sum: **Numbers are stored in a tree that divides the value range again and again.** A range search opens only the parts at the edges and takes everything between them as a whole. [[P|encodes dimensional values in a block KD-tree structure for fast 1D range]] [[B|Recursively builds a block KD-tree]]
+src: P=l:codecs/lucene90/Lucene90PointsFormat B=l:util/bkd/BKDWriter C=l:util/bkd/BKDConfig R=l:search/PointRangeQuery X=l:codecs/lucene104/package-info T=d:deploy-manage/production-guidance/optimize-performance/search-speed A=j:index/codec/Elasticsearch900AdaptivePointsFormat V=l:index/PointValues S=j:index/IndexSettings
+rel: inverted-index, doc-values, query-execution, segment-files
+par:
+# plain
+Suppose you look for prices between 10 and 50. Checking every price would be slow. Lucene sorts the prices into boxes and knows the smallest and largest price of each box. [[B|until the number of points in a given rectangle is <=]]
+A box that lies fully inside the range is taken without looking in. A box fully outside is ignored. Only boxes on the border are opened. [[V|This cell is fully inside the query shape]] [[V|This cell is fully outside the query shape]]
+The same idea works with more than one number, so it also finds places on a map. [[X|geographic shape intersection (2D, 3D)]]
+# ops
+- **IDs are not numbers.** An order number that you only look up exactly is often faster as `keyword`. Numeric types are made for ranges. [[T|term query searches on keyword fields are often faster than term searches on numeric fields]]
+- **Round dates in filters.** Searches with `now/m` can use the cache. [[T|rounded date]]
+# dev
+- **Leaves hold up to 512 points** by default. [[C|DEFAULT_MAX_POINTS_IN_LEAF_NODE = 512]]
+- **Three files:** `.kdm` for metadata, `.kdi` for the inner nodes, and `.kdd` for the leaves with the data. [[P|records metadata about the fields]] [[P|stores inner nodes of the tree]] [[P|stores leaf nodes, where most of the data lives]]
+- **Up to 16 numbers per point.** At most 8 of them are used to build the tree. [[C|MAX_DIMS = 16]] [[C|MAX_INDEX_DIMS = 8]]
+- **Not every number has a tree.** New logs and time series indices can use a skip index on the {doc-values|column} for fields such as `@timestamp`. [[S|index.mapping.use_doc_values_skipper]] [[S|if (indexMode == IndexMode.LOGSDB]] [[S|IndexVersions.STATELESS_SKIPPERS_ENABLED_FOR_TSDB]]
+- **Big fields.** Elasticsearch raises the number of points per leaf for very large fields, so that building the tree needs less heap. The format on disk stays the same. [[A|adaptively increases maxPointsInLeafNode for large fields]] [[A|fully compatible]]
+# scene
+rows: ["q", "in", "lv"]
+nodes:
+  q: {t: "price from 10 to 50", k: actor}
+  in: {t: "Inner nodes: range of each leaf", k: strip, cells: "1-8|9-20|21-45|46-70|71-99"}
+  lv: {t: "Leaves", k: strip, cells: "A|B|C|D|E"}
+steps:
+- {t: "The search compares its range with the range of each leaf. [[P|stores inner nodes of the tree]]", on: "q in", fl: "q>in"}
+- {t: "Leaves A and E are outside. They are never read. [[V|This cell is fully outside the query shape]]", on: "in lv", set: {in: {cells: "1-8~|9-20|21-45|46-70|71-99~"}, lv: {cells: "A~|B|C|D|E~"}}}
+- {t: "Leaf C is fully inside. All its documents match, without comparing values. [[V|This cell is fully inside the query shape]]", on: "lv", set: {lv: {cells: "A~|B|C+|D|E~"}}}
+- {t: "Only B and D, at the edges, are opened and checked value by value. [[P|where most of the data lives]]", on: "lv", set: {lv: {cells: "A~|B^|C+|D^|E~"}}}
+
+@ vectors | Vectors and the HNSW graph | Inside a Lucene index
+sum: **A vector is a list of numbers that stands for the meaning of a text or picture.** Lucene links similar vectors in a graph, so a search can walk to the nearest ones without comparing all. [[H|Provides efficient approximate nearest neighbor search for high dimensional vectors]] [[L|encodes numeric vector values into an associated graph connecting the documents having values]]
+src: H=l:util/hnsw/HnswGraph L=l:codecs/lucene99/Lucene99HnswVectorsFormat V=e:elasticsearch/mapping-reference/dense-vector N=d:deploy-manage/production-guidance/optimize-performance/approximate-knn-search B=l:util/hnsw/HnswGraphBuilder S=l:util/hnsw/HnswGraphSearcher A=j:index/codec/vectors/es93/ES93HnswVectorsFormat
+rel: quantization, knn-search, direct-io, page-cache, merging
+par: index.mapping.exclude_source_vectors
+# plain
+Think of a city where every house knows the way to a few neighbours. To find an address, you ask at one house, go to the neighbour that is closer, and ask again. **HNSW** is such a network, with fast roads at the top and small streets at the bottom. [[H|Hierarchical Navigable Small World graph]] [[H|the number of levels of the graph]]
+The result is very good but not guaranteed to be perfect. That is the price for the speed. [[V|sacrifices result accuracy for improved speed]]
+# ops
+- **Plan the memory first.** HNSW works well only if the data nodes have enough memory for the vectors and the graph, in addition to the heap. [[N|only works efficiently when most vector data is held in memory]] [[N|at least enough RAM to hold the vector data and index structures]]
+- **Use fewer dimensions if you can.** Speed falls in proportion to the number of dimensions. [[N|scales linearly with the number of vector dimensions]]
+- **Indexing is expensive.** Building the graph runs searches for each new vector. [[V|Indexing vectors for approximate kNN search is an expensive process]] [[N|runs searches under the hood to create the vector index structures]]
+- **Vectors are left out of `_source`** by default since 9.2, which makes responses smaller. [[N|This setting is enabled by default for indices created on 9.2+]] [[V|This helps reduce response size and improve performance]]
+# dev
+- **Files:** `.vec` for raw vectors, `.vex` for the graph, `.vem` for metadata. [[N|Raw vectors / .vec]] [[N|Proximity graph that HNSW walks at search time]]
+- **Two numbers shape the graph.** `m` is the number of links per node, 16 by default. `ef_construction` is the number of candidates while building, 100 by default. [[V|The number of neighbors each node will be connected to in the HNSW graph]] [[V|The number of candidates to track while assembling the list of nearest neighbors for each new node]]
+- **Deleted documents** stay in the graph until a merge. The search gets a list of accepted nodes. [[H|which can be used to exclude deleted documents]]
+- **Each segment has its own graph.** Very small segments have none, and their vectors are compared one by one. More segments mean more graphs to search. Fewer segments are faster. [[N|stores the vector values of each segment as a separate HNSW graph]] [[V|graph or IVF construction is skipped in favor of brute-force flat search]] [[A|HNSW_GRAPH_THRESHOLD = 150]] [[N|several times faster if there are fewer segments]]
+# scene
+rows: ["q", "l1", "l0", "r"]
+nodes:
+  q: {t: "Query vector", k: actor}
+  l1: {t: "Top level: few nodes", k: strip, cells: "a|f|m"}
+  l0: {t: "Bottom level: all nodes", k: strip, cells: "a|b|c|d|e|f|g|h|k|m"}
+  r: {t: "Best so far", k: strip, cells: ".|.|."}
+steps:
+- {t: "The search starts at one node on the top level. [[H|Returns graph's entry point on the top level]]", on: "q l1", fl: "q>l1", set: {l1: {cells: "a^|f|m"}}}
+- {t: "It moves to the neighbour that is closest to the query, here f. [[H|Iterates over the neighbor list]]", on: "l1", set: {l1: {cells: "a|f^|m"}}}
+- {t: "One level down, it goes on from f and looks at its neighbours. [[H|the number of levels of the graph]]", on: "l1 l0", fl: "l1>l0", set: {l0: {cells: "a|b|c|d|e^|f^|g^|h|k|m"}, r: {cells: "g+|f+|e+"}}}
+- {t: "It keeps a list of good candidates and stops when none of them can improve the result. Only a part of the nodes was compared. [[S|if (topCandidateSimilarity < minAcceptedSimilarity)]] [[V|sacrifices result accuracy for improved speed]]", on: "l0 r", fl: "l0>r", set: {l0: {cells: "a|b|c|d|e^|f^|g^|h^|k|m"}, r: {cells: "g+|h+|f+"}}}
+
+@ quantization | Smaller vectors: int8, BBQ and DiskBBQ | Inside a Lucene index
+sum: **Quantization stores each vector a second time in a much smaller form.** The search uses the small copies. The full ones can check the best candidates. [[V|supports quantization to reduce the memory footprint required when searching float vectors]] [[V|raw float vector values on disk for reranking]]
+src: V=e:elasticsearch/mapping-reference/dense-vector N=d:deploy-manage/production-guidance/optimize-performance/approximate-knn-search Q=e:elasticsearch/mapping-reference/bbq O=d:solutions/search/vector/knn/optimize-performance-accuracy
+rel: vectors, knn-search, direct-io, page-cache
+par:
+# plain
+A full vector uses 4 bytes per number. Rounded to one byte, it needs a quarter. **BBQ** goes down to a single bit per number. [[V|indexes a 4-byte floating-point value per dimension]] [[V|1-byte integers]] [[V|reduces each dimension to a single bit precision]]
+Rounding loses detail. The remedy is to collect more candidates than needed and to compare these few with the full vectors. This is **oversampling and rescoring**. BBQ does it by default. For int8 and int4 you have to ask for it. [[V|can use oversampling and rescoring to improve accuracy]] [[O|fields already apply a mapping-level rescore_vector.oversample of 3.0 unless you override it. int8_hnsw does not]]
+# ops
+- **How much memory it saves:** int8 needs a quarter, int4 an eighth, BBQ about a thirty-second. [[V|by 75% (or 4x)]] [[V|by 87% (or 8x)]] [[V|by 96% (or 32x)]]
+- **It needs more disk, not less.** Both copies are stored. For example, 40 GB of vectors with int8 take 50 GB on disk, and a fast search needs 10 GB of memory. [[N|storing both the quantized and the unquantized vectors]] [[N|the memory usage for fast search will be reduced to 10GB]]
+- **Default since 9.4** for `float` vectors: `bbq_disk`, if your licence allows it. That needs an Enterprise subscription. Without it, the default is `bbq_hnsw` from 384 dimensions and `int8_hnsw` below. [[V|bbq_hnsw for vectors with greater than or equal to 384 dimensions]] [[V|int8_hnsw for vectors with less than 384 dimensions]] [[V|the default index type is bbq_disk when available under the current license]] [[Q|requires an Enterprise subscription]]
+- **Low memory? Try DiskBBQ.** It gets slower gradually when memory is short, while HNSW gets slow suddenly. For recall of 99% or more, HNSW is better. [[N|scales linearly when using less available memory than the total index size]] [[Q|exceptionally high recall (99% or higher)]]
+# dev
+- **BBQ adds 14 bytes** of correction data to each vector and compares with fast bit operations. [[Q|additional 14 bytes of corrective data per vector]] [[Q|relying on optimized bit level computations]]
+- **Not equal on both sides.** Stored vectors use 1 bit, the query uses 4 bits. [[Q|1-bit quantization for the indexed vectors and 4-bit quantization for query vectors]]
+- **DiskBBQ** has no graph. It groups vectors into clusters with k-means and reads only the clusters whose centre is close to the query. [[Q|groups similar vectors into small clusters using hierarchical K-means]] [[Q|only compares the vectors within those clusters]]
+- **Files:** `.veq` for int8 and int4, `.veb` for BBQ, `.cenivf` and `.clivf` for the centres and clusters of DiskBBQ. [[N|(int8 or int4) or .veb (BBQ)]] [[N|Cluster centroids DiskBBQ uses to pick which clusters to visit]] [[N|Only clusters a query visits are paged in]]
+# scene
+rows: ["q", "sm", "cand", "raw"]
+nodes:
+  q: {t: "Find the best 2", k: actor}
+  sm: {t: "Small copies in memory", k: strip, cells: "a|b|c|d|e|f|g|h"}
+  cand: {t: "Candidates (3 times as many)", k: strip, cells: ".|.|.|.|.|."}
+  raw: {t: "Full vectors on disk", k: strip, cells: "A|B|C|D|E|F|G|H"}
+steps:
+- {t: "The search compares the query with the small copies. That is fast but a little inexact. [[Q|much less computing effort]]", on: "q sm", fl: "q>sm", set: {sm: {cells: "a|b^|c^|d^|e^|f^|g^|h"}}}
+- {t: "By default, BBQ keeps three times as many candidates as you asked for. [[V|1 uses 3.0x, 2 uses 1.5x, 4 and 7 disable oversampling]]", on: "sm cand", fl: "sm>cand", set: {cand: {cells: "c|e|b|g|d|f"}}}
+- {t: "Only for these, the full vectors are read from disk. [[N|kept on disk for optional rescoring]]", on: "cand raw", fl: "cand>raw", set: {raw: {cells: "A|B^|C^|D^|E^|F^|G^|H"}}}
+- {t: "The exact comparison corrects the order. The answer is e and c. [[V|rescoring to improve accuracy]]", on: "cand", set: {cand: {cells: "e+|c+|g|b|f|d"}, raw: {cells: "A|B|C|D|E|F|G|H"}}}
+
+@ norms | Norms: the length of a field | Inside a Lucene index
+sum: **A norm is one small number per document and field that remembers how long the text was.** Scoring needs it, because a word counts more in a short title than in a long page. [[N|store various normalization factors that are later used at query time in order to compute the score]] [[G|per-field length normalization factors used in scoring]]
+src: N=e:elasticsearch/mapping-reference/norms F=l:codecs/lucene90/Lucene90NormsFormat G=g:DistributedArchitectureGuide S=l:search/similarities/Similarity B=l:search/similarities/BM25Similarity D=d:deploy-manage/production-guidance/optimize-performance/disk-usage P=e:elasticsearch/index-settings/preloading-data-into-file-system-cache X=j:index/store/LuceneFilesExtensions
+rel: scoring, segment-files, mappings
+par:
+# plain
+If two documents contain "fox" once, the shorter one is probably more about foxes. To know the length at search time without reading the text, Lucene stores it in advance. [[N|quite a lot of disk (typically in the order of one byte per document per field in your index]]
+The length is stored in a rounded form, in one byte per document. [[S|to encode the number of terms as a single byte]]
+# ops
+- **Turn norms off** for fields that you only filter or aggregate. It saves up to one byte for each document that has the field. The manual says that documents without the field cost space as well, but Lucene 10 stores values only for documents that have one. [[N|if you don’t need scoring on a specific field, you should disable norms on that field]] [[F|there are NumDocsWithField values to read at that offset]] [[N|even for documents that don’t have this specific field]]
+- **There is no way back.** Norms can be switched off for an existing field, but not on again. [[N|can be disabled (but not reenabled after the fact)]]
+- **It takes effect slowly.** Old segments keep their norms until they are merged. In the meantime scores can be inconsistent. [[N|will be removed as old segments are merged into new segments]] [[N|might return inconsistent results since some documents won’t have norms anymore]]
+# dev
+- **As few bytes as possible.** If all documents have the same length, the value is stored once, and no bytes per document are needed. [[F|minimum number of bytes needed to represent the range (which can be zero)]] [[F|the singleton value when BytesPerValue = 0]]
+- **256 lengths.** `BM25Similarity` prepares a table for all 256 possible bytes, so scoring only looks up the result. [[B|new float[256]]]
+- **`.nvd`** is memory-mapped, and the documentation names it as a candidate for preloading. See {page-cache}. [[X|"Norms", false, true]] [[P|These are the two first extensions to look at]]
+# scene
+rows: ["d1 d2", "n", "sc"]
+nodes:
+  d1: {t: "Title: 'red fox'", s: "2 words"}
+  d2: {t: "Page about animals", s: "800 words, 'fox' once"}
+  n: {t: "Norms, one byte each", k: strip, cells: ".|."}
+  sc: {t: "Score for 'fox'", k: strip, cells: ".|."}
+steps:
+- {t: "While indexing, Lucene counts the words of the field and stores a rounded length. [[N|store various normalization factors]]", on: "d1 d2 n", fl: "d1>n d2>n", set: {n: {cells: "2*|~800*"}}}
+- {t: "A search for 'fox' finds both. The norm shows how long each text is, without reading it. [[N|later used at query time]]", on: "n sc", fl: "n>sc", set: {n: {cells: "2^|~800^"}}}
+- {t: "The short title gets the higher score. [[G|per-field length normalization factors used in scoring]]", on: "sc", set: {sc: {cells: "high+|low"}}}
+
+@ analysis | Analysis: from text to terms | Inside a Lucene index
+sum: **Before text goes into the index, an analyzer turns it into terms.** A `match` query goes through the same steps. So "Foxes" can find "fox", if the analyzer cuts words down to their stem. [[A|converting unstructured text]] [[I|the same analyzer should be used at index and search time]]
+src: A=d:manage-data/data-store/text-analysis N=d:manage-data/data-store/text-analysis/anatomy-of-an-analyzer I=d:manage-data/data-store/text-analysis/index-search-analysis S=e:text-analysis/analysis-standard-analyzer T=e:query-languages/query-dsl/query-dsl-term-query E=e:text-analysis/analysis-lang-analyzer P=d:manage-data/data-store/text-analysis/test-an-analyzer
+rel: inverted-index, mappings, query-execution
+par:
+# plain
+An analyzer has up to three stations. First it can clean the characters, for example remove HTML. Then it splits the text into words. Finally it changes the words, for example to lower case. [[N|character filters, tokenizers, and token filters]] [[N|adding, removing, or changing characters]] [[N|breaks it up into individual tokens]] [[N|converts all tokens to lowercase]]
+Search works because both sides end up with the same terms. If they do not, a word that is clearly in the text is not found. [[I|the values and query strings for a field are changed into the same form of tokens]]
+# ops
+- **Test it** with `POST /_analyze`. It shows the terms for any text. [[P|invaluable tool for viewing the terms produced by an analyzer]]
+- **Synonyms belong to one side.** Apply them at search time, or at index time, but not at both. Search time is recommended. [[I|apply synonym rules at either search time (recommended) or index time, rather than in both phases]]
+- **The default analyzer** is `standard`. It splits at word boundaries and makes everything lower case. It does not remove common words and does not cut words down. For that, use an analyzer for your language, such as `english`. [[S|Stop Token Filter (disabled by default)]] [[E|english_possessive_stemmer]] [[S|is the default analyzer]] [[S|Lower Case Token Filter]]
+# dev
+- **`term` queries are not analysed.** They look for the exact term. [[T|The term query does not analyze the search term]]
+- **Exactly one tokenizer,** and any number of filters before and after it. [[N|An analyzer must have exactly one tokenizer]] [[N|may have zero or more token filters]]
+- **Positions and offsets** come from the tokenizer. Phrase searches and highlighting depend on them. [[N|responsible for recording the order or position of each term and the start and end character offsets]]
+- **A different search analyzer** is useful for prefixes. If you index all prefixes of a word, the query must not be split in the same way. [[I|a single token rather than a set of prefixes]]
+# scene
+rows: ["t", "tok", "fil", "q"]
+nodes:
+  t: {t: "Text", s: "The QUICK brown foxes"}
+  tok: {t: "After the tokenizer", k: strip, cells: ".|.|.|."}
+  fil: {t: "Terms in the index", k: strip, cells: ".|.|.|."}
+  q: {t: "Query 'Quick fox'", s: "same analyzer", k: actor}
+steps:
+- {t: "The tokenizer splits the text into words and notes their positions. [[N|recording the order or position of each term]]", on: "t tok", fl: "t>tok", set: {tok: {cells: "The*|QUICK*|brown*|foxes*"}}}
+- {t: "This example has the filters of an English analyzer. They make the words lower case, drop 'the' and cut 'foxes' down to 'fox'. The standard analyzer would keep 'the' and 'foxes'. [[N|a stop token filter removes common words]] [[I|quick, brown, fox, jump, over, dog]] [[S|Stop Token Filter (disabled by default)]]", on: "tok fil", fl: "tok>fil", set: {fil: {cells: "quick+|brown+|fox+|."}}}
+- {t: "The query takes the same path and becomes quick and fox. Both terms are found. [[I|the query string is analyzed using the same analyzer]] [[I|The tokens quick and fox are exact matches]]", on: "q fil", fl: "q>fil", set: {fil: {cells: "quick^|brown|fox^|."}}}

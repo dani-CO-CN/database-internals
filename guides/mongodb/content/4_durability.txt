@@ -1,0 +1,221 @@
+@ journal | The journal | Durability and recovery
+sum: **In a replica set, the journal mostly holds inserts into the oplog.** [[M2|most journal records contain inserts into the oplog]] The writes to your own collections and indexes are not logged separately. [[U1|All replicated collections are not logged.]] After a crash the journal brings back {oplog}, [[R2|most of its entries are to re-insert items into MongoDB]] and MongoDB applies the oplog to the data. [[M2|Replays the oplog from the recovery timestamp]]
+src: W1=w:arch-logging R1=r:storage W2=w:arch-checkpoint U1=r:storage/wiredtiger/wiredtiger_util.cpp U2=r:storage/wiredtiger/wiredtiger_index.cpp M2=m:core/journaling M3=m:includes/extracts-wired-tiger M4=m:reference/write-concern W3=w:arch-log-file R2=r:storage/wiredtiger W4=w:tune-durability
+rel: checkpoints, recovery, oplog, write-concern
+par: journalCommitInterval
+# plain
+An insert into `orders` changes the collection, its indexes and the oplog. [[-]] In a replica set only the oplog entry goes to the journal. [[M2|journals the change log stored in the oplog]] [[U1|All replicated collections are not logged.]] That is enough, because every replicated write has a matching oplog entry, [[R1|All replicated server writes have matching change log entries]] so the change can be made again from there. [[M2|so per-collection logging is only needed for collections that are not replicated]]
+The changed pages of the collection and its indexes are written at the checkpoint. [[W2|the tree is walked and all the dirty pages are reconciled]] Until then it is cheaper to sync only the journal than all the changed data. [[R1|cheaper than syncing all data writes]]
+A standalone server has no oplog. [[M2|WiredTiger journals all collections and does not create an oplog]] There the journal holds the writes to all collections. [[M2|journal records represent writes to all collections]]
+# ops
+- **How often it is flushed.** Every 100 ms by default (`storage.journal.commitIntervalMs`), [[M3|At every 100 milliseconds]] and at once for a write with `j: true`. [[M3|WiredTiger forces a sync on commit]]
+- **What a crash can cost.** Records still in memory can be lost in a hard shutdown. [[M2|updates can be lost following a hard shutdown]] If you cannot accept that, ask for `j: true` [[M4|written to the on-disk journal]] or write concern `"majority"`, which implies it by default. [[M3|implies j: true if the]] [[M4|writeConcernMajorityJournalDefault defaults to true]]
+- **What is journaled in a replica set.** The oplog and most other collections of the `local` database, which are not replicated. [[M2|journals the change log stored in the oplog]] Your own collections and their indexes are not. [[U1|All replicated collections are not logged.]]
+- **What is journaled on a standalone.** All collections. [[M2|WiredTiger journals all collections]]
+- **Files.** `journal/WiredTigerLog.0000000001` and so on, [[M2|MongoDB creates a subdirectory named journal under]] [[M2|is a zero-padded number starting from 0000000001]] about 100 MB each. [[M2|maximum size limit of approximately 100 MB]] Old ones are removed automatically. [[M2|automatically removes old journal files]]
+- **Do not let that disk fill up.** The server crashes if there is no space for the journal. [[M2|the MongoDB server will crash]]
+```js
+db.serverStatus().wiredTiger.log
+```
+# dev
+- **Where this is decided.** `useTableLogging` turns the journal on or off for each table, [[U1|bool WiredTigerUtil::useTableLogging]] and the table is created with `log=(enabled=true)` or `log=(enabled=false)`. [[U2|ss << "log=(enabled=true)";]] [[U2|ss << "log=(enabled=false)";]] In a replica set everything outside `local` is off. [[U1|if (!nss.isLocalDB()) {]] Inside `local`, the oplog is on [[U1|In particular, the oplog and user created]] and `replset.minvalid` is off. [[U1|if (nss.coll() == "replset.minvalid") {]]
+- **It is a write-ahead log.** WiredTiger records changes to the tables for which logging is on. [[W1|implements a write-ahead log]] [[R2|WiredTiger journals any collection or index with]]
+- **LSN.** File number and byte offset, 32 bits each. [[W1|the LSN is a 64-bit number containing two values]] [[W1|the byte offset within that file where the log record starts]]
+- **Slots.** Threads reserve space in a shared buffer with atomic operations and copy their record in. [[W1|pool of log buffers called slots]] The common path takes no lock. [[W1|does not require acquiring locks]]
+- **Records.** Multiples of 128 bytes, [[W1|All log records are a multiple of 128 bytes]] so that threads writing in parallel do not share a cache line. [[W3|eliminate any possibility of false sharing]]
+- **Helper threads.** `log_server` flushes slots about every 50 ms when it has work, [[W1|does this flush every 50 milliseconds]] removes old files [[W1|performs log removal to discard any log files]] and prepares new ones. [[W1|the main thread performs log file pre-allocation]] `log_file_server` syncs and closes files. [[W1|closing and syncing files to disk off of user application threads]]
+- **MongoDB does not sync at each commit.** [[R2|does not sync the log on transaction commit]] It calls the log flush API, [[R2|But rather uses the log flush API]] so that many writes can go to disk together. [[R2|allows for batching of writes]]
+# scene
+rows: ["a b c", "slot", "log", "st"]
+nodes:
+  a: {t: "Writer A", k: actor}
+  b: {t: "Writer B", k: actor}
+  c: {t: "Writer C", k: actor}
+  slot: {t: "Log slot in memory: oplog entries", k: strip, cells: ".|.|.|."}
+  log: {t: "WiredTigerLog.0000000007", k: strip, c: disk, cells: "r1+|r2+|.|.|."}
+  st: {t: "If the power fails now", s: "nothing is lost"}
+steps:
+- {t: "Three writers commit on a replica set member at the same moment. [[-]] Each one puts its oplog entry [[M2|most journal records contain inserts into the oplog]] into its part of the slot. [[W1|pool of log buffers called slots]]", on: "a b c", fl: "a>slot b>slot c>slot", set: {slot: {cells: "A*|B*|C*|."}}}
+- {t: "The oplog entries are in memory only. [[M2|use in-memory buffering for storing the journal records]] A power failure now would lose them. [[M2|updates can be lost following a hard shutdown]]", on: "slot st", set: {st: {s: "A, B and C are lost", c: dirty}}}
+- {t: "Within 100 ms, [[M3|At every 100 milliseconds]] or at once for j: true, the slot is written and synced. [[M3|WiredTiger forces a sync on commit]]", on: "log", fl: "slot>log", set: {slot: {cells: ".|.|.|."}, log: {cells: "r1+|r2+|A+|B+|C+"}, st: {s: "nothing is lost", c: disk}}}
+- {t: "One sync served three commits. [[W4|groups the flush operations for threads that commit concurrently into single calls]] [[R2|allows for batching of writes]]", on: "log"}
+
+@ checkpoints | Checkpoints | Durability and recovery
+sum: **About once a minute, all settled changes are written to the data files in one consistent step.** [[R1|kDefaultSyncDelaySecs = 60.0]] [[R2|will be included in this checkpoint]] [[R2|writes all of the data in a snapshot to the disk]] Until the new one is complete, the previous checkpoint stays valid. [[M1|the previous checkpoint is still valid]]
+src: R1=r:storage/storage_options.h R2=r:storage/wiredtiger M1=m:core/wiredtiger W1=w:arch-checkpoint W2=w:arch-block R3=r:storage M2=m:reference/configuration-options W3=w:durability-checkpoint
+rel: checkpoint-info, journal, block-manager, recovery, xfs-ext4
+par: syncdelay
+# plain
+A checkpoint is a save point for the whole database. [[R2|writes all of the data in a snapshot to the disk]] If the server crashes, it starts again from there. [[W1|known point in time from which WiredTiger can recover]]
+The new save point is built next to the old one. [[W2|written to new locations in the file]] [[M1|the previous checkpoint is still valid]] Only when every file is safely written does WiredTiger go on, [[W1|WiredTiger will wait until that process has completed]] and then it switches over with one atomic update of its metadata. [[M1|metadata table is atomically updated]]
+# ops
+- **How often.** By default 60 seconds [[R1|kDefaultSyncDelaySecs = 60.0]] pass between the end of one checkpoint and the start of the next. [[R1|seconds between triggering the next checkpoint after the completion of the previous]] The setting is `storage.syncPeriodSecs`. [[R3|determined by the 'storage.syncPeriodSecs']] The manual says not to change it on production systems. [[M2|Do not set this value on production systems]]
+- **An idle server skips it.** Nothing changed, nothing to do. [[W1|No modifications to the database have been made]]
+- **A checkpoint is heavy work.** [[W3|the creation of each checkpoint is a relatively heavy-weight operation]] It walks each changed tree and writes its dirty pages. [[W1|all the dirty pages are reconciled]]
+- **Space comes back afterwards.** Pages of the old checkpoint are freed only once the new one is complete. [[M1|frees pages from the old checkpoints]]
+# dev
+- **Stages.** [[W1|broken up into the following stages]] Take locks, [[W1|gather the necessary checkpoint locks]] reduce dirty data through eviction, [[W1|leveraged to reduce the dirty content]] prepare, [[W1|Checkpoint prepare sets up the checkpoint]] write data files, [[W1|all the dirty pages are reconciled]] write the history store, [[W1|checkpointed after the data files intentionally]] flush, [[W1|flushed to disk at this stage]] write the metadata, [[W1|the metadata file is the last file to be checkpointed]] update the turtle file. [[W1|written to the turtle file]]
+- **What is included.** All data up to `stable_timestamp`. [[R2|will be included in this checkpoint]] That moment becomes the recovery timestamp after a restart. [[R2|known as the recovery_timestamp]]
+- **Children first.** Leaf blocks are written before their parents, [[W2|Checkpoints are created in depth first order]] because a parent holds the addresses. [[W2|the parent blocks contain the addresses of the leaf blocks]]
+- **Parallel option.** One thread walks the tree and hands leaf pages to workers. [[W1|handing leaf pages off to a pool of worker threads]] The default is a single thread. [[W1|By default, WiredTiger checkpoints are single-threaded]]
+```flow
+checkpoint
+  lock, let eviction reduce dirty data
+  begin snapshot transaction, collect changed trees
+  for each tree: reconcile dirty pages, leaves first
+  history store: same steps
+  flush all files
+  write WiredTiger.wt, then the turtle file
+```
+# scene
+rows: ["pages", "files", "hs meta", "root"]
+nodes:
+  pages: {t: "Pages in cache", k: strip, cells: "P1|P2*|P3|P4*|P5*"}
+  files: {t: "Data files", k: strip, c: disk, cells: "P1+|P2+|P3+|P4+|P5+|.|.|."}
+  hs: {t: "History store", c: disk}
+  meta: {t: "Metadata", c: disk}
+  root: {t: "Valid recovery point", s: "checkpoint 41", c: disk}
+steps:
+- {t: "Since the last checkpoint, pages 2, 4 and 5 have changed. [[-]]", on: "pages"}
+- {t: "The dirty pages are written to new places. [[W1|all the dirty pages are reconciled]] [[W2|written to new locations in the file]] Clean pages are skipped. [[W1|Clean pages are skipped]]", on: "files", fl: "pages>files", set: {files: {cells: "P1+|P2|P3+|P4|P5|P2*|P4*|P5*"}, pages: {cells: "P1|P2|P3|P4|P5"}}}
+- {t: "The history store comes next, because writing the data files may have added to it. [[W1|checkpointed after the data files intentionally]]", on: "hs", fl: "files>hs"}
+- {t: "Everything is flushed to disk. [[W1|flushed to disk at this stage]] A crash now would still use checkpoint 41. [[M1|recover from the last valid checkpoint]]", on: "files hs root"}
+- {t: "Metadata is written last. [[W1|the metadata file is the last file to be checkpointed]] The switch to checkpoint 42 is atomic. [[M1|metadata table is atomically updated]]", on: "meta root", fl: "meta>root", set: {root: {s: "checkpoint 42"}, files: {cells: "P1+|P2~|P3+|P4~|P5~|P2+|P4+|P5+"}}}
+
+@ checkpoint-info | Where checkpoint information is stored | Durability and recovery
+sum: **Three files lead to a checkpoint: the turtle file points to the metadata file, and that points into every data file.** [[W1|captures the most recent checkpointing information of the metadata table in a separate special turtle file]] [[W1|The latest checkpoint information for each btree in the system is stored in its metadata entry]] There is one turtle file and one metadata file for the whole data directory. [[W1|The main metadata in WiredTiger is stored in the WiredTiger.wt file]]
+src: W1=w:arch-metadata W2=w:arch-block W3=w:arch-checkpoint T1=t:src/meta/meta_turtle.c T2=t:src/include/meta.h T3=t:src/include/os_fstream_inline.h X1=x:man-pages/man2/rename.2 M1=m:core/wiredtiger C1=w:command-line U1=t:src/utilities/util_main.c
+rel: checkpoints, files, recovery, block-manager, fsync
+par:
+# plain
+Think of a library. [[-]] The books are the data files. [[-]] The catalogue tells you on which shelf each book begins. [[-]] And a note at the entrance tells you where today's catalogue is. [[-]]
+**The books: each data file.** The pages of a checkpoint are in the `.wt` file of the collection or index itself. [[W2|written to new locations in the file]] They include the lists that say which parts of the file are in use and which are free. [[W2|an address cookie for the extent list with allocated entries]] [[W2|an address cookie for the extent list with available entries]]
+**The catalogue, `WiredTiger.wt`,** has an entry for each file, [[W3|A new entry into the metadata file is created for every data file checkpointed]] with the address at which the checkpoint of that file begins. [[W1|tracks an encoded address cookie that describes the blocks that make up the checkpoint's data]]
+**The note, `WiredTiger.turtle`,** is needed because the catalogue is a WiredTiger file too and has checkpoints of its own. [[W1|As such, the metadata table has a btree that also needs to be checkpointed]] Its own address is therefore in a small extra file. [[W1|The turtle file itself is metadata for the WiredTiger metadata]] It is not one per collection. [[T2|#define WT_METADATA_TURTLE "WiredTiger.turtle"]]
+# ops
+- **Never delete or edit these two files.** Without `WiredTiger.wt` and `WiredTiger.turtle` WiredTiger does not know where the data begins. [[W1|WiredTiger can read the latest checkpoint information from the file when recovering]] [[W1|tells WiredTiger where to the find root page|The checkpoint information tells WiredTiger where]]
+- **Copy the whole directory, at one moment.** Single `.wt` files are no backup, because their addresses are in the metadata file. [[W1|The latest checkpoint information for each btree in the system is stored in its metadata entry]] See {backup}. [[-]]
+- **You can look at them on a copy.** The turtle file is text, read line by line. [[T1|WT_ERR(__wt_getline(session, fs, key));]] `wt list -c` shows the checkpoints of the files. [[C1|the data source's checkpoints are printed]] It needs the log settings of MongoDB. [[U1|log=(enabled=true,path=journal,compressor=snappy)]] With `-R` it recovers the copy first and changes it, so use one that you can throw away. [[C1|Run recovery if the underlying database is configured to do so]] The commands here were not run for this page. [[-]]
+```sh
+cat /copy/of/data/WiredTiger.turtle
+wt -R -h /copy/of/data -C "log=(enabled=true,path=journal,compressor=snappy)" list -c
+```
+# dev
+- **The checkpoint cookie.** The block manager describes a checkpoint with four addresses and two sizes: [[W2|four address cookies and two additional values]] the root page, [[W2|an address cookie for the root page]] the lists of allocated, available and discarded blocks, [[W2|an address cookie for the extent list with discarded entries]] the size of the file [[W2|the file size for the checkpoint, the first byte position past the end of the checkpoint data]] and the size of the checkpoint. [[W2|the checkpoint size, a byte size of all written checkpoint data]]
+- **What the metadata entry holds.** The key is a name such as `file:…`, [[W1|A metadata key beginning with "file:"]] the value is a text with settings. [[W1|The value corresponding to a given uri key in the metadata table is its associated configuration string]] In it, `checkpoint` holds the cookie, a timestamp and a transaction ID, [[W1|checkpoint: The file's checkpoint entries|The file's checkpoint entries, including their timestamp]] and `checkpoint_lsn` the place in the journal. [[W1|The LSN of the last checkpoint]]
+- **Why this order.** The metadata file is written last, [[W3|the metadata file is the last file to be checkpointed]] so that it describes one consistent state of all files. [[W1|for capturing a consistent state of the btrees]] The turtle file follows, because it needs the new address of the metadata file. [[W1|captures the most recent checkpointing information of the metadata table]]
+- **How the switch is made.** The new content goes to `WiredTiger.turtle.set`, [[T2|#define WT_METADATA_TURTLE_SET "WiredTiger.turtle.set"]] which is synced and then renamed over the old file. [[T1|ret = __wt_sync_and_rename(session, &fs, WT_METADATA_TURTLE_SET, WT_METADATA_TURTLE);]] On Linux the name always leads to a complete file. [[X1|atomically replaced|it will be atomically replaced]] The steps are shown in {fsync|the topic on syncs}. [[-]]
+- **If that fails, WiredTiger stops.** [[T1|An error updating the turtle file means something has gone horribly wrong]]
+- **It also marks a database.** At start-up WiredTiger checks for the turtle file to decide whether to open a database or create one. [[T1|to decide if we're creating the database or re-opening an existing]]
+- **It holds the version too.** At start-up WiredTiger refuses a version that is too old. [[T1|if (__wt_version_lt(version, WT_MIN_STARTUP_VERSION))]]
+# scene
+rows: ["tur", "meta", "a b hs", "ta"]
+nodes:
+  tur: {t: "WiredTiger.turtle", s: "metadata checkpoint at block 90", c: disk}
+  meta: {t: "WiredTiger.wt", k: strip, c: disk, cells: "orders: 12|customers: 40|history: 7"}
+  a: {t: "collection file: orders", s: "root page at block 12", c: disk}
+  b: {t: "collection file: customers", s: "root page at block 40", c: disk}
+  hs: {t: "WiredTigerHS.wt", s: "root page at block 7", c: disk}
+  ta: {t: "WiredTiger.turtle.set", s: "", c: ghost}
+steps:
+- {t: "When the server starts, WiredTiger first reads the turtle file, which says where the last checkpoint of the metadata file is. [[W1|WiredTiger can read the latest checkpoint information from the file when recovering]]", on: "tur meta", fl: "tur>meta"}
+- {t: "The metadata file says where the checkpoint of each data file begins. [[W1|The latest checkpoint information for each btree in the system is stored in its metadata entry]] The file opens at its root page. [[W2|an address cookie for the root page]]", on: "meta a b hs", fl: "meta>a meta>b meta>hs"}
+- {t: "Later a new checkpoint writes orders to new places in the file. [[W2|written to new locations in the file]] In this example its new root is at block 55. [[-]] The old root at block 12 is still there. [[M1|the previous checkpoint is still valid]]", on: "a", set: {a: {s: "roots at block 12 and 55", c: dirty}}}
+- {t: "Then the metadata file gets the new address as the last file in the checkpoint. [[W3|the metadata file is the last file to be checkpointed]] A crash now would still use the old state, because the turtle file has not changed. [[M1|the previous checkpoint is still valid]]", on: "meta", fl: "a>meta", set: {meta: {cells: "orders: 55*|customers: 40|history: 7"}}}
+- {t: "A second turtle file with the new address is written and synced, [[T1|first creating the]] and then renamed over the old one. [[T1|ret = __wt_sync_and_rename(session, &fs, WT_METADATA_TURTLE_SET, WT_METADATA_TURTLE);]]", on: "ta tur", set: {ta: {s: "metadata checkpoint at block 130", c: dirty}}}
+- {t: "From this moment on, the new checkpoint counts for all files at once. [[M1|metadata table is atomically updated]] The old blocks can be reused. [[M1|frees pages from the old checkpoints]]", on: "tur meta a", fl: "tur>meta", set: {ta: {s: "", c: ghost}, tur: {s: "metadata checkpoint at block 130"}, meta: {cells: "orders: 55+|customers: 40|history: 7"}, a: {s: "root page at block 55", c: disk}}}
+
+@ recovery | Startup after a crash | Durability and recovery
+sum: **Load the last checkpoint, restore the oplog from the journal, then replay the oplog.** [[M1|Loads the last stable checkpoint]] [[R1|the journaled oplog recovered could go up to T20]] [[M1|Replays the oplog from the recovery timestamp]] Storage recovers first. [[R1|control is passed to replication recovery]] Then replication brings the data up to date. [[R1|responsible for recovering the oplog]]
+src: M1=m:core/journaling R1=r:storage M2=m:includes/extracts-wired-tiger R2=r:storage/wiredtiger W1=w:arch-logging R3=r:repl/README U1=r:storage/wiredtiger/wiredtiger_util.cpp
+rel: journal, checkpoints, oplog, rollback-to-stable
+par:
+# plain
+By default MongoDB writes a checkpoint every 60 seconds. [[M2|writing the snapshot data to disk at intervals of 60 seconds]] So the checkpoint on disk can be about a minute old. [[-]] What happened since then is recovered with the help of the journal. [[M1|journaling is required to recover information that occurred after]] In a replica set, writes to your own collections are not journaled themselves. [[U1|All replicated collections are not logged.]] The journal mostly holds inserts into the oplog. [[M1|most journal records contain inserts into the oplog collection]]
+So a replica set member recovers in two steps: first it brings back the oplog, [[R1|storage recovery is responsible for recovering the oplog]] then it applies the oplog to the data, [[R1|responsible for recovering the oplog]] starting at the time of the checkpoint. [[R1|starts replaying oplog from the recovery timestamp]] [[R2|that checkpoint's timestamp is known as the recovery_timestamp]]
+# ops
+- **Replica set member.** Load the stable checkpoint, [[M1|Loads the last stable checkpoint]] remove holes from the oplog, [[M1|Truncates the oplog to remove holes]] replay the oplog, [[M1|Replays the oplog from the recovery timestamp]] restore prepared transactions. [[M1|Reconstructs prepared transactions]]
+- **Standalone.** Load the checkpoint [[M1|Loads the last checkpoint.]] and replay the journal. [[M1|Replays the journal entries recorded since]]
+- **Index builds.** Unfinished two-phase builds are restarted or resumed. [[R1|must be restarted, unless we are resuming]] On a standalone, unfinished builds are discarded. [[R1|unfinished index build on standalone will be discarded]]
+- **When files are damaged.** `mongod --repair` saves as much data as possible. [[R2|attempts to recover as much data as possible]] If it changed, or could have changed, any data, the replica set configuration is invalidated. [[R2|Invalidate the replica set configuration if data has been]]
+# dev
+- **Two catalogs are compared.** [[R1|bring MongoDB's catalog in line with the storage engine's]] Tables that MongoDB's catalog does not mention are dropped. [[R1|not "pointed to" by a MongoDB record store]] A collection without its table is a fatal error. [[R1|considered a fatal error]]
+- **`oplogTruncateAfterPoint`** marks the point after which startup recovery cuts off the oplog. [[R2|to truncate all oplog entries after that point]] It tracks holes in the oplog on disk. [[R2|to continually track oplog holes on disk]]
+- **WiredTiger always runs recovery.** [[W1|will always run recovery]] After a clean shutdown it finds that nothing needs to be replayed. [[W1|the log does not need to be replayed]]
+# scene
+rows: ["line", "data", "opl", "st"]
+nodes:
+  line: {t: "Oplog time", k: line, max: 24, m: {checkpoint: 9, crash: 20}}
+  data: {t: "Collections", s: "as of T9", c: disk}
+  opl: {t: "Oplog on disk", k: strip, c: disk, cells: "T9+|T10|T11|…|T19|T20"}
+  st: {t: "State", s: "process stopped", c: ghost}
+steps:
+- {t: "In this example the last checkpoint is from T9, and the journaled oplog reaches up to T20, where the server died. [[R1|storage engine might recover data up to time T9]]", on: "line"}
+- {t: "WiredTiger opens the last checkpoint. [[R1|open the storage engine at the last-made data checkpoint]] Collections are back at T9. [[R1|storage engine might recover data up to time T9]]", on: "data", set: {st: {s: "storage recovery", c: mem}}}
+- {t: "The journal is replayed. [[R2|will replay the write-ahead log (journal) entries]] It brings back the oplog up to T20, while the collections stay at T9. [[U1|All replicated collections are not logged.]] [[R1|storage engine might recover data up to time T9]] The entry T19 is missing, because it was not yet written at the crash. [[R2|parallel writes can be active and therefore oplog holes can exist]] [[R3|gaps in the oplog from entries that are not yet written]]", on: "opl", set: {opl: {cells: "T9+|T10+|T11+|…|T19 ?~|T20+"}}}
+- {t: "The oplog is cut at the hole. [[M1|Truncates the oplog to remove holes]] Everything after that point goes, so T20 goes too. [[R2|to truncate all oplog entries after that point]]", on: "opl", set: {opl: {cells: "T9+|T10+|T11+|…|T19~|T20~"}}}
+- {t: "Replication replays the oplog from T9 up to its new end, T18. [[R1|starts replaying oplog from the recovery timestamp]] The data catches up. [[R3|recovery timestamp through the top of the oplog]]", on: "opl data", fl: "opl>data", set: {data: {s: "as of T18"}, st: {s: "replication recovery"}}}
+- {t: "The node takes up replication again [[M1|Reconstructs prepared transactions]] and fetches the entries it lost from another member. [[R3|by fetching oplog entries from its sync source]] [[R3|missing oplog entries that the secondaries already replicated]]", on: "st", set: {st: {s: "secondary, catching up", c: disk}}}
+
+@ rollback-to-stable | Rollback to stable | Durability and recovery
+sum: **WiredTiger can undo everything after a chosen point.** Only stable changes are kept. [[W1|retains only the modifications]] Older versions come back from the history store. [[W1|otherwise by the latest stable version from the history store]]
+src: W1=w:arch-rts W2=w:arch-timestamp R1=r:repl/README R2=r:storage/wiredtiger R3=r:storage
+rel: timestamps, history-store, repl-rollback, recovery
+# plain
+Changes after the stable point are provisional. [[W2|considered provisional]] To give them up, WiredTiger goes through the tables and removes them. [[W1|scans tables in the database to remove any unstable]] It puts back the latest stable version of a record, [[W1|otherwise by the latest stable version from the history store]] or removes the record if there is none. [[W1|the data store entry is completely removed]]
+This happens when the server starts, when it shuts down, and when the application asks for it. [[W1|triggered on startup, shutdown]] In MongoDB, replication asks for it during a {repl-rollback|rollback}. [[R1|tell the storage engine to recover to the last stable_timestamp]]
+# ops
+- **It needs the database to itself.** [[W1|needs exclusive access to the database]] For a rollback, the server first stops all user operations and all internal threads that could use the storage engine. [[R2|kill all user operations and all internal threads]]
+- **Tables with commit-level durability do not need it.** [[W1|not necessary for tables with commit-level durability]] These are the journaled tables. [[R3|to provide commit-level durability for all operations]] The oplog is one of them. [[R2|The MongoDB change log stored in the oplog collection is journaled]]
+# dev
+- **What is unstable?** An update whose durable timestamp is after stable, or whose transaction was not committed according to the snapshot of the recovery checkpoint. [[W1|considered \a unstable|durable timestamp greater than the stable timestamp]]
+- **In memory.** It walks the update list and aborts every update until it finds a stable one. [[W1|aborts every update until a stable is found]]
+- **On disk.** An unstable value is replaced from the history store if the update list has no stable update. [[W1|find a stable update to replace the unstable on-disk version]] If nothing stable exists there either, the key is removed. [[W1|the on-disk key is removed]]
+- **Pages without unstable data to remove are not loaded.** [[W1|doesn't load pages that don't have unstable updates]] WiredTiger decides this from aggregated times while it walks the tree. [[W1|by comparing the time aggregated values with the stable timestamp]]
+# scene
+rows: ["chain", "disk", "hs", "line"]
+nodes:
+  chain: {t: "Update list", k: strip, cells: ".|U5 @50*|U4 @40*"}
+  disk: {t: "Value on disk", k: strip, c: disk, cells: "U3 @30"}
+  hs: {t: "History store", k: strip, c: disk, cells: "U2 @20+|U1 @10+"}
+  line: {t: "Timestamps", k: line, max: 60, m: {stable: 20}}
+steps:
+- {t: "Stable is 20. [[W1|U2 (20) -> U1 (10)\\n Stable timestamp: 20]] The record has two updates in memory, [[W1|U5(50) -> U4 (40)]] one value on disk [[W1|U3 (30)\\n History store:]] and two old versions in the history store. [[W1|scenario where the history store is not empty]]", on: "line"}
+- {t: "U5 and U4 are newer than 20. [[W1|U5(50) -> U4 (40)]] They are aborted. [[W1|abort the unstable update from the update list]]", on: "chain", set: {chain: {cells: ".|U5 @50~|U4 @40~"}}}
+- {t: "The value on disk is from 30, so it is not stable either. [[W1|U3 (30)\\n History store:]] WiredTiger searches the history store for a stable one. [[W1|find a stable update to replace the unstable on-disk version]]", on: "disk", set: {disk: {cells: "U3 @30~"}}}
+- {t: "U2 is the latest stable version, so it moves from the history store to the update list. [[W1|abort the unstable update from the update list]] [[W1|U2 (20) -> U5 (50) Aborted -> U4 (40) Aborted]]", on: "hs chain", fl: "hs>chain", set: {chain: {cells: "U2 @20^|U5 @50~|U4 @40~"}, hs: {cells: ".|U1 @10+"}}}
+- {t: "When the page is next reconciled, U2 becomes the value on disk. [[W1|most recent stable update after reconciliation]]", on: "disk", fl: "chain>disk", set: {disk: {cells: "U2 @20+"}, chain: {cells: ".|.|."}}}
+
+@ backup | Backup and repair | Durability and recovery
+sum: **A backup is a full copy of the data files at one moment.** [[R1|full copy of the data files at a point-in-time]] Checkpoints make it possible. [[R2|enables us to take backups of the data]] The server can go on reading and writing meanwhile. [[W1|applications may continue to read and write the databases]]
+src: R1=r:storage R2=r:storage/wiredtiger W1=w:backup M1=m:core/backups W2=w:arch-block M2=m:tutorial/backup-with-filesystem-snapshots M3=m:tutorial/recover-data-following-unexpected-shutdown W3=w:arch-logging
+rel: checkpoints, journal, recovery, block-manager
+# plain
+You cannot just copy files that are changing, because copying several files is not one atomic step. [[M1|copying multiple files is not an atomic operation]] A checkpoint is different: it is a read-only, static view of the data. [[R2|read-only, static view of one or more data sources]] Its blocks are not modified once written, [[W2|once a block is written it cannot be modified]] and the copied files can be opened as a database. [[W1|and accessed as a WiredTiger database home]]
+# ops
+- **Filesystem snapshots.** Journaling must be on. [[M1|you must have journaling enabled]] With the journal on the same volume, you can snapshot a running `mongod`. [[M1|you must have journaling enabled]] With separate volumes, lock the database first, so that no writes happen during the backup. [[M2|data files and journal files reside on separate volumes]] [[M2|the database must be locked and all writes]]
+- **Plain file copies need a stop.** Copying with `cp` or `rsync` [[M1|copy the files directly using cp, rsync, or a similar tool]] is not atomic, so writes must stop first. [[M1|copying multiple files is not an atomic operation]]
+- **Sharded clusters.** Stop the balancer, and take a snapshot of every shard and a config server at about the same time. [[M1|you must disable the balancer]]
+- **`mongod --repair` is the last resort.** [[M3|Only use mongod --repair if you have no other options.]] It salvages damaged files, [[R2|which recovers as much data from a WT data file as possible]] rebuilds the indexes of salvaged collections, [[R2|all indexes are rebuilt for that collection|all indexes are rebuilt]] and puts orphaned data in `local.orphan.*`. [[R2|create a new collection with the prefix local.orphan]]
+```sh
+mongodump --oplog --out /backup/dump
+mongod --dbpath /data/db --repair
+```
+# dev
+- **Journal files stay put.** While a backup cursor is open, no journal file is removed. [[W3|Log removal is disabled when a backup cursor is open]] Prepared journal files are not renamed either, because the backup may copy the whole directory. [[W3|Renaming pre-allocated log files would violate that contract.]] [[W3|can, instead, copy the directory contents itself]]
+- **The oplog is held.** A backup pins oplog truncation, so that its view of the oplog stays consistent. [[R2|Backup pins truncation]]
+- **Incremental backups** copy only what changed since the last backup. [[R1|only back up the data that has changed]]
+- **Order of a repair.** Salvage the metadata, [[R2|Attempt to salvage the metadata]] salvage the catalog, [[R2|salvage the _mdb_catalog table, if needed]] recover orphans, [[R2|Recover orphaned collections]] verify the data files, [[R2|Verify collection data files]] validate collections and indexes. [[R2|Validate collection and index consistency]]
+# scene
+rows: ["w", "files", "cur bk"]
+nodes:
+  w: {t: "Writes continue", k: actor}
+  files: {t: "Data file blocks", k: strip, c: disk, cells: "A+|B+|C+|.|."}
+  cur: {t: "Backup cursor", s: "closed", c: ghost}
+  bk: {t: "Backup copy", k: strip, c: disk, cells: ".|.|."}
+steps:
+- {t: "In this example a checkpoint consists of blocks A, B and C. [[W2|a checkpoint corresponds with a set of blocks]]", on: "files"}
+- {t: "A backup cursor opens, and journal files that it may have listed must stay in place while it is open. [[W3|remains in existence for the lifetime of that cursor]]", on: "cur", set: {cur: {s: "open", c: mem}}}
+- {t: "Writes go on, but they go to new blocks. [[W2|written to new locations in the file]] A, B and C stay, because the checkpoint cannot be deleted while the cursor is open. [[W1|checkpoints created prior to the backup cursor cannot be deleted]]", on: "w files", fl: "w>files", set: {files: {cells: "A+|B+|C+|B2*|D*"}}}
+- {t: "The copy can take a long time. [[W1|Since backups can take a long time]] It is still consistent, because the checkpoint is a static view. [[R2|read-only, static view of one or more data sources]]", on: "bk", fl: "files>bk", set: {bk: {cells: "A+|B+|C+"}}}
+- {t: "All files are copied, so the cursor can close. [[W1|cursor must not be closed until all of the files]] Old journal files can be removed again. [[W3|Log removal is disabled when a backup cursor is open]]", on: "cur", set: {cur: {s: "closed", c: ghost}}}

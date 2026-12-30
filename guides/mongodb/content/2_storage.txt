@@ -1,0 +1,224 @@
+@ files | Files in the data directory | Storage
+sum: **Every collection and every index is its own file.** [[R1|idents are implemented as tables]] [[R1|Every record store and index maps to their own ident]] A few more files hold the metadata, the history and the journal. [[W1|a history store file used to track previous versions]] [[M1|creates a subdirectory named journal]]
+src: R1=r:storage W1=w:arch-data-file M1=m:core/journaling R2=r:shard_role/shard_catalog W2=w:arch-block M2=m:core/wiredtiger W3=w:arch-hs W4=w:arch-logging M3=m:reference/program/mongod
+rel: catalog, block-manager, checkpoint-info, journal, history-store
+par: directoryperdb?
+# plain
+If you list the data directory, you will not see your collection names. [[R1|map application-layer names to storage engine idents]] You see names such as `collection-d3575067-….wt`. [[R1|collection-d3575067]] [[R1|idents are implemented as tables]] MongoDB keeps a table that describes each collection and its indexes and records which file belongs to it. [[R2|contains a BSON document that describes the properties of a collection]] [[R1|map application-layer names to storage engine idents]]
+Each `.wt` file holds one B-tree [[W1|a database table is represented by a B-Tree data structure]] cut into blocks. [[W2|any file in the home directory with the .wt suffix]] [[W2|contains a single page of the btree]]
+# ops
+- **`collection-*.wt` and `index-*.wt`.** [[R1|collection idents: collection-|collection-<unique identifier>]] [[R1|index idents: |index-<unique identifier>]] One per collection and one per index. [[R1|collection idents: collection-|collection-<unique identifier>]] [[R1|index idents: |index-<unique identifier>]] Since 8.2 the unique part is a UUID. [[R1|created by generating a new UUID]] Older names have a counter and a random number, [[R1|use a <counter> + <random number> combination]] and both forms stay valid. [[R1|must continue to recognize both formats]]
+- **`WiredTigerHS.wt`.** The {history-store|history store}. [[M2|snapshot history in the WiredTigerHS.wt]] [[W3|uses WiredTigerHS.wt as the filename for the history store table]]
+- **`WiredTiger.wt`.** The metadata file. [[W1|and the metadata file (WiredTiger.wt) are special WiredTiger files]] It records where the root block of each tree is. [[W2|location of the root block is contained in the metadata file]]
+- **`journal/WiredTigerLog.*`.** [[M1|creates a subdirectory named journal]] The {journal|write-ahead log}. [[M1|creates a subdirectory named journal]] [[W4|The actual write-ahead log files are prepended with the string WiredTigerLog]] `WiredTigerPreplog.*` files are prepared in advance. [[W4|ready to use have the prefix WiredTigerPreplog]]
+- **Splitting them up.** `--directoryperdb` gives each database a directory. [[R1|--directoryperdb:]] `--wiredTigerDirectoryForIndexes` puts indexes and collections in separate directories. [[M3|stores indexes and collections in separate subdirectories]] [[R1|--wiredTigerDirectoryForIndexes:]]
+- **Deleting data often does not shrink a file.** [[W2|will not result in the file shrinking]] The file can only be cut off at the end. [[W2|free blocks at the end|only be shrunk when there are available blocks at the end]] See {compaction}. [[-]]
+# dev
+- **Ident.** The unique name of a storage resource. [[R1|unique identifier given to a storage engine resource]] When the server brings its catalog in line at start-up, it drops any ident that no collection or index points to. [[R1|not "pointed to" by a MongoDB record store]] [[R1|bring MongoDB's catalog in line with the storage engine's]]
+- **Two interfaces.** Collections go through `RecordStore`, indexes through `SortedDataInterface`. [[R1|implemented with a RecordStore]]
+# scene
+rows: ["names", "cat", "c1 i1 i2", "hs meta jr"]
+nodes:
+  names: {t: "shop.orders", s: "the name you use", k: actor}
+  cat: {t: "Catalog: name to ident", c: mem}
+  c1: {t: "collection-…wt", s: "documents", c: disk}
+  i1: {t: "index-…wt", s: "_id", c: disk}
+  i2: {t: "index-…wt", s: "customer", c: disk}
+  hs: {t: "WiredTigerHS", s: "old versions", c: disk}
+  meta: {t: "WiredTiger.wt", s: "metadata", c: disk}
+  jr: {t: "journal/", s: "recent oplog entries", c: disk}
+steps:
+- {t: "You ask for shop.orders. [[-]] The catalog maps that name to storage idents. [[R1|map application-layer names to storage engine idents]]", on: "names cat", fl: "names>cat"}
+- {t: "One file holds the documents. [[R1|collection idents: collection-|collection-<unique identifier>]] [[R1|idents are implemented as tables]]", on: "c1", fl: "cat>c1"}
+- {t: "Each index is a separate file. [[R1|index idents: |index-<unique identifier>]] [[R1|idents are implemented as tables]]", on: "i1 i2", fl: "cat>i1 cat>i2"}
+- {t: "One history file serves all collections. [[W3|backed by a single history store table]]", on: "hs"}
+- {t: "The metadata file knows where each tree begins, [[W2|location of the root block is contained in the metadata file]] and the journal mostly holds new oplog entries in a replica set. [[M1|most journal records contain inserts into the oplog]]", on: "meta jr"}
+
+@ btree | The B-tree | Storage
+sum: **Collections and indexes are both B-trees.** [[W1|represents database tables using a B-Tree]] [[R1|Every record store and index maps to their own ident]] Upper pages hold only keys and pointers. [[W1|only store keys and references to other pages]] Leaf pages hold the data. [[W1|only store keys and references to other pages]]
+src: W1=w:arch-btree R1=r:storage W2=w:arch-cache R2=r:storage/wiredtiger/wiredtiger_record_store.cpp M1=m:core/clustered-collections R3=r:storage/key_string M2=m:core/query-optimization R4=r:storage/wiredtiger/wiredtiger_index.cpp T1=t:dist/api_data.py
+rel: page-in-memory, row-column, keystring, block-manager
+par:
+# plain
+A B-tree is a sorted structure [[W1|Records are maintained in sorted order according to their key]] that you search from the top. [[W2|starts from the root page and searches]] Each page leads to the pages below it. [[W1|traversing through the child structures of the root page]] [[W1|only store keys and references to other pages]]
+MongoDB uses one tree for the documents, keyed by an internal number called a **RecordId**. [[R1|unique identifier, assigned by the storage engine]] [[R2|All other collections use an int64_t as their table keys]] {clustered|Clustered collections} use `_id` instead. [[M1|stores the index and the documents together in _id value order]] Every index is another tree, sorted by the indexed value, [[R3|Indexes sort keys based on their BSON sorting order]] and it leads back to the RecordId. [[R1|indexes map to the RecordId]]
+When a page reaches its limit it splits, and the tree grows. [[W1|pages will split once their configured limit is reached]]
+# ops
+- **Most index lookups cost two searches.** One finds the RecordId in the index tree, [[R1|indexes map to the RecordId]] and one finds the document in the collection tree. [[M1|A non-clustered collection stores the _id index separately from the documents]] The manual counts two reads for a query on a normal collection. [[M1|two writes for inserts, updates, and deletes, and two reads for queries]] A {scans|covered query} avoids the second, [[M2|can be satisfied entirely using an index]] and so does a lookup by `_id` in a {clustered|clustered} collection. [[M1|one write for inserts, updates, and deletes, and one read for queries]]
+- **Range truncate.** WiredTiger can mark whole pages as deleted without reading them. [[W1|whole pages are marked as deleted without having to first instantiate]] MongoDB uses ranged truncates internally [[R1|mechanism to support ranged truncates on a collection]] instead of deleting old documents one by one, [[R1|untimestamped truncation of expired data, in lieu of logical document deletions]] for example to trim {oplog}. [[R1|Oplog specific truncate markers]]
+- **Page sizes.** MongoDB sets index pages to at most 16 KB. [[R4|internal_page_max=16k,leaf_page_max=16k]] For collections WiredTiger's default leaf size of 32 KB applies unless it is configured. [[T1|'leaf_page_max', '32KB']] Both limits count bytes before block compression. [[T1|transfer from a storage device. The page maximum is the bytes of uncompressed data,]]
+# dev
+- **Key formats.** A normal collection uses `key_format=q`, [[R2|key_format=q]] a signed 64-bit RecordId. [[R2|All other collections use an int64_t as their table keys]] Clustered collections [[R2|If the RecordId format is a String, assume a byte array key format]] and indexes use `key_format=u`, raw bytes. [[R4|key_format=u]]
+- **Splits.** MongoDB creates collections with `split_pct=90`. [[R2|split_pct=90]] A page that splits becomes smaller pages of 90% of the maximum page size. [[T1|when a Btree page is split, it will be split into smaller pages]] [[T1|the specified percentage of the maximum Btree page size]]
+- **Descent.** `WT_BTREE` holds a `WT_REF` to the root. [[W1|contains a WT_REF that points to the root page]] Inserts and updates go down to the leaf that holds the key. [[W1|traverses down to the leaf pages]]
+# scene
+rows: ["root", "i1 i2", "l1 l2 l3", "doc"]
+nodes:
+  root: {t: "Root", k: strip, cells: "1|500"}
+  i1: {t: "Internal", k: strip, cells: "1|200"}
+  i2: {t: "Internal", k: strip, cells: "500|800"}
+  l1: {t: "Leaf", k: strip, cells: "1|2|…"}
+  l2: {t: "Leaf", k: strip, cells: "200|207"}
+  l3: {t: "Leaf", k: strip, cells: "500|501"}
+  doc: {t: "Document 207", s: "{ _id: …, item: \"pen\" }", c: ghost}
+steps:
+- {t: "We want RecordId 207. [[-]] The search begins at the root. [[W2|starts from the root page and searches]] 207 is below 500, so go left. [[W1|Records are maintained in sorted order according to their key]]", on: "root", fl: "root>i1", set: {root: {cells: "1^|500"}}}
+- {t: "On the internal page, 207 is at or above 200, so take the second pointer. [[W1|Records are maintained in sorted order according to their key]] Internal pages hold no documents. [[W1|only store keys and references to other pages]]", on: "i1", fl: "i1>l2", set: {i1: {cells: "1|200^"}}}
+- {t: "The leaf holds sorted keys and their values. [[W1|only store keys and references to other pages]] A binary search finds 207. [[W2|support binary search to quickly find an entry]]", on: "l2 doc", fl: "l2>doc", set: {l2: {cells: "200|207^"}, doc: {c: mem}}}
+- {t: "New records keep arriving in the leaf until it reaches its limit. [[W1|Pages are populated with records as users insert data]] Then it splits into smaller pages. [[W1|pages will split once their configured limit is reached]]", on: "l3", set: {l3: {cells: "500|501|502*|503*"}}}
+
+@ row-column | Row store and column store | Storage
+sum: **WiredTiger can store tables in two layouts, and MongoDB collections use the row layout.** [[W1|supports both row-stores and column-stores]] [[R1|key_format=q]] A column store needs the key format `r`, [[W2|keys are 64-bit record numbers (key_format type 'r')]] and MongoDB creates collections with `q` or `u`. [[R1|key_format=q]] [[R1|ss << "key_format=u"]] Even time series data is stored as rows: each row is a bucket document whose fields are packed columns. [[R2|the measurements for that field are stored in a BSONColumn]]
+src: W1=w:arch-row-column R1=r:storage/wiredtiger/wiredtiger_record_store.cpp W2=w:file-formats R2=r:timeseries W3=w:arch-data-file T1=t:src/include/column_inline.h W4=w:arch-btree M1=m:core/timeseries-collections T2=t:src/include/btree.h W5=w:arch-cache
+rel: btree, time-series, compression
+# plain
+In a **row store** each entry has its key written next to its value. [[W1|keys are explicitly stored]] [[W3|values are all associated with the key that precedes them]] In a **column store** the key is just the position, so it is not written with each value. [[W1|implied given the row's position]] [[W1|Keys in column-stores are not stored but derived from the row's position]]
+A column store can also squeeze repeats: five equal values become "5 times this". [[W1|run-length encoding is used to replace]]
+The price is a longer way to a record: its position no longer tells you its place on the page. [[W1|makes it impossible to jump to a record]] WiredTiger first searches a list of the runs. [[T1|do a binary search among any repeating records]]
+# ops
+- **You do not choose.** WiredTiger's documentation calls row-store its most commonly used type. [[W4|row-store is most commonly used]] MongoDB sets the key format of its tables itself, after any options from the user. [[R1|No user-specified config can appear below this line]] [[R1|key_format=q]]
+- **Want columnar savings?** Use a {time-series|time series collection}. [[M1|use an underlying columnar storage format]] It has a columnar storage format [[M1|use an underlying columnar storage format]] and uses less disk space than a normal collection. [[M1|reduces the disk usage for time series data and secondary indexes]] MongoDB packs the measurements of each field together inside a bucket document. [[R2|the measurements for that field are stored in a BSONColumn]]
+# dev
+- **The type flag.** `WT_BTREE->type` is `BTREE_ROW` or `BTREE_COL_VAR`, [[T2|BTREE_ROW = 3]] [[T2|BTREE_COL_VAR = 2]] and the shared code branches on it. [[W1|code sprinkled throughout that is conditional]]
+- **Key promotion.** Only the first key of a page is copied to its parent, [[W1|only duplicated if they are the first key on the page]] and that copy can be cut short. [[W1|prefix/suffix compressed to discard unnecessary]]
+# scene
+rows: ["row", "col", "rle", "note"]
+nodes:
+  row: {t: "Row store: key and value", k: strip, cells: "1 hot|2 hot|3 hot|4 cold"}
+  col: {t: "Column store: key is the position", k: strip, cells: "hot|hot|hot|cold"}
+  rle: {t: "Column store on disk", k: strip, c: disk, cells: "3 x hot|1 x cold"}
+  note: {t: "Find record 3", s: "", k: actor}
+steps:
+- {t: "In a row store every entry carries its own key. [[W1|keys are explicitly stored]]", on: "row"}
+- {t: "In a column store the key follows from the position, so only values are kept. [[W1|derived from the row's position]]", on: "col"}
+- {t: "Equal neighbours collapse into a count and a value. [[W1|run-length encoding is used to replace]]", on: "rle", fl: "col>rle"}
+- {t: "Finding record 3: both forms use a binary search. [[W5|support binary search to quickly find an entry]] In the column store it first looks for the run that covers position 3. [[T1|do a binary search among any repeating records]]", on: "note rle", fl: "note>rle", set: {note: {s: "run 3 x hot covers 1 to 3"}}}
+
+@ block-manager | The block manager | Storage
+sum: **WiredTiger never writes over live data.** A changed page goes to a new place in the file, [[W1|is a no-overwrite storage engine]] and the old place is reused later. [[W2|Once the checkpoint referencing the old block is deleted, the old disk block becomes available]]
+src: W1=w:arch-block W2=w:arch-compact W3=w:arch-checkpoint M1=m:faq/storage T1=t:src/block/block_open.c R1=r:storage/wiredtiger/wiredtiger_record_store.cpp R2=r:storage/wiredtiger/wiredtiger_index.cpp T2=t:src/block/block_read.c
+rel: checkpoints, compaction, btree, files
+# plain
+Imagine correcting a book by printing a new page and changing the table of contents, instead of using an eraser. [[-]] WiredTiger never changes a block that it has written. [[W1|once a block is written it cannot be modified]] The reason is a crash: if the power fails during an overwrite, nobody knows what state the block is in. [[W1|if the system were to crash during an overwrite]]
+For each checkpoint of a file, WiredTiger keeps three lists. [[W1|three extent lists that are maintained per checkpoint]] They hold what was newly used, [[W1|The file ranges allocated for a given checkpoint]] what is free, [[W1|unused and available for allocation]] and what was given up. [[W1|The file ranges freed in the current checkpoint]]
+A block becomes free only when no {checkpoints|checkpoint} needs it. [[W3|once the older checkpoint is deleted the page is free to be used]] [[W2|Once the checkpoint referencing the old block is deleted, the old disk block becomes available]]
+# ops
+- **Free space inside files is normal.** `file bytes available for reuse` in `db.collection.stats()` counts the avail list. [[M1|file bytes available for reuse]] [[T1|__wt_atomic_load_uint64_relaxed(&block->live.avail.bytes)]] WiredTiger can use that space again. [[M1|This space can be reused by WiredTiger]] [[W1|unused and available for allocation]]
+- **Checksums are on.** MongoDB creates its tables with `checksum=on`. [[R1|ss << "checksum=on,";]] [[R2|ss << "checksum=on,";]] When WiredTiger reads a block, three checksums have to agree: the one in the block header, the one in the address and one computed from the data that was read. [[W1|compared with the checksum extracted from the address cookie]] [[W1|In both cases the checksum has to match]] [[T2|if (swap.checksum == checksum)]] [[T2|if (__wt_checksum_match(buf->mem, check_size, checksum))]]
+- **Rounding.** Blocks are multiples of the allocation unit, [[W1|A block's size must be a multiple of the underlying file allocation unit]] 4 KB by default. [[W1|allocation_size is set to 4KB by default]]
+# dev
+- **Address cookie.** It has four parts: [[W1|The address cookie is made up of 4 components]] offset, size, [[W1|The size of the block, also divided by the allocation size]] checksum, [[W1|The checksum of the block for validation purposes]] and an object id for tiered storage. [[W1|only relevant to the tiered storage type, the object_id is maintained]] Offsets and sizes are divided by the allocation size. [[W1|this value is divided by the allocation size]] Other parts of the system cannot interpret it. [[W1|address cookie is opaque]]
+- **Placement.** Best fit by default: [[W1|The default behavior is best fit]] an exact match or the next larger hole. [[W1|exact match or the next largest]] Root pages use first fit. [[W1|First fit mode is used for all root pages]]
+- **Lists.** `alloc` and `discard` are skip lists sorted by offset. [[W1|maintained as a skiplist sorted by file offset]] `avail` has an extra one sorted by size. [[W1|extra skiplist sorted by the extent size]]
+- **First block.** The descriptor block [[W1|contains metadata about the file and is referred to as the "descriptor block"]] holds a magic number, the version and a checksum. [[W1|as well as a "magic" number]]
+- **Checkpoint cookie.** Four addresses [[W1|four address cookies and two additional values]] (root, alloc, avail, discard) [[W1|an address cookie for the root page]] [[W1|an address cookie for the extent list with allocated entries]] [[W1|an address cookie for the extent list with available entries]] [[W1|an address cookie for the extent list with discarded entries]] plus the file size [[W1|the file size for the checkpoint, the first byte position past the end]] and the checkpoint size. [[W1|the checkpoint size, a byte size of all written checkpoint data]]
+# scene
+rows: ["file", "ca cb cc", "avail"]
+nodes:
+  file: {t: "Data file blocks", k: strip, c: disk, cells: "I+|J+|K+|.|."}
+  ca: {t: "Checkpoint A", s: "alloc I J K", c: disk}
+  cb: {t: "Checkpoint B", s: "", c: ghost}
+  cc: {t: "Checkpoint C", s: "", c: ghost}
+  avail: {t: "Avail list", s: "empty", c: mem}
+steps:
+- {t: "Checkpoint A allocated blocks I, J and K. [[W1|which contains 3 blocks I, J, K]]", on: "ca file"}
+- {t: "Then the page in J is removed and a new block L is written. [[W1|removed a page which corresponds with block J]] J stays in the file, because checkpoint A still needs it. [[W3|deleted page is available for re-use as it may be referenced by older checkpoints]]", on: "cb file", set: {file: {cells: "I+|J~|K+|L*|."}, cb: {s: "alloc L, discard J", c: disk}}}
+- {t: "Checkpoint C writes block M. [[W1|we complete a 3rd checkpoint C which allocates an additional block M]] With C complete, checkpoint A can be deleted. [[W1|Upon completion of this checkpoint we are able to remove checkpoint A]]", on: "cc ca", set: {file: {cells: "I+|J~|K+|L+|M*"}, cc: {s: "alloc M", c: disk}, ca: {s: "deleted", c: ghost}}}
+- {t: "A's lists merge into B's. [[W1|Upon completion of this checkpoint we are able to remove checkpoint A]] J is now in both alloc and discard, so it goes on the avail list. [[W1|appears in both the alloc list and the discard list]]", on: "cb avail", fl: "cb>avail", set: {cb: {s: "alloc I K L"}, avail: {s: "J"}, file: {cells: "I+|.|K+|L+|M+"}}}
+- {t: "The hole left by J can take the next block that fits. [[W1|considered free space and can be reused]] [[W1|exact match or the next largest]]", on: "avail file", set: {file: {cells: "I+|N*|K+|L+|M+"}, avail: {s: "empty"}}}
+
+@ page-format | What a block looks like on disk | Storage
+sum: **Each block is a page header, a block header and the packed page.** [[W1|consists of a page header, a block header]] Reconciliation turns the page in memory into this form. [[W2|converting it from in-memory format to on-disk format]]
+src: W1=w:arch-block W2=w:arch-cache W3=w:arch-data-file T1=t:src/include/block.h R1=r:storage/wiredtiger/wiredtiger_record_store.cpp T2=t:dist/api_data.py T3=t:src/include/btmem.h W4=w:arch-hs W5=w:arch-btree W6=w:arch-checkpoint
+rel: block-manager, page-in-memory, compression, history-store
+# plain
+Before a page goes to disk it is packed. [[W3|we pack the contents when we want to write a page image]] What is written is a run of cells that hold keys, values or addresses. [[W3|followed by a variable number of cells, which encode keys, values or addresses]] The layout on disk aims for the least space. [[W2|organizes pages in storage to minimize storage space]]
+In front of the data are two short headers. [[W1|consists of a page header, a block header]] The first says, among other things, what kind of page this is. [[W3|the number of cells on the page), data length (the overflow record length), and the page type]] The second carries the checksum. [[W1|The checksum of the block, again used for salvaging]]
+# ops
+- **A checksum error means that the stored block is not what was expected.** [[W1|used when reading blocks to validate their contents]] The usual suspect is a damaged disk, but the check can also find other bugs, such as one page written over another. [[T1|chances of detecting not only disk corruption but other bugs]] The header also keeps the size so that a damaged file can be salvaged. [[W1|used when salvaging data from a corrupt file]]
+- **Limit on value size.** MongoDB creates collection tables with `leaf_value_max=64MB`. [[R1|leaf_value_max=64MB]] That is the largest value that WiredTiger keeps in a leaf page. [[T2|the largest value stored in a leaf node, in bytes. If set, values larger than the]] Larger ones would be stored as overflow items. [[T2|specified size are stored as overflow items (which may require additional I/O to]]
+# dev
+- **Page header, bytes 0 to 27.** `recno` (column store), [[T3|uint64_t recno; /* 00-07: column-store starting recno */]] `write_gen`, [[T3|uint64_t write_gen; /* 08-15: write generation */]] `mem_size`, [[T3|uint32_t mem_size; /* 16-19: in-memory page size */]] `entries`, [[T3|uint32_t entries; /* 20-23: number of cells on page */]] `type`, [[T3|uint8_t type; /* 24: page type */]] `flags`, [[T3|uint8_t flags; /* 25: flags */]] one spare byte, [[T3|uint8_t reserved; /* 26: padding]] `version`. [[T3|uint8_t version; /* 27: version */]]
+- **Block header, bytes 28 to 39.** It follows the page header directly [[T3|block-manager specific information immediately follows the WT_PAGE_HEADER structure]] [[T3|#define WT_PAGE_HEADER_SIZE 28]] and has 12 bytes: [[T1|#define WT_BLOCK_HEADER_SIZE 12]] `disk_size`, [[T1|uint32_t disk_size; /* 00-03: on-disk page size */]] `checksum`, [[T1|uint32_t checksum; /* 04-07: checksum */]] `flags` [[T1|uint8_t flags; /* 08: flags */]] and padding. [[T1|uint8_t unused[3]; /* 09-11: unused padding */]]
+- **Reconciliation picks one version.** The latest committed value goes on the page. [[W4|latest committed update is chosen as the on-disk value]] Older ones that are still needed move to the history store. [[W4|All older updates are added to the history store table assuming they are not yet obsolete]]
+# scene
+rows: ["mem", "hdr:1 bh:1", "data", "sum"]
+nodes:
+  mem: {t: "Page in memory", s: "image + updates", c: dirty}
+  hdr: {t: "Page header", s: "28 bytes", c: ghost}
+  bh: {t: "Block header", s: "size, checksum", c: ghost}
+  data: {t: "Packed cells", k: strip, c: disk, cells: ".|.|.|.|."}
+  sum: {t: "Address cookie", s: "", c: ghost}
+steps:
+- {t: "A dirty page is chosen for writing. [[W2|converting it from in-memory format to on-disk format]]", on: "mem"}
+- {t: "Reconciliation takes the newest committed version of each record [[W4|latest committed update is chosen as the on-disk value]] and packs them in key order. [[W5|Records are maintained in sorted order according to their key]] [[W3|values are all associated with the key that precedes them]]", on: "data", fl: "mem>data", set: {data: {cells: "key|val|key|val|…"}}}
+- {t: "The page header describes the contents: number of entries, page type, size in memory. [[W3|in-memory size, cell count (the number of cells on the page)]]", on: "hdr", set: {hdr: {c: disk}}}
+- {t: "The block header gets the size on disk [[W1|used when salvaging data from a corrupt file]] and a checksum. [[W1|The checksum of the block, again used for salvaging]]", on: "bh", set: {bh: {c: disk}}}
+- {t: "The block is written, and the parent page keeps its address. [[W1|Once a block is written an address cookie is returned]] [[W6|collect the correct on-disk address cookies of its children]]", on: "sum", set: {sum: {s: "offset, size, checksum", c: disk}}}
+
+@ compression | Compression | Storage
+sum: **Collections are compressed by block, indexes by shared prefix.** Snappy is the default. [[M1|block compression with the snappy compression library]] zstd is the default for time series. [[M1|time-series collections is zstd]]
+src: M1=m:core/wiredtiger M2=m:data-modeling/best-practices M3=m:includes/extracts-wired-tiger W1=w:arch-data-file R1=r:storage/wiredtiger/wiredtiger_global_options.idl M4=m:core/journaling W2=w:arch-cache R2=r:storage/wiredtiger/wiredtiger_index.cpp W3=w:tune-page-size-and-comp W4=w:arch-btree W5=w:file-formats
+rel: fs-cache, page-format, time-series, journal
+par: wiredTigerZstdCompressorLevel?
+# plain
+Every document carries its field names. [[M2|MongoDB stores all field names in every document]] Compressing the data block by block can save much of the disk space, [[M3|significant on-disk storage savings]] in exchange for some processor time. [[M1|minimizes storage use at the expense of additional CPU]]
+Neighbouring index entries can share a common start. [[M3|deduplicates common prefixes from indexed fields]] **Prefix compression** stores the shared start once per page. [[M3|deduplicates common prefixes from indexed fields]] [[W1|identical key prefix is stored only once per page]]
+# ops
+- **Choices for collections.** snappy (default), zlib, zstd or none. [[R1|Block compression algorithm for collection data [none¦snappy¦zlib¦zstd]]] [[M1|block compression with the snappy compression library]] Set the default in `storage.wiredTiger.collectionConfig.blockCompressor`, [[M1|To specify an alternate compression algorithm or no compression, use the storage.wiredTiger]] or choose for each collection when you create it. [[M1|configurable on a per-collection and per-index basis]]
+- **The journal is compressed too,** with snappy by default. [[M1|journal is compressed using the snappy]] [[M4|configures WiredTiger to use snappy compression for its journaling data]] Records of 128 bytes or less are not. [[M3|WiredTiger does not compress that record]]
+- **Compression does not make collections smaller in the WiredTiger cache.** A collection page is uncompressed there. [[M3|Collection data in the WiredTiger internal cache is uncompressed]] WiredTiger decompresses the block when it loads the page. [[W2|decrypts and decompresses]]
+```js
+db.createCollection("events", {
+  storageEngine: { wiredTiger: { configString: "block_compressor=zstd" } }
+})
+```
+# dev
+- **Index tables** are created with `prefix_compression=true` unless it is turned off. [[R2|prefix_compression=true]] [[R2|if (wiredTigerGlobalOptions.useIndexPrefixCompression)]]
+- **On the read path** the block is decrypted, then decompressed, [[W2|decrypts and decompresses]] then indexed for search. [[W2|allocates indexing structures to facilitate quick binary search of the keys]]
+# scene
+rows: ["docs", "blk", "keys", "pre"]
+nodes:
+  docs: {t: "Collection page in memory", k: strip, cells: "city:Wien|city:Wien|city:Graz"}
+  blk: {t: "Block on disk (snappy)", k: strip, c: disk, cells: ".|.|."}
+  keys: {t: "Index keys", k: strip, cells: "order-1001|order-1002|order-1003"}
+  pre: {t: "Stored index keys", k: strip, cells: ".|.|."}
+steps:
+- {t: "Documents on a page repeat field names and values. [[M2|MongoDB stores all field names in every document]] In the cache they stay uncompressed. [[M3|Collection data in the WiredTiger internal cache is uncompressed]]", on: "docs"}
+- {t: "On the way to disk, snappy compresses the page as a block. [[M1|block compression with the snappy compression library]] [[W3|then returned as a compressed block of data]]", on: "blk", fl: "docs>blk", set: {blk: {cells: "smaller block|.|."}}}
+- {t: "Index entries are sorted, so neighbours can share their first bytes. [[W4|Records are maintained in sorted order according to their key]] [[M3|deduplicates common prefixes from indexed fields]]", on: "keys"}
+- {t: "The shared start is stored once. [[W1|identical key prefix is stored only once per page]] The saving holds both on disk and in the cache. [[M3|can still take advantage of index prefix compression]] [[W5|reduces the size requirement of both in-memory]]", on: "pre", fl: "keys>pre", set: {pre: {cells: "order-1001|+2|+3"}}}
+
+@ compaction | Compaction | Storage
+sum: **`compact` moves blocks from the end of a file into holes near the start, then cuts off the end.** [[W1|rewriting disk blocks from the end]] It tries, but does not promise, to make the file smaller. [[W1|"best-effort" process]]
+src: W1=w:arch-compact M1=m:faq/storage W2=w:arch-block T1=t:src/block/block_compact.c R1=r:commands/compact.idl M2=m:core/replica-set-sync
+rel: block-manager, checkpoints, files
+# plain
+Deleting a million documents leaves holes in the file. [[M1|maintains lists of empty records in data files as it deletes documents]] New data can fill them, but the file usually keeps its size. [[M1|will not be returned to the operating system]] [[W2|will not result in the file shrinking]]
+A file can only get shorter from its end. [[W2|only be shrunk when there are available blocks]] So compaction takes the last blocks, writes them again into holes near the start, [[W1|reusable blocks at the start of the file]] and then truncates. [[W1|rewriting disk blocks from the end]]
+# ops
+- **When it does nothing.** The file is not larger than 1 MB. [[T1|skipping because the file size must be greater than 1MB]] Or there is not enough to win: it needs 20% of the file free in the first 80%, or 10% free in the first 90%. [[T1|If at least 20% of the total file is available]] [[T1|at least 10% of the total file is available and in the first 90%]] Or less than the target can be won back. [[W1|Less than the configured free_space_target]]
+- **Try before you run.** `dryRun` only gives an estimate, [[R1|Runs only the estimation phase of the compact operation]] and `freeSpaceTargetMB` sets the smallest gain for which compaction starts. [[R1|Minimum amount of space recoverable for compaction to proceed]]
+- **The alternative.** Resync the member from another one. [[M1|This can be achieved by resyncing a replica set member]] An initial sync copies all the data to it. [[M2|Initial sync copies all the data from the]]
+- **Named checkpoints can block it.** They stay until they are removed or replaced, [[W1|usage of named checkpoints may prevent compaction]] and a block becomes free only when the checkpoint that uses it is deleted. [[W1|Once the checkpoint referencing the old block is deleted, the old disk block becomes available]]
+```js
+db.runCommand({ compact: "orders", dryRun: true })   // on a secondary; a primary needs force: true
+db.runCommand({ compact: "orders", freeSpaceTargetMB: 100 })
+```
+# dev
+- **Starts with a checkpoint** [[W1|starts with a system-wide checkpoint]] so that as many blocks as possible are on the free list. [[W1|so that there are as many blocks as possible on the file's]]
+- **Works from the tree, not the file.** It walks internal pages [[W1|walks the internal pages for a given table]] and asks the block manager about each leaf. [[W1|use a block manager API to assess whether it will be beneficial]] A leaf that is not in the cache can be moved without being loaded. [[W1|rewritten without being brought into the cache]] [[W1|If the leaf page is already in the cache, the leaf page is simply marked dirty]]
+- **Two checkpoints per pass.** [[W1|two checkpoints are executed]] Freed blocks are usable only once the metadata points to the new checkpoint. [[W1|only moved to the real available list after the metadata]]
+- **Background compaction** goes through all eligible files, [[W1|runs compaction autonomously]] remembers where it worked, [[W1|keep track of tables where compaction is successful]] and starts the next table only while the cache is below its eviction triggers. [[W1|the thread makes sure that the following conditions are met|the dirty content in the cache]] [[W1|the overall cache content is less than the eviction_trigger threshold]] [[W1|is below the eviction_dirty_trigger threshold]]
+# scene
+rows: ["file", "size", "ck"]
+nodes:
+  file: {t: "Data file", k: strip, c: disk, cells: "A+|.|C+|.|.|F+|G+|H+"}
+  size: {t: "File size", k: gauge, v: 100, m: {}}
+  ck: {t: "Checkpoint", s: "", c: ghost}
+steps:
+- {t: "Deletes have left holes, but H is still at the end, so the file cannot shrink. [[W2|only be shrunk when there are available blocks]]", on: "file"}
+- {t: "Compaction starts with a checkpoint [[W1|starts with a system-wide checkpoint]] to free as many blocks as it can. [[W1|so that there are as many blocks as possible on the file's]]", on: "ck", set: {ck: {s: "done", c: disk}}}
+- {t: "Blocks from the end are rewritten [[W1|reusable blocks at the start of the file]] into the first holes that fit. [[W1|first-fit block selection]]", on: "file", set: {file: {cells: "A+|H*|C+|G*|F*|F~|G~|H~"}}}
+- {t: "Two more checkpoints make the new places official and free the old ones. [[W1|two checkpoints are executed]] [[W1|only moved to the real available list after the metadata]]", on: "ck file", set: {file: {cells: "A+|H+|C+|G+|F+|.|.|."}}}
+- {t: "The end is empty now, so the file is truncated. [[W1|then the file can be truncated]]", on: "size file", set: {size: {v: 63}, file: {cells: "A+|H+|C+|G+|F+"}}}

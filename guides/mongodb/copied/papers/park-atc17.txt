@@ -1,0 +1,13 @@
+iJournaling: Fine-Grained Journaling for Improving the Latency of Fsync System Call
+
+Because a compound transaction includes irrelevant data and metadata, as well as the data and metadata of fsynced file,
+
+latency of an fsync call can be unexpectedly long
+
+The JBD2 thread must wait for the completion of the data block write operations
+
+The fsync operation must wait until the journal commit operation is completed.
+
+In the normal journaling scheme, the tail fsync latency at the 95th percentile is longer than 3.5 seconds.
+
+For example, XFS [28] and ZFS [7] log the file operations rather the modified blocks for a synchronous request.

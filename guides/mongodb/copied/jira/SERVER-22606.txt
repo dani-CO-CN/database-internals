@@ -1,0 +1,5 @@
+Startup warning if ext4 is used with WiredTiger
+
+This is a known-bad configuration
+
+Created: Feb 13 2016. Fix Version/s: 3.3.14

@@ -1,0 +1,595 @@
+@ directory | How Lucene opens its files | Lucene and the file system
+sum: **Lucene never talks to the disk directly. It asks a Directory, and the Directory decides how each file is read.** By default Elasticsearch maps some files into memory and reads the others with ordinary system calls. [[G|own file-system abstraction used to read and write index files]] [[G|that delegates]]
+src: G=g:DistributedArchitectureGuide F=j:index/store/FsDirectoryFactory X=j:index/store/LuceneFilesExtensions S=e:elasticsearch/index-settings/store M=l:store/MMapDirectory N=l:store/NIOFSDirectory D=l:store/FSDirectory U=n:mmap.2
+rel: page-cache, readahead, direct-io, segment-files, os-limits
+par: index.store.type, node.store.allow_mmap, index.store.preload
+# plain
+There are two ways to read a file. With a **read call**, the program asks the operating system to copy some bytes to it. With a **memory map**, the file appears as if it were part of the program's memory. [[N|FileChannel's positional read]] [[S|by mapping a file into memory (mmap)]]
+Memory maps suit files that are read in many small jumps, such as the term dictionary. Read calls suit large files where a map would push more useful data out of memory, such as the stored documents. [[X|Term dictionaries are typically performance-sensitive]] [[F|mmap leads to page cache trashing]]
+Elasticsearch makes this choice for each file from the letters after the dot in its name. [[F|LuceneFilesExtensions.fromExtension(getExtension(name))]]
+# ops
+- **Leave the store type alone.** The default is `hybridfs`, and the documentation recommends sticking to the defaults. [[S|which is currently hybridfs on all supported systems]] [[S|We recommend sticking to the defaults]]
+- **What is mapped in 9.6.0.** Postings (`.doc`), terms (`.tim`, `.tip`), doc values (`.dvd`), norms (`.nvd`), points (`.kdd`, `.kdi`), vectors and their graph (`.vec`, `.vex`), the small copies of vectors (`.veq`, `.veb`), compound files (`.cfs`) and some others. [[X|"Frequencies", false, true]] [[X|"Term Dictionary", false, true]] [[X|"DocValues", false, true]] [[X|"Norms", false, true]] [[X|KDD("kdd", "Points", false, true)]] [[X|"Points Index", false, true]] [[X|VEC("vec", "Vector Data", false, true)]] [[X|VEX("vex", "Vector Index", false, true)]] [[X|"Scalar Quantized Vector Data", false, true]] [[X|"Binarized Vector Data", false, true]] [[X|"Compound Files", false, true]]
+- **What is read with calls.** Stored fields (`.fdt`), positions (`.pos`) and term vectors (`.tvd`). Small segments are an exception: they are packed into one `.cfs` file, and that file is mapped with everything inside it. [[X|"Compound Files", false, true]] [[X|"Field Data", false, false]] [[X|"Positions", false, false]] [[X|"Term Vector Documents", false, false]]
+- **The manual names fewer files.** Its store page lists only the term dictionary, norms and doc values as mapped. The source code of 9.6.0 maps more, and this page follows the code. [[S|Currently only the Lucene term dictionary, norms and doc values files are memory mapped]] [[X|"Frequencies", false, true]]
+- **If you cannot raise the map limit** of the host, set `node.store.allow_mmap: false`. See {os-limits}. [[S|you can not control the ability to create a lot of memory maps]]
+# dev
+- **`HybridDirectory`** extends `NIOFSDirectory` and holds an `MMapDirectory` as its delegate. Only opening a file for reading goes to the delegate. [[F|HybridDirectory extends NIOFSDirectory]] [[F|we only use the mmap to open inputs]]
+- **Positions are left out on purpose.** Queries that need positions already cost more, so decoding is less often the bottleneck. [[X|as queries that leverage positions are more costly]]
+- **Checksums skip the map.** Reading only a file's footer is done without a map, because mapping would be wasteful when preloading is on. [[F|just reading the footer for the checksum]]
+- **Chunks.** On 64-bit JVMs one map covers up to 16 GiB, so a larger file needs several. [[M|16 GiBytes for 64 bit JVMs]]
+- **Parallel reads.** `NIOFSDirectory` uses positional reads, so several threads can read one file without waiting for each other. [[N|allows multiple threads to read from the same file without synchronizing]]
+# scene
+rows: ["q", "h", "mm nio", "tim doc dvd", "fdt pos"]
+nodes:
+  q: {t: "Search thread", k: actor}
+  h: {t: "HybridDirectory", s: "looks at the file extension"}
+  mm: {t: "MMapDirectory", s: "file appears in memory", c: mem}
+  nio: {t: "NIOFSDirectory", s: "read calls", c: idle}
+  tim: {t: ".tim", s: "terms", c: disk}
+  doc: {t: ".doc", s: "postings", c: disk}
+  dvd: {t: ".dvd", s: "values", c: disk}
+  fdt: {t: ".fdt", s: "stored", c: disk}
+  pos: {t: ".pos", s: "positions", c: disk}
+steps:
+- {t: "A search needs a file. Lucene asks its Directory to open an input by name. [[G|open an IndexInput to read a named file]]", on: "q h", fl: "q>h"}
+- {t: "The directory looks up the extension and checks whether this kind of file should be mapped. [[F|extension.shouldMmap() == false]]", on: "h"}
+- {t: "Terms, postings and doc values are small, hot reads. They are mapped. [[X|which provides better performance]]", on: "mm tim doc dvd", fl: "h>mm mm>tim mm>doc mm>dvd"}
+- {t: "Stored fields are large and read at random. Mapping them could push hot pages out of memory, so they are read with calls. [[F|are large and have a random access pattern]] [[F|(e.g. stored fields and term vectors)]]", on: "nio fdt pos", fl: "h>nio nio>fdt nio>pos"}
+
+@ page-cache | The file system cache | Lucene and the file system
+sum: **Most of the memory that makes searches fast does not belong to Elasticsearch.** It belongs to the operating system, which keeps recently used parts of files in RAM. [[Q|relies heavily on the filesystem cache]] [[Q|uses any memory not actively used by applications]]
+src: Q=d:deploy-manage/production-guidance/optimize-performance/search-speed P=e:elasticsearch/index-settings/preloading-data-into-file-system-cache M=l:store/MMapDirectory B=d:deploy-manage/deploy/self-managed/bootstrap-checks W=d:deploy-manage/deploy/self-managed/setup-configuration-memory J=e:elasticsearch/jvm-settings T=k:filesystems/tmpfs N=d:deploy-manage/production-guidance/optimize-performance/approximate-knn-search
+rel: heap, directory, readahead, caches, vectors
+par: index.store.preload, bootstrap.memory_lock
+# plain
+When a program reads a file, the operating system keeps a copy of that part in free memory. The next read of the same part does not touch the disk. This is the **file system cache**. [[Q|can keep hot regions of the index in physical memory]] [[P|relies on the operating system file system cache for caching I/O operations]]
+Elasticsearch leaves about half of the machine's memory free for this. That is not waste. The documentation calls this cache probably the number one performance factor. [[Q|at least half the available memory goes to the filesystem cache]] [[Q|number one performance factor]]
+After a restart of the machine the cache is empty, and searches are slow until the hot parts have been read again. [[Q|the filesystem cache is empty]]
+# ops
+- **Half for the cache.** The automatic heap size follows this rule. Self-managed clusters can give the cache even more. [[Q|automatically sets its Java Virtual Machine (JVM) heap size to follow this best practice]] [[Q|allocate even more memory to the filesystem cache]]
+- **Fewer shards per node** leave a greater share of the cache for each one. [[Q|gives a greater share of the available filesystem cache to each shard]]
+- **Send similar searches to the same copy.** Caches live on one node. A `preference` value per user or session makes repeated searches meet a warm cache. [[Q|all these caches are maintained at the node level]] [[Q|preference value that identifies the current user or session]]
+- **Preload with care.** `index.store.preload` reads chosen files into memory when an index opens. `["nvd", "dvd"]` covers norms and doc values. It hurts when the preloaded files are larger than memory. [[P|will cause norms and doc values to be loaded eagerly]] [[P|can be dangerous on indices that are larger than the size of the main memory]]
+- **Vectors need it most.** An {vectors|HNSW} graph works well only when most vector data is in memory. [[N|only works efficiently when most vector data is held in memory]]
+- **Turn swap off.** Systems tend to swap out program memory to grow the file cache, and that can hit the JVM heap. [[W|eagerly swap out unused application memory]] [[W|preferred option is to completely disable swap]]
+# dev
+- **Off the heap.** Mapped files are held in memory outside the JVM heap. The garbage collector does not manage them. [[B|keeps certain index data off the JVM heap but in memory]]
+- **Preload in Lucene.** `setPreload` takes a predicate on the file name and context. The result is best effort and depends on the operating system. [[M|Configure which files to preload in physical memory]] [[M|behavior is best effort and operating system-dependent]]
+- **Large merges and preload.** A big merge creates a new file. If it is preloaded on open, it can flush out the rest of the cache. [[P|trashed upon reopens after large merges]]
+# scene
+rows: ["ram", "heap pc", "dsk"]
+nodes:
+  ram: {t: "RAM of a 64 GB node", k: gauge, v: 50, tone: mem, m: {31: "heap, up to half", 80: "file system cache"}}
+  heap: {t: "JVM heap", s: "buffers, caches, objects", c: idle}
+  pc: {t: "File system cache", k: strip, cells: ".|.|.|."}
+  dsk: {t: "Segment files", k: strip, c: disk, cells: "a|b|c|d|e|f"}
+steps:
+- {t: "The heap takes at most half of the memory. The rest is left to the operating system. [[Q|at least half the available memory]]", on: "ram heap"}
+- {t: "A search touches parts b and d of a file. They come from disk, and the system keeps them. [[Q|keep hot regions of the index in physical memory]]", on: "dsk pc", fl: "dsk>pc", set: {pc: {cells: "b^|d^|.|."}, dsk: {cells: "a|b^|c|d^|e|f"}}}
+- {t: "The next search that needs b and d is served from memory. No disk read happens. [[P|relies on the operating system file system cache]]", on: "pc", set: {dsk: {cells: "a|b|c|d|e|f"}}}
+- {t: "Preloading asks the system to load whole files when the index opens. [[P|load the content of hot index files into memory upon opening]]", on: "dsk pc", fl: "dsk>pc", set: {pc: {cells: "a^|b|c^|d"}, dsk: {cells: "a^|b|c^|d|e|f"}}}
+- {t: "The machine restarts. The files are safe, but the cache is empty, and the next searches must read from disk. [[Q|the filesystem cache is empty]]", on: "pc", set: {pc: {cells: ".|.|.|."}, dsk: {cells: "a|b|c|d|e|f"}}}
+
+@ readahead | Read-ahead and access hints | Lucene and the file system
+sum: **The operating system guesses what you will read next. For search, that guess is often wrong.** Lucene gives the system hints, and you can limit how much it reads in advance. [[Q|might be a lot of unnecessary read I/O]] [[M|advise how OS kernel should handle paging]]
+src: Q=d:deploy-manage/production-guidance/optimize-performance/search-speed M=l:store/MMapDirectory A=n:madvise.2 R=l:store/ReadAdvice C=l:util/Constants F=j:index/store/FsDirectoryFactory J=j:distribution/src/config/jvm.options
+rel: page-cache, directory, direct-io, merging
+par:
+# plain
+Reading a disk in one long run is cheap, so the system reads a bit more than you asked for. This is **read-ahead**. It helps when you read a file from start to end, as a {merging|merge} does. [[R|read sequentially with very little seeking]] [[M|IOContext.Context.MERGE]]
+A search jumps around. Each jump then loads extra data that nobody needs, and that data pushes useful data out of the {page-cache|file system cache}. [[Q|Search can cause a lot of randomized read I/O]] [[Q|severe page (filesystem) cache thrashing]]
+# ops
+- **Check the value.** `lsblk -o NAME,RA,MOUNTPOINT,TYPE,SIZE` prints read-ahead in KiB. The recommended value is 128 KiB. [[Q|current value in KiB using lsblk]] [[Q|We recommend a value of 128KiB for readahead]]
+- **Who gets it wrong.** Plain devices are usually fine. Software RAID, LVM and dm-crypt can end up with several MiB. [[Q|might end up with a very large readahead value]]
+- **Mind the units.** `blockdev --setra` counts 512-byte sectors, so 128 KiB is `256`. The change is lost at the next reboot. A udev rule keeps it. [[Q|blockdev expects values in 512 byte sectors]] [[Q|with a udev rule to persist across reboots, or via blockdev --setra as a transient setting]]
+- **It affects updates too.** Thrashing slows searches and also updates. [[Q|adversely affecting search (or update) performance]]
+```sh
+lsblk -o NAME,RA,MOUNTPOINT,TYPE,SIZE
+blockdev --setra 256 /dev/nvme0n1   # 128 KiB, until the next reboot
+```
+# dev
+- **Three kinds of advice.** `NORMAL`, `RANDOM` and `SEQUENTIAL`. On Linux and macOS, `MMapDirectory` passes them on through `madvise()`. [[R|random-access fashion]] [[M|will invoke the syscall madvise()]]
+- **What they mean to the kernel.** With `MADV_RANDOM`, read-ahead is less useful than normally. With `MADV_SEQUENTIAL`, pages can be read ahead aggressively and freed soon after. [[A|read ahead may be less useful than normally]] [[A|can be aggressively read ahead]]
+- **The default is `NORMAL`.** The system property `org.apache.lucene.store.defaultReadAdvice` sets it. Elasticsearch sets `normal` on purpose, to allow more read-ahead. Single files can still ask for random access, but packed `.cfs` files are always read as normal. [[C|ReadAdvice#NORMAL by default]] [[J|apply MADV_NORMAL advice to enable more aggressive readahead]] [[M|return Optional.of(ReadAdvice.RANDOM)]] [[F|Searches and merges read the files inside a compound file through the same mapping]] [[F|return Optional.of(ReadAdvice.NORMAL)]]
+- **Merges and flushes** ask for sequential access. For compound files Elasticsearch always uses `NORMAL`, because searches and merges share one map. [[F|ADVISE_BY_CONTEXT.apply(name, context)]] [[M|IOContext.Context#FLUSH, then ReadAdvice#SEQUENTIAL]] [[F|Searches and merges read the files inside a compound file through the same mapping]]
+# scene
+rows: ["s", "f", "pc"]
+nodes:
+  s: {t: "Search", s: "needs blocks 3 and 9", k: actor}
+  f: {t: "File on disk", k: strip, cells: "1|2|3|4|5|6|7|8|9|10|11|12"}
+  pc: {t: "File system cache, 6 pages", k: strip, cells: "h1|h2|h3|h4|.|."}
+steps:
+- {t: "The cache holds four hot pages from earlier searches. A search now needs blocks 3 and 9. [[Q|lot of randomized read I/O]]", on: "s f", fl: "s>f", set: {f: {cells: "1|2|3^|4|5|6|7|8|9^|10|11|12"}}}
+- {t: "With a large read-ahead value, the system also loads the neighbours. [[Q|very large readahead value]]", on: "f pc", fl: "f>pc", set: {f: {cells: "1|2|3^|4*|5*|6|7|8|9^|10*|11*|12"}, pc: {cells: "3^|4*|5*|9^|10*|11*"}}}
+- {t: "Nobody asked for the neighbours, but they have pushed the hot pages out. The next search reads from disk again. [[Q|severe page (filesystem) cache thrashing]]", on: "pc"}
+- {t: "With a modest value, only what is needed comes in, and the hot pages stay. [[Q|We recommend a value of 128KiB]]", on: "f pc", fl: "f>pc", set: {f: {cells: "1|2|3^|4|5|6|7|8|9^|10|11|12"}, pc: {cells: "h1|h2|h3|h4|3^|9^"}}}
+
+@ direct-io | Direct I/O: going around the cache | Lucene and the file system
+sum: **For some vector reads, Elasticsearch can skip the file system cache completely.** Raw vectors are big and rarely reused, so caching them would push out data that searches need. [[V|does not displace what searches keep in memory]] [[V|read the raw vector data directly from disk]]
+src: V=e:elasticsearch/mapping-reference/dense-vector F=j:index/store/FsDirectoryFactory O=n:open.2 B=b:ch-checksumming E=k:admin-guide/ext4 D=l:misc/src/java/org/apache/lucene/misc/store/DirectIODirectory N=d:deploy-manage/production-guidance/optimize-performance/approximate-knn-search
+rel: page-cache, vectors, quantization, file-systems, merging
+par: index.store.type
+# plain
+Normally every read leaves a copy in the {page-cache|file system cache}. **Direct I/O** is a way to say "give me the bytes, and do not keep a copy". [[O|Try to minimize cache effects of the I/O]]
+Vector search with {quantization} works on small, compressed vectors. The full-size vectors are only read to refine the last few candidates. Those reads can go straight to disk. [[N|otherwise kept on disk for optional rescoring]] [[V|will not copy it in memory]]
+# ops
+- **`on_disk_rescore`** (preview since 9.3) reads raw vectors directly from disk when it rescores candidates. It can help when vectors are larger than memory. It works only for quantized HNSW and `bbq_disk`, and only for newly indexed vectors, until you reindex or force-merge. The default is `false`. [[V|Only applicable to quantized HNSW and bbq_disk index types]] [[V|This setting only applies to newly-indexed vectors]] [[V|vector rescoring will read the raw vector data directly from disk]] [[V|vector data is larger than the amount of available RAM]]
+- **`on_disk_merge`** (preview since 9.6) does the same for merges, so that a merge does not push hot data out of the cache. [[V|direct I/O is used where possible while merging]]
+- **The file system must support it.** If it does not, Elasticsearch uses the cache as usual. For a single file it says so only in the debug log. [[F|Could not open %s with direct IO]] [[F|and fallthrough to normal opening below]] [[O|The filesystem does not support the O_DIRECT flag]]
+- **ext4** loses direct I/O support when it is mounted with `data=journal`. [[E|disable delayed allocation and O_DIRECT support]]
+- **Btrfs** can turn direct writes into cached writes. Since kernel 6.14 this happens for files with data checksums, which are the default. Kernel 7.3 changes the method to one that keeps most of the speed. [[B|will force a direct write to fall back to buffered]] [[B|Data and metadata are checksummed by default]] [[B|bouncing the buffer if the inode requires data checksums]]
+# dev
+- **Reads for rescoring** use a buffer of 8,192 bytes, enough for one vector with 1,024 float dimensions that is not aligned to a page. Up to 64 reads are fetched in the background. [[F|guaranteeing a single buffer can load all of an un-page-aligned 1024-dim float vector]] [[F|index.store.fs.directio_async_prefetch_limit]]
+- **Merges** use a second direct directory with a larger buffer and no background fetches. Only `.vec` files are written this way. [[F|with Lucene's merge-sized buffer and no async prefetch]] [[F|Only raw vector data files]]
+- **A probe file decides.** Before the first direct write in a directory, Elasticsearch writes and removes a small probe file, because a failed direct open can leave a file behind. [[F|answered with a probe file of the directory's own]] [[F|direct open can leave the file behind]]
+- **Alignment.** `O_DIRECT` can require aligned buffers and offsets. That is why the block size of the file store is read first. [[O|may impose alignment restrictions]] [[F|requires Files.getFileStore for blockSize]]
+# scene
+rows: ["s", "pc", "veq vec"]
+nodes:
+  s: {t: "Vector search", k: actor}
+  pc: {t: "File system cache", k: strip, cells: "q1|q2|q3|q4"}
+  veq: {t: ".veq", s: "small quantized vectors", c: disk}
+  vec: {t: ".vec", s: "raw vectors, much larger", c: disk}
+steps:
+- {t: "The search walks the quantized vectors. They fit in the cache. [[N|Present only with quantization]]", on: "s pc veq", fl: "veq>pc pc>s", set: {pc: {cells: "q1^|q2^|q3|q4"}}}
+- {t: "The best candidates are checked against their raw vectors. Through the cache, those raw vectors take the place of the quantized ones. [[V|does not displace what searches keep in memory]]", on: "pc vec", fl: "vec>pc", set: {pc: {cells: "v7*|v9*|q3|q4"}}}
+- {t: "With direct I/O the raw vectors go straight to the search. The cache keeps what it had. [[V|will not copy it in memory]] [[O|minimize cache effects]]", on: "s vec", fl: "vec>s", set: {pc: {cells: "q1|q2|q3|q4"}}}
+
+@ write-once | Write once, then publish | Lucene and the file system
+sum: **Lucene never changes a file after it has written it.** It writes new files, forces them to disk, and then commits them with one atomic rename. [[H|files are write once]] [[W|syncs all referenced index files, such that a reader will see the changes and the index updates will survive an OS or machine crash or power loss]] [[L|File names are never re-used]] [[S|dir.rename(src, dest)]]
+src: H=l:misc/src/java/org/apache/lucene/misc/store/HardlinkCopyDirectoryWrapper L=l:codecs/lucene104/package-info S=l:index/SegmentInfos W=l:index/IndexWriter D=l:store/FSDirectory R=n:rename.2 Y=n:fsync.2 E=k:admin-guide/ext4 U=l:util/IOUtils P=e:elasticsearch/configuration-reference/path N=d:manage-data/data-store/near-real-time-search
+rel: segments, fsync, flush, merging, file-systems
+par:
+# plain
+Changing a file in place is risky. If the power fails halfway, you have half old and half new data. Lucene avoids this. Every change creates **new files with new names**. [[L|given a never before used filename]]
+A small file called `segments_N` lists which files belong to the index. To commit a change, Lucene writes a new list with the next number. A crash before that moment leaves the old list, and the old index, intact. [[S|This file lists each segment by name]] [[S|the one with the largest generation is the active one]]
+A search does not have to wait for this. After a {refresh}, it can see new segments that are not committed yet. The commit is about surviving a crash. [[N|visible to search without performing a full commit]]
+So the files are written once and never patched. {file-systems} explains why that matters. [[H|files are write once and should not be modified after they have been written]]
+# ops
+- **Space.** Old files stay until no reader and no saved commit needs them, so a change can need extra disk space for a while. See {merging}. [[S|temporarily cannot be deleted]]
+- **Do not touch the directory.** Changing files by hand can break an index or lose data without a message. There is no supported way to restore a copy of the directory either. Use {snapshots} for backups. [[P|Don’t modify anything within the data directory]] [[P|may appear to work correctly having silently lost some of your data]] [[P|there is no supported way to restore such a backup]]
+- **Windows is different.** An open file cannot be deleted there. Lucene remembers such files and tries again later. [[D|failed because we are on Windows and the files were still held open]]
+# dev
+- **Create, never overwrite.** Outputs are opened with `CREATE_NEW`, which fails when the file exists. [[D|StandardOpenOption.CREATE_NEW]]
+- **The commit protocol.** Write the segment files. Call `sync` on them. Write and sync `pending_segments_N`. Rename it to `segments_N`. Sync the directory. [[W|directory.sync(filesToSync)]] [[S|fileNameFromGeneration(IndexFileNames.PENDING_SEGMENTS]] [[S|directory.sync(Collections.singleton(segmentFileName))]] [[S|dir.rename(src, dest)]] [[S|dir.syncMetaData()]]
+- **Why the rename is safe.** `rename()` replaces the name in one step, so no other process finds it missing. Java is asked for `ATOMIC_MOVE`. [[R|it will be atomically replaced]] [[D|StandardCopyOption.ATOMIC_MOVE]]
+- **Why the directory is synced.** `fsync()` on a file does not promise that its directory entry is on disk. That needs an `fsync()` on the directory too. [[Y|does not necessarily ensure that the entry in the directory]] [[Y|explicit fsync() on a file descriptor for the directory is also needed]]
+- **If the last sync fails,** Lucene removes the renamed file and rolls back. [[S|at this point we already created the file but missed to sync directory]]
+# scene
+rows: ["w", "old new", "pend", "seg"]
+nodes:
+  w: {t: "IndexWriter.commit()", k: actor}
+  old: {t: "_0.*, _1.*", s: "existing segment files", c: disk}
+  new: {t: "_2.*", s: "new segment files", c: ghost}
+  pend: {t: "pending_segments_6", s: "list: _0 _1 _2", c: ghost}
+  seg: {t: "segments_5", s: "list: _0 _1", c: disk}
+steps:
+- {t: "The index consists of the files that segments_5 lists. [[S|stored in the segment info file, segments_N]]", on: "seg old"}
+- {t: "New documents go to new files. Nothing existing is changed. [[L|never before used filename]]", on: "w new", fl: "w>new", set: {new: {c: dirty, s: "written, maybe only in memory"}}}
+- {t: "Lucene forces the new files to disk. [[W|directory.sync(filesToSync)]]", on: "new", set: {new: {c: disk, s: "synced"}}}
+- {t: "It writes the new list under a temporary name and syncs it too. A crash now still leaves segments_5 as the valid list. [[S|fileNameFromGeneration(IndexFileNames.PENDING_SEGMENTS, \"\", nextGeneration)]] [[S|directory.sync(Collections.singleton(segmentFileName))]]", on: "pend", fl: "w>pend", set: {pend: {c: disk}}}
+- {t: "One atomic rename makes it the valid list, and a sync of the directory makes the new name durable. The index now has three segments. [[S|dir.rename(src, dest)]] [[S|dir.syncMetaData()]]", on: "pend seg", fl: "pend>seg", set: {pend: {c: ghost, s: "renamed"}, seg: {t: "segments_6", s: "list: _0 _1 _2"}}}
+
+@ fsync | What fsync promises | Lucene and the file system
+sum: **A write is not on disk until `fsync` returns.** Elasticsearch relies on this call before it acknowledges a write, so storage that lies about it can lose data. [[Y|so that all changed information can be retrieved even if the system crashes]] [[T|only report success of an index, delete, update, or bulk request to the client after the translog has been successfully fsynced]]
+src: Y=n:fsync.2 T=e:elasticsearch/index-settings/translog W=j:index/translog/TranslogWriter C=j:index/translog/Translog E=k:admin-guide/ext4 U=l:util/IOUtils H=j:monitor/fs/FsHealthService G=g:DistributedArchitectureGuide I=l:index/IndexWriter R=d:troubleshoot/elasticsearch/corruption-troubleshooting K=j:cluster/coordination/FollowersChecker
+rel: translog, write-once, flush, file-systems, remote-storage, fault-detection
+par: index.translog.durability, index.translog.sync_interval, monitor.fs.health.enabled, monitor.fs.health.refresh_interval
+# plain
+When a program writes a file, the data first lands in memory. The operating system moves it to disk later. If the power fails in between, the data is gone. [[Y|modified buffer cache pages]] [[T|only persisted to disk when the translog is fsynced and committed]]
+`fsync` means: wait until this file is really on the device, even through the device's own cache. It is slow, and it is the only promise that counts. [[Y|writing through or flushing a disk cache if present]] [[Y|blocks until the device reports that the transfer has completed]]
+Elasticsearch makes this cheaper by letting many operations share one `fsync`. [[G|amortize the cost of the translog's fsync() operations across all writes]]
+# ops
+- **Default: safe.** `index.translog.durability: request` syncs before each response. After a hardware failure, all acknowledged writes are on disk. [[T|(default) fsync and commit after every request]] [[T|all acknowledged writes will already have been committed to disk]]
+- **Faster, less safe.** `async` syncs every `sync_interval`. A crash loses acknowledged writes since the last sync. [[T|fsync and commit in the background every sync_interval]] [[T|all acknowledged writes since the last automatic commit will be discarded]]
+- **Storage can lie.** Elastic names an `fsync()` that reports success too early as a known cause of broken indices. Test that writes survive a power cut. [[R|configuring fsync() to report success before all durable writes have completed]] [[R|Verify that durable writes persist across power outages]]
+- **Keep write barriers on.** On ext4 they are on by default and make volatile disk caches safe. The kernel documentation allows turning them off only for disks with battery backup. [[E|ext4 enables write barriers by default]] [[E|making volatile disk write caches safe to use]] [[E|If your disks are battery-backed]]
+- **Watch for a broken disk.** Each node writes, syncs and deletes a small test file every 120 seconds. If that fails with an error, the path is marked unhealthy, and an unhealthy node is removed from the cluster. A slow disk only gets a warning in the log. [[H|attempts to create a temp file to see if the filesystem is writable]] [[H|TimeValue.timeValueSeconds(120)]] [[H|currentUnhealthyPaths.add(path)]] [[H|which is above the warn threshold of]] [[K|"handleFollowerCheck: node is unhealthy ["]] [[K|reason = "health check failed"]]
+# dev
+- **Two flavours.** The translog calls `force(false)`, which leaves out metadata that is not needed to read the data back. Lucene's commits call `force(true)`. [[W|channel.force(false)]] [[U|file.force(true)]] [[Y|does not flush modified metadata unless that metadata is needed]]
+- **After a failed sync there is no retry.** The translog closes itself with a "tragic event". [[W|closeWithTragicEvent(ex)]]
+- **`IndexWriter` does the same** when disaster strikes: it closes, as a defence against damaged internal state. [[I|disaster strikes during a checkpoint then IndexWriter will close itself]]
+- **Writes continue during a sync.** The `fsync` runs outside the main lock, so other operations can fill the buffer meanwhile. [[W|now do the actual fsync outside of the synchronized block]]
+- **The checkpoint file** `translog.ckp` is meant to fit in one disk block, so that writing it is atomic. [[C|designed to fit in a single disk block]]
+# scene
+rows: ["app", "mem", "dc", "dev"]
+nodes:
+  app: {t: "Elasticsearch", s: "appends operations 1 to 3", k: actor}
+  mem: {t: "File system cache", k: strip, cells: ".|.|."}
+  dc: {t: "Disk's own cache", k: strip, cells: ".|.|."}
+  dev: {t: "Durable storage", k: strip, cells: ".|.|."}
+steps:
+- {t: "Three operations are written. So far they exist only in the memory of the operating system. [[Y|modified buffer cache pages]]", on: "app mem", fl: "app>mem", set: {mem: {cells: "1*|2*|3*"}}}
+- {t: "A power cut now would lose all three, so none of them is acknowledged yet. [[T|any data written since the previous translog commit will be lost]]", on: "mem"}
+- {t: "fsync pushes the data to the device and also flushes the device's cache. [[Y|writing through or flushing a disk cache]]", on: "mem dc dev", fl: "mem>dc dc>dev", set: {mem: {cells: "1|2|3"}, dc: {cells: "1*|2*|3*"}}}
+- {t: "The call returns when the device reports success. One sync covers all three operations. [[Y|blocks until the device reports]] [[G|amortize the cost]]", on: "dev", set: {dc: {cells: ".|.|."}, dev: {cells: "1+|2+|3+"}}}
+- {t: "Now Elasticsearch can acknowledge the requests. [[T|only report success of an index, delete, update, or bulk request]]", on: "app dev"}
+
+@ file-systems | ext4, XFS, Btrfs and ZFS compared | Lucene and the file system
+sum: **Elasticsearch asks for a file system that behaves like a local disk. It does not name a favourite.** What differs is how each one handles write-once files, caching, checksums and quotas. [[P|requires the filesystem to act as if it were backed by a local disk]] [[H|files are write once]]
+src: Y=e:elasticsearch/index-settings/translog U=j:index/engine/InternalEngine I=e:elasticsearch/index-settings/merge P=e:elasticsearch/configuration-reference/node-settings H=l:misc/src/java/org/apache/lucene/misc/store/HardlinkCopyDirectoryWrapper E=k:admin-guide/ext4 J=k:filesystems/ext4/journal A=k:filesystems/ext4/allocators X=k:admin-guide/xfs Q=d:deploy-manage/deploy/cloud-enterprise/ece-software-prereq B=b:Defragmentation M=b:ch-mount-options C=b:ch-checksumming Z=z:Performance~and~Tuning/Workload~Tuning W=z:Basic~Concepts/Copy-on-write K=z:Basic~Concepts/Pool~Structure/Caching D=d:deploy-manage/deploy/self-managed/install-elasticsearch-docker-prod O=k:filesystems/overlayfs R=l:codecs/lucene90/Lucene90StoredFieldsFormat S=d:deploy-manage/production-guidance/optimize-performance/search-speed L=l:codecs/CodecUtil T=d:troubleshoot/elasticsearch/corruption-troubleshooting F=e:elasticsearch/configuration-reference/path N=k:filesystems/ext4/inode_table d=k:filesystems/xfs/xfs-delayed-logging-design k=b:mkfs.btrfs c=z:Basic~Concepts/Operations/Scrub~and~Resilver V=o:module/os/linux/zfs/zfs_vnops_os.c G=j:index/store/LuceneFilesExtensions f=l:index/IndexFileDeleter g=c:fs/jbd2/transaction.c
+rel: fs-ext4, fs-xfs, fs-zfs, fs-btrfs, write-once, remote-storage
+par: path.data
+# plain
+**Elasticsearch gives a file system four jobs.** It adds each write to a log and by default calls for a sync before it answers. It writes large new files when segments are created and merged. It reads small pieces from many files, for many of them through memory mapping. And it deletes whole files. The four file systems below do these jobs in different ways. [[Y|after the translog has been successfully fsynced]] [[I|Smaller segments are periodically merged into larger segments]] [[G|so we use mmap, which provides better performance]] [[f|the refcount for that file becomes zero, and the file is deleted]]
+A file system decides where the bytes of a file go and what survives a crash. **ext4** and **XFS** write a short note about each structural change to a journal first. **Btrfs** and **ZFS** never overwrite: they write a new copy elsewhere and then switch over. [[J|employs a journal to protect the filesystem against metadata inconsistencies]] [[X|log section]] [[B|stems from the COW design that BTRFS is built on]] [[W|a block that is in use is never overwritten]]
+The big weakness of the second group is files that are changed in the middle, because those become scattered. Lucene never does that. Its files are written once, so this problem mostly does not arise for segment files. [[B|caused by rewrites of the same file data in-place]] [[W|written sequentially and then modified randomly does not stay sequential]] [[H|write once and should not be modified after]]
+The bigger question for you is usually memory and support, not raw speed. The documentation asks you to test your own system with a realistic workload. [[S|benchmark your system with a realistic workload]]
+# ops
+- **Prefer a file system with a long record.** Elastic lists bugs "especially in newer and nonstandard filesystems" as a known cause of file corruption, and suggests a different file system as one of the tests. [[T|especially in newer and nonstandard filesystems]] [[T|Try a different filesystem or a different kernel]]
+- **ext4** has one journal for all files, so the sync of one file can wait for a package with notes about others too. The number of files is limited when you format. Details: {fs-ext4}. [[J|employs a journal to protect the filesystem against metadata inconsistencies]] [[E|logically groups metadata information related to data changes with the data blocks into a single unit called a transaction]] [[N|Inode tables are statically allocated at mkfs time]]
+- **XFS** collects its notes in memory and writes them in batches. Its regions let several threads write side by side. While the log is written, new changes can start, as on ext4. It also offers project quotas. Elastic Cloud Enterprise requires XFS when you want disk quotas for data directories. Details: {fs-xfs}. [[X|It is completely multi-threaded]] [[d|effectively allows new transactions to be issued]] [[g|new transaction can thus be started]] [[X|Project disk quota accounting enabled]] [[Q|XFS is required if you want to use disk space quotas]]
+- **Btrfs** adds a checksum to all data by default. It is weak when files are changed in the middle, which Lucene does not do. Its RAID 5 and 6 are not meant for production. Details: {fs-btrfs}. [[C|Data and metadata are checksummed by default]] [[B|The fragmentation is caused by rewrites of the same file data in-place]] [[k|RAID5/6 has known problems and should not be used in production]]
+- **ZFS** has checksums and can repair data from a second copy. It keeps its own cache in memory beside that of Linux, so plan memory for both, and keep more than 10% of the disk free. Details: {fs-zfs}. [[c|Every read verifies the block's checksum]] [[K|one read cache in RAM (the ARC)]] [[V|we must keep the I/O data synchronized between the DMU cache and the memory mapped pages]] [[Z|Keep pool free space above 10%]]
+- **File system snapshots are not a backup.** Btrfs and ZFS can take snapshots, but Elasticsearch has no supported way to restore its data directory from one. Use {snapshots|Elasticsearch snapshots}. [[F|Don’t attempt to take filesystem backups of the data directory; there is no supported way to restore such a backup]]
+- **Containers.** Do not keep data on the container's own layered file system. Use a volume, because the storage driver is not ideal for fast I/O. [[D|the Docker storage driver is not ideal for fast I/O]]
+- **Access times.** Btrfs and ZFS both document that recording access times costs I/O. `noatime` avoids it. [[M|specifying noatime significantly improves performance]] [[Z|minimize IOs used to update access time stamps]]
+# dev
+- **Two sets of checksums.** Lucene writes its own checksum into the footer of its files, on every file system. Btrfs and ZFS add theirs below that. See {corruption}. [[L|Writes a codec footer, which records both a checksum]] [[C|calculated before writing and verified after reading]] [[W|Corruption is detectable and often repairable]]
+# scene
+rows: ["w", "ext zfs", "e1 z1"]
+nodes:
+  w: {t: "Change block C of a file", k: actor}
+  ext: {t: "Update in place", s: "ext4, XFS"}
+  zfs: {t: "Copy on write", s: "Btrfs, ZFS"}
+  e1: {t: "Disk", k: strip, cells: "A|B|C|D|.|."}
+  z1: {t: "Disk", k: strip, cells: "A|B|C|D|.|."}
+steps:
+- {t: "A program changes one block in the middle of a file. An in-place file system overwrites it. By default its journal protects the structure, not the content. [[J|only writes filesystem metadata through the journal]]", on: "w ext e1", fl: "w>ext ext>e1", set: {e1: {cells: "A|B|C2*|D|.|."}}}
+- {t: "A copy-on-write file system writes the new block elsewhere. The old one stays valid until the switch, but the file is now in pieces. [[W|a block that is in use is never overwritten]] [[B|may lie on a distant location]]", on: "w zfs z1", fl: "w>zfs zfs>z1", set: {z1: {cells: "A|B|C~|D|C2*|."}}}
+- {t: "Lucene never makes such a change. It writes a whole new file from start to end. [[H|files are write once]]", on: "w", set: {w: {t: "Write a new Lucene file"}, e1: {cells: "A|B|C|D|N1*|N2*"}, z1: {cells: "A|B|C|D|N1*|N2*"}}}
+- {t: "For a new file, both kinds put new blocks in free space. Nothing is scattered by patching. [[A|written out in a single multi-block extent]] [[B|rewrites of the same file data in-place]]", on: "e1 z1", set: {e1: {cells: "A|B|C|D|N1+|N2+"}, z1: {cells: "A|B|C|D|N1+|N2+"}}}
+
+@ fs-ext4 | How ext4 works | Lucene and the file system
+sum: **ext4 has one journal for all files, and a sync of a growing file waits for that journal.** Your data is safe there. What you can notice is the waiting. [[J|employs a journal to protect the filesystem against metadata inconsistencies]] [[F|What we do is just kick off a commit and wait on it]]
+src: J=k:filesystems/ext4/journal A=k:filesystems/ext4/allocators E=k:admin-guide/ext4 I=k:filesystems/ext4/inode_table K=k:filesystems/ext4/checksums F=c:fs/ext4/fsync.c N=c:fs/ext4/inode.c H=c:fs/ext4/ext4.h S=c:fs/ext4/super.c C=c:fs/jbd2/commit.c W=j:index/translog/TranslogWriter P=j:index/translog/Checkpoint T=e:elasticsearch/index-settings/translog L=l:codecs/CodecUtil M=l:misc/src/java/org/apache/lucene/misc/store/HardlinkCopyDirectoryWrapper Q=d:deploy-manage/production-guidance/optimize-performance/indexing-speed B=c:fs/jbd2/transaction.c U=t:misc/tune2fs.8.in w=l:index/IndexWriter s=l:index/SegmentInfos g=g:DistributedArchitectureGuide a=j:action/support/replication/TransportWriteAction
+rel: file-systems, fs-xfs, fsync, translog, write-once, corruption
+par: path.data, index.translog.durability
+# plain
+**Where the data goes.** ext4 cuts the disk into groups of 128 MB and tries to keep each file together. It chooses the exact place late, when the data really has to go to the disk. By then it knows more about the file and can choose better. This suits Lucene, which writes a whole file and never patches it. [[A|the disk volume is cut up into 128MB block groups]] [[A|the filesystem defers deciding the exact placement on the disk until all the dirty buffers are being written out to disk]] [[A|the hope is that the filesystem can make better location decisions]] [[M|files are write once]]
+**How it survives a power cut.** When a file grows, ext4 also has to change its own notes about the file. If the power fails halfway, these notes could be wrong. So ext4 first writes such changes into a journal, and copies them to their real place later. After a crash it reads the journal again. [[J|the filesystem does not become stuck midway through a metadata update]] [[J|the journal code writes the transactions to their final locations on disk]] [[J|the journal can be replayed all the way to the latest commit record]]
+**What happens when you index a document.** Elasticsearch adds it to the {translog|transaction log} and calls for a sync before it answers. The log file has grown, so ext4 must also make its notes about the file safe. For that it sends off the current package of changes, called a transaction, and waits until it is on the disk. [[T|only report success of an index, delete, update, or bulk request to the client after the translog has been successfully fsynced]] [[N|if (READ_ONCE(ei->i_disksize) != ext4_isize(inode->i_sb, raw_inode))]] [[F|What we do is just kick off a commit and wait on it]]
+**Why other files matter.** Think of a delivery van that takes everything that stands on the ramp. The package holds the notes about changes in all files on this file system, also those of a {merging|merge} on another shard. Your small sync sends them along. It usually does not have to wait for all the contents that the merge writes. [[E|logically groups metadata information related to data changes with the data blocks into a single unit called a transaction]] [[C|Now start flushing things to disk, in the order they appear on the transaction lists]] [[C|Wait for data submitted for writeout]] [[N|!(map->m_flags & EXT4_MAP_UNWRITTEN)]]
+# ops
+- **What Elasticsearch notices.** A write is confirmed only after a sync, and on ext4 that sync usually waits for the journal. Several writes can share one sync. A bulk request asks for a sync once per shard, not once per document, so send documents in bulk. This is the way ext4 is built, not a measured problem: this page found no comparison of file systems by Elastic. [[F|What we do is just kick off a commit and wait on it]] [[g|multiple writes to the translog before the next fsync()]] [[g|put the last written translog Location of the bulk request into a AsyncIOProcessor]] [[Q|Bulk requests will yield much better performance than single-document index requests]]
+- **A file system of its own can help.** The journal is normally a hidden file inside each ext4 file system. Programs on another file system then use another journal, so their changes do not travel with yours. This follows from the design. It is not advice from Elastic, and both file systems may still share one disk. [[J|The journal itself is normal (but hidden) file within the filesystem]]
+- **Keep `data=ordered`.** It is the default. File contents go to the disk before the notes that point to them. `data=journal` writes all new data twice and switches off delayed allocation and direct I/O. See {direct-io}. [[E|All data are forced directly out to the main file system prior to its metadata being committed to the journal]] [[E|All new data is written to the journal first, and then to its final location]] [[E|Enabling this mode will disable delayed allocation and O_DIRECT support]]
+- **Keep write barriers on.** They make the order of the journal safe even if the disk has a volatile cache. [[E|Write barriers enforce proper on-disk ordering of journal commits]]
+- **`commit=5` is not your limit for lost data.** ext4 commits at least every 5 seconds without being asked. What Elasticsearch can lose depends on `index.translog.durability`, because the translog asks for its own syncs. [[E|you will lose as much as the latest 5 seconds of metadata changes]] [[T|all acknowledged writes since the last automatic commit will be discarded]]
+- **The largest number of files is fixed when you format.** Each file needs an entry in a table, and `mkfs` decides how long that table is. Many small shards mean many files. Check it with `df -i`. [[I|Inode tables are statically allocated at mkfs time]] [[I|the superblock records the number of inodes per group]]
+- **No checksums for your data.** ext4 has checksums for its own structures only. Whether the content of an index file is still correct is checked by Lucene alone. See {corruption}. [[K|metadata checksums were added to all major ext4 and jbd2 data structures]] [[L|Writes a codec footer, which records both a checksum]]
+```sh
+findmnt -T /var/lib/elasticsearch -o SOURCE,FSTYPE,OPTIONS
+df -i /var/lib/elasticsearch
+```
+# dev
+- **A sync, step by step.** First, `ext4_sync_file` writes the changed pages of this file and waits. Then it looks up the last transaction that this file needs. Then it commits up to that transaction and waits again. If needed, it finally flushes the cache of the disk. [[F|ret = file_write_and_wait_range(file, start, end)]] [[F|tid_t commit_tid = datasync ? ei->i_datasync_tid : ei->i_sync_tid]] [[F|return ext4_fc_commit(journal, commit_tid)]] [[F|err = blkdev_issue_flush(inode->i_sb->s_bdev)]]
+- **Two syncs per translog sync.** The log file grows, so its new size has to be committed. The checkpoint file `translog.ckp` keeps its size, and Elasticsearch leaves out the metadata for both with `force(false)`. ext4 keeps a separate number for this lighter kind of sync. [[W|channel.force(false)]] [[P|no need to force metadata, file size stays the same]] [[H|Transactions that contain inode's metadata needed to complete]]
+- **How a commit runs.** The transaction is locked, and changes that are under way may finish. Then file data goes out, then the notes go to the journal, and a commit record closes it. Without that record, the transaction is ignored after a crash. While this one is written, a new transaction can already start. [[C|journal->j_running_transaction = NULL]] [[B|Wait until running transaction passes to T_FLUSH state and new transaction can thus be started]] [[C|commit_transaction->t_state = T_LOCKED]] [[C|waits for any t_updates to finish]] [[C|Now start flushing things to disk]] [[J|A finished transaction always ends with a commit]] [[J|the transaction will be discarded during replay]]
+- **Does a small sync wait for the data of a big merge?** Usually not for all of it. A commit waits only for file data on its own list. With the option `dioread_nolock`, new blocks are first marked as unwritten and changed when the data has arrived, so they do not get on that list. The documentation calls this option off by default, but the code of 7.0 switches it on. The disk itself is still shared. [[C|Wait for data submitted for writeout]] [[E|ext4 will allocate uninitialized extent before buffer write and convert the extent to initialized after IO completes]] [[N|!(map->m_flags & EXT4_MAP_UNWRITTEN)]] [[S|set_opt(sb, DIOREAD_NOLOCK)]]
+- **Fast commits** store only the small difference and can cut the waiting time. They are a feature that you switch on. The kernel documentation speaks only of the moment when the file system is created, but `tune2fs` can also set it later. If a fast commit is not possible, ext4 makes a full one. [[J|fast commits which help reduce commit latency significantly]] [[J|This feature needs to be enabled at mkfs time]] [[U|Enable fast commit journaling feature to improve fsync latency]] [[J|Ext4 performs a traditional full commit]]
+- **Rename.** With `auto_da_alloc`, ext4 has a safety net for programs that replace a file by a rename without a sync. Lucene does not need it: it syncs the files first and renames afterwards. See {write-once}. [[w|directory.sync(filesToSync)]] [[s|dir.rename(src, dest)]] [[E|detect the replace-via-rename]] [[E|the data blocks of the new file are forced to disk before the rename() operation is committed]]
+# scene
+rows: ["tl mg", "txn", "jr dsk"]
+nodes:
+  tl: {t: "Translog, shard 0", s: "idle", k: actor}
+  mg: {t: "Merge, shard 1", s: "idle", k: actor}
+  txn: {t: "Open transaction, in memory", k: strip, cells: ".|.|."}
+  jr: {t: "Journal", k: strip, cells: ".|.|."}
+  dsk: {t: "File data on disk", k: strip, cells: "log+|.|."}
+steps:
+- {t: "A document is added to the translog. The file grows, so ext4 has to note a new size. [[N|if (READ_ONCE(ei->i_disksize) != ext4_isize(inode->i_sb, raw_inode))]]", on: "tl txn", fl: "tl>txn", set: {tl: {s: "1 new document"}, txn: {cells: "log size*|.|."}}}
+- {t: "Meanwhile a merge on another shard writes a new file. Its changes go into the same transaction. [[E|logically groups metadata information related to data changes with the data blocks into a single unit called a transaction]]", on: "mg txn", fl: "mg>txn", set: {mg: {s: "writing a new segment"}, txn: {cells: "log size*|merge file*|."}}}
+- {t: "Elasticsearch calls for a sync of the translog. Its data goes to the disk first. [[F|ret = file_write_and_wait_range(file, start, end)]]", on: "tl dsk", fl: "tl>dsk", set: {tl: {s: "waiting for the sync"}, dsk: {cells: "log+|document+|."}}}
+- {t: "Now ext4 commits the transaction and waits. The note about the merge file travels along. [[F|What we do is just kick off a commit and wait on it]] [[J|A finished transaction always ends with a commit]]", on: "txn jr", fl: "txn>jr", set: {txn: {cells: ".|.|."}, jr: {cells: "log size+|merge file+|commit+"}}}
+- {t: "The sync returns, and Elasticsearch confirms the write. If the power fails now, ext4 reads the journal again. [[T|after the translog has been successfully fsynced]] [[J|the journal can be replayed all the way to the latest commit record]]", on: "tl jr", set: {tl: {s: "confirmed", c: disk}}}
+
+@ fs-xfs | How XFS works | Lucene and the file system
+sum: **XFS splits the disk into regions that can work side by side, and collects its notes about changes in memory before it writes them in batches.** Elastic Cloud Enterprise requires XFS if you want disk quotas. [[O|the physical space is split into pieces known as allocation groups]] [[D|XFS is doing aggregation of transactions in memory]] [[Q|XFS is required if you want to use disk space quotas]]
+src: O=k:filesystems/xfs/xfs-online-fsck-design D=k:filesystems/xfs/xfs-delayed-logging-design X=k:admin-guide/xfs R=k:filesystems/xfs/xfs-self-describing-metadata F=c:fs/xfs/xfs_file.c I=c:fs/xfs/xfs_iomap.c Q=d:deploy-manage/deploy/cloud-enterprise/ece-software-prereq T=e:elasticsearch/index-settings/translog P=j:index/translog/Checkpoint L=l:codecs/CodecUtil G=g:DistributedArchitectureGuide M=l:misc/src/java/org/apache/lucene/misc/store/HardlinkCopyDirectoryWrapper E=k:admin-guide/ext4 K=c:fs/jbd2/transaction.c W=l:index/IndexWriter
+rel: file-systems, fs-ext4, fsync, translog, merging, disk-space
+par: path.data
+# plain
+**Several regions instead of one.** XFS divides the disk into pieces called allocation groups. Picture a supermarket with several checkouts. Many threads can write at the same time and get in each other's way less often. A node with several shards that index and merge at once works like that. [[O|the physical space is split into pieces known as allocation groups]] [[O|Sharding enables better performance on highly parallel systems]] [[X|It is completely multi-threaded, can support large files and large filesystems]]
+**A log that is written in batches.** Like ext4, XFS has a journal for its own notes, called the log. A change counts as done as soon as it is noted in memory. Many changes are collected and written together. A program does not wait for the log unless it asks for that, for example with a sync. XFS also writes the log on its own, when enough has been collected or after a quiet time. [[X|XFS is a high performance journaling filesystem]] [[D|all high level transactions are asynchronous by default]] [[D|batching them, if you like - to minimise the impact of the log IO on transaction throughput]] [[D|only when a user operation requires a synchronisation point to occur (e.g. fsync)]] [[D|If we reach the maximum threshold, we need to push the CIL to the log]] [[D|they will be flushed by the periodic log force]]
+**What happens when you index a document.** The {translog|transaction log} grows and is synced. XFS writes the new data and waits for it. Then it writes the log up to the last change of this file. While that happens, other changes can already go into the next batch in memory. [[T|after the translog has been successfully fsynced]] [[F|error = file_write_and_wait_range(file, start, end)]] [[F|All metadata updates are logged, which means that we just have to push the journal to the required sequence number than holds the updates]] [[D|allows new transactions to be issued while we are formatting the checkpoint into the log]]
+**What it does not do.** Only the structure is in the log, not the content of your files. So Elasticsearch and Lucene sync the content that they have to keep. The checksums of Lucene can find damaged content later, but they cannot repair it. [[W|syncs all referenced index files, such that a reader will see the changes]] [[T|after the translog has been successfully fsynced]] [[E|a similar level of journaling as that of XFS and JFS in its default mode - metadata journaling]] [[L|Writes a codec footer, which records both a checksum]]
+# ops
+- **What Elasticsearch notices.** A sync still has to wait for the disk, as on every file system. XFS is no cure for a slow disk. Other work can collect new changes while the log is written. That is no advantage over {fs-ext4|ext4}, which can start a new transaction in the same way. [[F|error = file_write_and_wait_range(file, start, end)]] [[D|effectively allows new transactions to be issued]] [[K|Wait until running transaction passes to T_FLUSH state and new transaction can thus be started]]
+- **Disk quotas.** Elastic Cloud Enterprise uses the quotas of XFS to limit how much disk a node may use. Without them the shown disk usage is wrong. [[Q|Disk space quotas set a limit on the amount of disk space an Elasticsearch cluster node can use]] [[Q|You must use XFS and have quotas enabled on all allocators, otherwise disk usage won't display correctly]]
+- **Free space can look too small for a while.** XFS reserves room behind the end of a growing file, so that its blocks lie next to each other. The larger the file, the more it reserves. When space gets tight, it gives unused room back. This matters for {disk-space}. [[F|XFS aggressively preallocates post-EOF space to generate contiguous allocations]] [[I|dynamically increase the preallocation size as the size of the file grows]] [[F|try to free up some lingering preallocated space before returning an error]]
+- **Use `fstrim`, not the mount option `discard`.** Merges delete large files all the time. The kernel documentation calls the cost of `discard` severe and recommends `fstrim`. [[X|It is currently recommended that you use the fstrim application to discard unused blocks rather than the discard mount option because the performance impact of this option is quite severe]]
+- **No checksums for your data.** XFS protects its own structure with checksums. The content of index files is checked by Lucene alone. See {corruption}. [[R|adding CRC32c validation to the metadata block]] [[L|Writes a codec footer, which records both a checksum]]
+```sh
+findmnt -T /var/lib/elasticsearch -o SOURCE,FSTYPE,OPTIONS
+fstrim -v /var/lib/elasticsearch
+```
+# dev
+- **A sync, step by step.** `xfs_file_fsync` writes the changed pages and waits. Then it takes the number of the last logged change of this file and writes the log up to there. If nothing was logged, no log write is needed. [[F|error = file_write_and_wait_range(file, start, end)]] [[F|return xfs_log_force_seq(ip->i_mount, seq, XFS_LOG_SYNC]] [[F|If the inode has a inode log item attached, it may need the journal flushed]]
+- **The translog checkpoint is the cheap case.** `translog.ckp` is overwritten in place and keeps its size. For a light sync of such a file, XFS has nothing to log and only flushes the cache of the disk. [[P|no need to force metadata, file size stays the same]] [[F|This can only happen for fdatasync/O_DSYNC if we were overwriting an already allocated file and thus do not have any metadata to commit]]
+- **Shared work remains.** The changes in memory are written as one unit. So a sync of a translog also carries the changes that a merge has made until then. [[D|all the items in the CIL must be written into the log via the log buffers]] [[D|we need to write the entire CIL in a single log transaction]]
+- **Why others can go on.** XFS hands the collected changes over to the write and starts a new, empty list at once. New changes go there. [[D|we move all those changes into the current checkpoint context]] [[D|This allows us to unlock the CIL immediately after transfer of all the committed items]]
+- **Light and full syncs** have separate numbers, so a light sync does not wait for changes that it does not need. [[F|We track datasync commits separately to full sync commits]]
+- **How much room is reserved** depends on the free space. When less than 5% is free, XFS reserves much less, and still less with every further percent. `allocsize` sets a fixed value instead. [[I|The closer the filesystem is to being full, the smaller the maximum preallocation]] [[I|if (freesp < low_space[XFS_LOWSP_5_PCNT]) {]] [[X|Specifying a fixed allocsize value turns off the dynamic behaviour]]
+# scene
+rows: ["tl mg", "log nxt", "g1 g2"]
+nodes:
+  tl: {t: "Translog, shard 0", s: "idle", k: actor}
+  mg: {t: "Merge, shard 1", s: "idle", k: actor}
+  log: {t: "Current batch, in memory", k: strip, cells: ".|."}
+  nxt: {t: "Next batch, in memory", k: strip, cells: ".|."}
+  g1: {t: "Region 1 on disk", k: strip, cells: "log+|.|."}
+  g2: {t: "Region 2 on disk", k: strip, cells: ".|.|."}
+steps:
+- {t: "Two shards work at the same time. In this example their files are in different regions of the disk. [[O|Sharding enables better performance on highly parallel systems]]", on: "tl mg g1 g2", set: {tl: {s: "1 new document"}, mg: {s: "writing a new segment"}}}
+- {t: "Both note their changes in memory. Nobody waits for the log yet. [[D|XFS is doing aggregation of transactions in memory]]", on: "tl mg log", fl: "tl>log mg>log", set: {log: {cells: "log size*|merge file*"}}}
+- {t: "The translog asks for a sync. Its data is written first. [[F|error = file_write_and_wait_range(file, start, end)]]", on: "tl g1", fl: "log>g1", set: {tl: {s: "waiting for the sync"}, g1: {cells: "log+|document+|."}}}
+- {t: "Then the batch goes to the log on disk. The merge does not have to stop: its next change goes into a new batch. [[D|we need to write the entire CIL in a single log transaction]] [[D|effectively allows new transactions to be issued]]", on: "log nxt mg", fl: "mg>nxt", set: {log: {cells: "log size^|merge file^"}, nxt: {cells: "merge file*|."}, g2: {cells: "merge*|merge*|."}}}
+- {t: "The batch is on disk, and the write is confirmed. The later change of the merge waits for another batch. [[F|we just have to push the journal to the required sequence number]] [[T|after the translog has been successfully fsynced]]", on: "tl log", set: {tl: {s: "confirmed", c: disk}, log: {cells: "log size+|merge file+"}}}
+
+@ fs-zfs | How ZFS works | Lucene and the file system
+sum: **ZFS never overwrites a block that is in use, checks every block when it reads it, and has its own cache in memory.** For Elasticsearch, that cache matters most, because searches need the same memory. [[W|a block that is in use is never overwritten]] [[V|Every read verifies the block's checksum]] [[K|ZFS has one read cache in RAM (the ARC)]] [[J|relies on the operating system’s filesystem cache for efficient access to files]]
+src: W=z:Basic~Concepts/Copy-on-write K=z:Basic~Concepts/Pool~Structure/Caching Z=z:Performance~and~Tuning/Workload~Tuning V=z:Basic~Concepts/Operations/Scrub~and~Resilver S=z:Basic~Concepts/Datasets/Snapshots~and~Clones Q=z:Basic~Concepts/Datasets/Quotas~and~Reservations M=o:man/man4/zfs.4 P=o:man/man7/zfsprops.7 I=o:module/zfs/zil.c O=o:module/os/linux/zfs/zfs_vnops_os.c J=e:elasticsearch/jvm-settings T=e:elasticsearch/index-settings/translog H=l:misc/src/java/org/apache/lucene/misc/store/HardlinkCopyDirectoryWrapper G=j:index/store/LuceneFilesExtensions A=e:elasticsearch/configuration-reference/cluster-level-shard-allocation-routing-settings F=e:elasticsearch/configuration-reference/path R=l:codecs/lucene90/Lucene90StoredFieldsFormat D=o:module/zfs/zfs_vnops.c
+rel: file-systems, page-cache, heap, fsync, disk-space, snapshots
+par: path.data, cluster.routing.allocation.disk.watermark.low, cluster.routing.allocation.disk.watermark.low.max_headroom
+# plain
+**New data always goes to a new place.** When a part of a file changes, ZFS writes a new copy elsewhere and then switches over. Writes are collected for a few seconds, and the whole group becomes valid at once or not at all. After a power cut you never see half a change. [[W|a block that is in use is never overwritten]] [[W|commits atomically or not at all]] [[W|the pool comes back at the last committed one]]
+**Large units.** The unit that ZFS copies and checks is called a record. It has up to 128 KB by default. A database that changes 8 KB in the middle of a file pays for a whole record. Lucene writes its files from start to end and never changes them, so it is spared this cost. [[Z|ZFS datasets use an internal recordsize of 128KB by default]] [[Z|The dataset recordsize is the basic unit of data used for internal copy-on-write on files]] [[W|Changing part of a record means reading the whole record, modifying it, and writing a new one]] [[H|files are write once]]
+**Reading small pieces.** A search often needs only a few KB from a file. ZFS checks the checksum of the whole block, so it has to read all of it, unless it is in memory already. [[V|Every read verifies the block's checksum]] [[Z|The dataset recordsize is the basic unit of data]]
+**Two caches for the same data.** ZFS keeps what it has read in its own cache, the ARC. But Elasticsearch opens many index files through memory mapping, and for that Linux needs the data in its own pages as well. So the same data can be in memory twice. If you do not set a limit, the ARC may take up to 5/8 of the memory, or all but 1 GB if that is more. It tries to leave a little memory free, and it shrinks when Linux runs short. [[K|ZFS has one read cache in RAM (the ARC)]] [[G|so we use mmap, which provides better performance]] [[O|we must keep the I/O data synchronized between the DMU cache and the memory mapped pages]] [[M|The larger of all_system_memory - 1 GiB and 5/8 × all_system_memory will be used as the limit]] [[M|The target number of bytes the ARC should leave as free memory on the system]] [[M|allows the ARC to be reclaimed down to zfs_arc_min if necessary]]
+# ops
+- **What Elasticsearch notices.** The ARC takes memory that the file system cache of Linux could use. The heap takes up to half, and the two caches share the rest. `zfs_arc_max` sets a limit for the ARC. No recommended value by Elastic was found for this page, so test it with your own searches. [[J|no more than 50% of the total memory available to each Elasticsearch node]] [[M|Max size of ARC in bytes]]
+- **Slow syncs?** Each confirmed write goes to the intent log (ZIL). By default it is on the same disks. A separate log device (SLOG) can make it faster. It must survive a power loss. [[K|by default it is allocated from blocks in the main pool]] [[K|Slow synchronous writes / SLOG with power-loss]] [[T|after the translog has been successfully fsynced]]
+- **Never set `sync=disabled`.** ZFS would then ignore the syncs of the translog, and confirmed writes could be lost. [[P|it is very dangerous as ZFS would be ignoring the synchronous transaction demands of applications]]
+- **ZFS snapshots keep deleted segments alive.** Merges replace files all the time. As long as a snapshot refers to the old ones, their space is not freed, and the disk fills up. With a plain `quota`, snapshots count too, and writes can fail although files were deleted. [[S|blocks only the snapshot references can no longer be freed]] [[Q|an automatic snapshot schedule can make writes fail even though the user deleted files]]
+- **They are not a backup either.** Elasticsearch has no supported way to restore its data directory from such a copy. Use {snapshots|Elasticsearch snapshots}. [[F|there is no supported way to restore such a backup]]
+- **Keep more than 10% free.** Below that, ZFS has to search longer for space. Take care with large disks: by default Elasticsearch still places shards there as long as 200 GB are free, and that can be far less than 10%. Then set the {disk-space|watermarks} yourself. [[Z|Keep pool free space above 10%]] [[W|ZFS is sensitive to how full a pool is]] [[A|A max headroom value is intended to cap the required free disk space before hitting the respective watermark]] [[A|Defaults to 200GB when cluster.routing.allocation.disk.watermark.low is not explicitly set]]
+- **`recordsize`.** The advice to match it to the size of a write is meant for databases with fixed record sizes, and Lucene is not one. A new value applies only to files that are written later. [[Z|Software that writes in fixed record sizes (e.g. databases) will benefit from the use of a matching recordsize]] [[Z|Changing the recordsize on a dataset will only take effect for new files]]
+- **Compression can stay on.** ZFS uses LZ4 by default since 2.2. Lucene has already compressed much of its data, and ZFS stores blocks that do not shrink as they are. [[Z|Since OpenZFS 2.2.0 compression defaults to on]] [[Z|incompressible data will be stored without compression]] [[R|compresses blocks of documents]]
+- **Access times.** Set `relatime=on` or `atime=off`, so that reading causes few or no extra writes. With `relatime`, the time is updated only after a change or once in 24 hours. [[P|Access time is only updated if the previous access time was earlier than the current modify or change time]] [[Z|Set either relatime=on or atime=off to minimize IOs used to update access time stamps]]
+```sh
+zfs get recordsize,compression,atime,sync,logbias,quota,usedbysnapshots tank/elasticsearch
+cat /sys/module/zfs/parameters/zfs_arc_max
+grep -E '^(size|c_max) ' /proc/spl/kstat/zfs/arcstats
+```
+# dev
+- **Three groups in flight.** One transaction group (txg) takes new writes, one is closing, one is being written to the disk. A normal write returns as soon as it is in memory. [[W|one open and accepting new writes, one quiescing (closed to new writes, waiting for stragglers), and one syncing to disk]] [[W|an asynchronous write returns as soon as it is in memory]]
+- **What a sync does.** It does not wait for the group. ZFS writes the changes of the file into the ZIL at once. If the machine crashes before the group is written, ZFS replays the ZIL when the dataset is mounted. [[W|it records synchronous writes immediately so they can be replayed if the system dies before the txg commits]] [[I|will be replayed when that dataset is first instantiated]]
+- **One ZIL per dataset.** With its own dataset, Elasticsearch does not share the log with other programs. [[I|there is one ZIL per dataset]]
+- **Mapped files.** A normal read of a mapped file prefers the pages of Linux and falls back to the cache of ZFS. A write updates both. [[O|Preferentially read from memory mapped pages, otherwise fallback to reading through the dmu]] [[O|Update all mapped pages with the contents of the coresponding dmu buffer]]
+- **Direct I/O may not be direct.** If the wanted part of a mapped file is already in the pages of Linux, ZFS does not use direct I/O. The request goes through the ARC, which is told not to keep the data. The manual says this more broadly, for every mapped file. So the settings in {direct-io} can have less effect than you expect. Up to version 2.2, ZFS ignored `O_DIRECT` in any case. [[D|The I/O request will be directed through the ARC as uncached I/O]] [[D|if (zn_has_cached_data(zp, zfs_uio_offset(uio),]] [[P|all direct requests are converted to buffered requests while the file is mapped]] [[P|disabled causes the O_DIRECT flag to be silently ignored]] [[P|This is the default behavior for OpenZFS 2.2 and prior releases]]
+- **A limit for unwritten data.** If programs write faster than the disks can follow, for example during large merges, ZFS slows them down. At `zfs_dirty_data_max` new writes stop until there is room. [[M|Start to delay each transaction once there is this amount of dirty data]] [[M|Once this limit is exceeded, new writes are halted until space frees up]]
+- **Repair.** If a checksum does not match and the pool has a second copy, ZFS returns the good copy and repairs the bad one. Lucene then does not notice anything. Without a second copy, the read fails. See {corruption}. [[V|fetches a good copy, returns it to the application, and rewrites the bad one]] [[W|Corruption is detectable and often repairable]]
+# scene
+rows: ["q", "pc arc", "dsk", "m"]
+nodes:
+  q: {t: "Search", s: "needs 4 KB of a term file", k: actor}
+  pc: {t: "Pages of Linux", k: strip, cells: ".|.|.|."}
+  arc: {t: "Cache of ZFS (ARC)", k: strip, cells: ".|."}
+  dsk: {t: "Records on disk", k: strip, cells: "128 KB+|128 KB+"}
+  m: {t: "Copies of these 4 KB in memory", s: "0"}
+steps:
+- {t: "A search reads a mapped file. The 4 KB that it needs are not in memory yet. [[G|so we use mmap, which provides better performance]]", on: "q pc", fl: "q>pc", set: {pc: {cells: "4 KB?~|.|.|."}}}
+- {t: "ZFS reads the whole record of up to 128 KB, because the checksum covers all of it. It keeps the record in the ARC. [[V|Every read verifies the block's checksum]] [[Z|ZFS datasets use an internal recordsize of 128KB by default]]", on: "dsk arc", fl: "dsk>arc", set: {dsk: {cells: "128 KB^|128 KB+"}, arc: {cells: "128 KB^|."}, m: {s: "1"}}}
+- {t: "For the mapping, the data must also be in a page of Linux. Now it is in memory twice. [[O|we must keep the I/O data synchronized between the DMU cache and the memory mapped pages]]", on: "arc pc m", fl: "arc>pc", set: {pc: {cells: "4 KB^|.|.|."}, m: {s: "2", c: dirty}}}
+- {t: "The next search for the same data is fast: it finds the page in memory. [[J|relies on the operating system’s filesystem cache for efficient access to files]]", on: "q pc", fl: "q>pc", set: {q: {s: "same data again"}}}
+- {t: "The price is memory. What the ARC holds twice is missing for other parts of the index. A limit for the ARC leaves more to Linux. [[M|Max size of ARC in bytes]]", on: "arc pc m", set: {arc: {cells: "128 KB^|128 KB^"}}}
+
+@ fs-btrfs | How Btrfs works | Lucene and the file system
+sum: **Btrfs also writes changes to a new place, and by default it keeps a checksum for all data.** Its known weakness is files that are changed in the middle. The files of a Lucene index are not changed in that way. [[B|has to be handled by creating a new copy that may lie on a distant location on the physical device]] [[C|Data and metadata are checksummed by default]] [[H|files are write once and should not be modified after they have been written]]
+src: B=b:Defragmentation C=b:ch-checksumming M=b:ch-mount-options A=b:Auto-repair S=b:ch-scrub-intro V=b:ch-subvolume-intro K=b:mkfs.btrfs F=b:btrfs-filesystem Z=b:ch-compression W=b:ch-hardware-considerations U=b:trouble-index R=c:fs/btrfs/file.c H=l:misc/src/java/org/apache/lucene/misc/store/HardlinkCopyDirectoryWrapper P=j:index/translog/Checkpoint T=e:elasticsearch/index-settings/translog G=g:DistributedArchitectureGuide X=e:elasticsearch/configuration-reference/path E=j:env/Environment L=j:index/translog/Translog N=b:Inline-files
+rel: file-systems, fs-zfs, fsync, corruption, direct-io, disk-space
+par: path.data
+# plain
+**Copy on write.** When a program changes a part of a file, Btrfs stores the new part somewhere else. A file that is changed often ends up in many pieces all over the disk. On a spinning disk the arm must then move for each piece, which is slow. [[B|The fragmentation is caused by rewrites of the same file data in-place]] [[B|Fragmentation is the worst problem on rotational hard disks due to the delay caused by moving the drive heads to the distant location]]
+**Why Lucene is a good guest.** Lucene writes a file once and never changes it. When segments are {merging|merged}, it writes a new file and deletes the old ones. So index files do not fall into pieces in this way. The warnings about databases on Btrfs are about files that are changed in place. [[H|files are write once and should not be modified after they have been written]] [[M|workloads that do frequent overwrites]] [[B|The fragmentation is caused by rewrites of the same file data in-place]]
+**Checksums for everything.** Btrfs calculates a checksum before it writes a block and checks it each time it reads the block. If the block is damaged and there is a second copy on another disk, you get the good one. If not, the read fails with an error. The search or write that needed the block can then fail, and sometimes the whole shard copy. [[C|The checksum is calculated before writing and verified after reading the blocks from devices]] [[A|they can be salvaged if the filesystem has another valid copy]] [[W|Read failures are caught on the levels below the filesystem and are returned to the user as EIO]]
+**What happens when you index a document.** The {translog|transaction log} is synced. Btrfs writes the new data, and then a short note about this file into a special log. In most cases it does not have to finish everything else first. [[T|after the translog has been successfully fsynced]] [[R|This logs the inode into the tree log instead of forcing full commits whenever possible]]
+# ops
+- **What Elasticsearch notices.** Little in normal use, as far as the design tells. No measurements with Elasticsearch were found for this page, so test it with your own workload. [[H|files are write once]] [[R|instead of forcing full commits whenever possible]]
+- **You do not need `nodatacow`.** It helps programs that overwrite often. The price is that checksums and compression are off, and a block can be half written after a crash. [[M|Updates in-place improve performance for workloads that do frequent overwrites, at the cost of potential partial writes]] [[M|Nodatacow implies nodatasum, and disables compression]]
+- **Look at free space in two ways.** Btrfs reserves space for data and for its own notes separately. Space that is reserved for one kind is missing for the other, and you can get "no space left" although there seems to be room. Elasticsearch only sees the number that the operating system reports. [[K|The separate allocation of block groups leads to a situation where the space is reserved for the other block group type, is not available for allocation and can lead to ENOSPC state]] [[E|Environment.getFileStore(path).getUsableSpace()]] [[F|the amount of space available for data as reported by the statfs/statvfs syscall]]
+- **Do not use RAID 5 or 6 of Btrfs.** Its own documentation says that they should not be used in production. [[K|RAID5/6 has known problems and should not be used in production]]
+- **Btrfs snapshots** share their blocks with the original, and they are not a backup. Files that a merge has deleted stay in the snapshot. Elasticsearch has no supported way to restore its data directory from one. Use {snapshots|Elasticsearch snapshots}. [[V|A snapshot is not a backup]] [[V|A snapshot and the original it was taken from initially share all of the same data blocks]] [[X|there is no supported way to restore such a backup]]
+- **Run a scrub from time to time.** Damage in a copy that nobody reads is not noticed otherwise. [[A|If there are multiple copies of data and one of them is damaged but not read by the user application, then this is not detected]] [[A|the scrub operation must be initiated manually]]
+- **Leave `autodefrag` off.** That is the default. It looks for small random writes into files, and its documentation warns about large databases. [[M|small random writes into files]] [[M|May not be well suited for large database workloads]]
+- **`noatime`** saves writes when many files are read. [[M|specifying noatime significantly improves performance because no new access time information needs to be written]]
+```sh
+findmnt -T /var/lib/elasticsearch -o SOURCE,FSTYPE,OPTIONS
+btrfs filesystem usage /var/lib/elasticsearch
+btrfs scrub start /var/lib/elasticsearch
+```
+# dev
+- **A sync, step by step.** `btrfs_sync_file` starts to write the changed pages of this file. Then it locks the file, waits for the pages and notes the file in the tree log. Then it releases the lock and writes the tree log to the disk. [[R|btrfs_inode_lock(inode, BTRFS_ILOCK_MMAP)]] [[R|ret = filemap_fdatawait_range(inode->vfs_inode.i_mapping, start, end)]] [[R|This logs the inode into the tree log]] [[R|It drops the inode mutex before doing the tree log commit]]
+- **When it costs more.** The tree log cannot be used in every case. Then a sync needs a full commit of the file system. [[R|instead of forcing full commits whenever possible]]
+- **The regular commit** runs on a timer, every 30 seconds by default. Until then, the tree log holds what was synced in between. [[M|default: 30]] [[M|Set the interval of periodic transaction commit]] [[M|The tree-log contains pending updates to the filesystem until the full commit]]
+- **The translog is the exception.** Elasticsearch writes `translog.ckp` again at the same place with each sync. The file is so small that Btrfs keeps it inside its own notes by default, so there is nothing to scatter. The translog itself grows with each sync. Its last block is often only partly filled and is then written again in a new place. So a translog can end up in several pieces. This last point follows from the design and was not measured. [[P|Channels.writeToChannel(bytes, fileChannel, 0)]] [[L|designed to fit in a single disk block]] [[N|Files up to some size can be stored in the metadata section]] [[N|The default limit is 2048 bytes]] [[B|has to be handled by creating a new copy]]
+- **Compression** is off by default. If you turn it on, Btrfs tests the first part of each file and skips files that do not get smaller. [[M|(default: off, level support since: 5.1)]] [[Z|If the first portion of data being compressed is not smaller than the original, the compression of the whole file is disabled]]
+- **Direct I/O** and data checksums do not go together well, because a program could change its buffer during the write. See {direct-io} for what the kernel does about it. [[C|bypasses page cache, and btrfs can not control the direct IO buffer]] [[C|this can lead to a data checksum mismatch]]
+- **"No space left"** has several causes. One way to make room is to move data together, which Btrfs calls balance. That needs some free work space, so act early. [[U|There are several reasons why the ENOSPC might get reported]] [[U|Relocation of block groups requires a temporary work space]]
+# scene
+rows: ["db lu", "d1", "d2"]
+nodes:
+  db: {t: "A program that patches files", s: "file D", k: actor}
+  lu: {t: "Lucene", s: "segment files", k: actor}
+  d1: {t: "File D on disk", k: strip, cells: "D1+|D2+|D3+|D4+|.|.|.|."}
+  d2: {t: "Segments on disk", k: strip, cells: "A+|A+|B+|B+|.|.|.|."}
+steps:
+- {t: "At the start, both have files whose parts lie next to each other. This is an example. [[B|make the layout of the file extents to be more linear]]", on: "d1 d2"}
+- {t: "The first program changes part 2 of its file. Btrfs writes the new part to another place. [[B|has to be handled by creating a new copy that may lie on a distant location on the physical device]]", on: "db d1", set: {db: {s: "changes D2"}, d1: {cells: "D1+|D2~|D3+|D4+|.|D2*|.|."}}}
+- {t: "It changes part 4 as well. The file is now in four pieces, and reading it takes longer on a spinning disk. [[B|the delay caused by moving the drive heads to the distant location]]", on: "db d1", set: {db: {s: "changes D4"}, d1: {cells: "D1+|D2~|D3+|D4~|.|D2+|.|D4*"}}}
+- {t: "Lucene merges segments A and B. It writes one new file from start to end. [[H|files are write once and should not be modified after they have been written]]", on: "lu d2", set: {lu: {s: "merges A and B"}, d2: {cells: "A+|A+|B+|B+|C*|C*|C*|."}}}
+- {t: "Then the old files are deleted as a whole. The new one was written once, so no later change scatters it. [[B|The fragmentation is caused by rewrites of the same file data in-place]]", on: "lu d2", set: {lu: {s: "deletes A and B"}, d2: {cells: ".|.|.|.|C+|C+|C+|."}}}
+
+@ remote-storage | NFS, SAN and network disks | Lucene and the file system
+sum: **Remote storage works if it behaves exactly like a local disk, including file locks.** It usually adds latency, and Elasticsearch notices latency more than bandwidth. [[P|as long as the remote storage behaves no differently from local storage]] [[Q|more critical for most Elasticsearch workloads than the high throughput]]
+src: P=e:elasticsearch/configuration-reference/node-settings Q=d:deploy-manage/production-guidance/optimize-performance/search-speed K=d:deploy-manage/deploy/cloud-on-k8s/storage-recommendations L=l:store/NativeFSLockFactory W=l:index/IndexWriter R=n:rename.2 Y=n:fsync.2 O=n:open.2 U=d:deploy-manage/deploy/self-managed/elasticsearch-service-user F=j:index/store/FsDirectoryFactory E=j:env/NodeEnvironment
+rel: os-limits, fsync, file-systems, peer-recovery, searchable-snapshots
+par: path.data
+# plain
+A disk can sit in the machine or somewhere on the network. **Block storage**, such as a SAN or a cloud volume, looks like a disk to the machine. **NFS** shares files, and another computer runs the file system. [[P|properly-configured remote block devices (e.g. a SAN)]] [[P|remote filesystems (e.g. NFS)]]
+A search does many small reads, one after the other. If each has to cross the network, the waiting adds up. That is why disks inside the machine usually do better. [[Q|directly-attached local storage generally perform better]] [[Q|typically provides lower latency for I/O operations]]
+# ops
+- **Prefer block storage or local disks.** The Kubernetes guide says so directly, and local SSDs give the best performance in general. [[K|Block storage or local disks are preferred]] [[K|local SSDs give the best performance]]
+- **NFS needs working locks.** NFS 3 and mounts with `nolock` do not meet the requirement. [[K|NFS 3 or mounts that use the nolock option, don't meet this requirement]]
+- **Same user number everywhere.** Many NFS servers compare numeric user IDs, not names. If the IDs differ between nodes, a shared snapshot repository can give permission errors. [[U|match accounts by numeric UID and GID]] [[U|you might encounter permission errors when using shared file system snapshot repositories]]
+- **One data path per node.** Several nodes can use one shared file system, but never the same directory. [[P|each Elasticsearch node must have its own data path]]
+- **What network volumes give you.** If a host fails, Kubernetes can attach the volume to another host in seconds. With a local volume, the node waits for its host or has to rebuild its data from {primary-replica|replicas}. [[K|reschedules it automatically on a different host]] [[K|its local data is likely lost]]
+- **Test before you commit.** Use a realistic workload. [[Q|Before committing to a particular storage architecture]]
+# dev
+- **Locks can fail silently.** On certain NFS setups, Java's native locks can be acquired twice by mistake. Lucene recommends `SimpleFSLockFactory` for index access over NFS. [[L|the lock can incorrectly be double acquired]] [[L|recommended that you try SimpleFSLockFactory first]]
+- **The setting for it** is `index.store.fs.fs_lock`, with `native` as the default and `simple` as the alternative. It changes only the lock of a shard's index. The lock of the node is always native. So a mount without working locks is not a good place for data. A simple lock file can also be left behind after a crash. [[E|FSDirectory.open(dir, NativeFSLockFactory.INSTANCE)]] [[K|don't provide file locking]] [[F|"index.store.fs.fs_lock", "native"]] [[L|a lock file could be left when the JVM exits abnormally]]
+- **Deleting open files.** Lucene deletes files that a reader may still have open. NFS clients imitate this on one machine only, not across several. [[W|do not support "delete on last close" semantics]] [[W|NFS clients emulate "delete on last close" locally]]
+- **Rename can report a false failure.** If the server crashes at the wrong moment, a repeated request fails even though the rename worked. [[R|you can not assume that if the operation failed, the file was not renamed]]
+- **Late "disk full".** On NFS, missing space may show up only at `fsync`. [[Y|which does not allocate space at the time of a write]]
+- **Direct I/O** bypasses only the client's cache. The server may still cache. [[O|will bypass the page cache only on the client]]
+# scene
+rows: ["n", "loc san nfs", "d1 d2 srv", ". . d3"]
+nodes:
+  n: {t: "Elasticsearch node", k: actor}
+  loc: {t: "Local SSD"}
+  san: {t: "Block volume"}
+  nfs: {t: "NFS mount"}
+  d1: {t: "Disk", c: disk}
+  d2: {t: "Remote disk", c: disk}
+  srv: {t: "NFS server", s: "runs the file system"}
+  d3: {t: "Disk", c: disk}
+steps:
+- {t: "A local disk has the shortest path, so each read has the lowest latency. [[Q|lower latency for I/O operations]]", on: "n loc d1", fl: "n>loc loc>d1"}
+- {t: "A block volume puts the network in between, but the node still runs its own file system on it. [[P|remote block devices (e.g. a SAN)]]", on: "n san d2", fl: "n>san san>d2"}
+- {t: "With NFS, another computer runs the file system. Locks and syncs only work if both sides handle them correctly. [[K|behaves no differently from local storage, including file locking]]", on: "n nfs srv d3", fl: "n>nfs nfs>srv srv>d3"}
+- {t: "If locking is missing, two processes could write one shard. Such a mount does not meet the requirement. [[K|don't provide file locking]] [[L|the lock can incorrectly be double acquired]]", on: "nfs srv", set: {nfs: {s: "nolock", c: dirty}}}
+
+@ os-limits | File handles, memory maps and locks | Lucene and the file system
+sum: **A node keeps thousands of files open, so the limits of the operating system matter.** Elasticsearch checks the most important ones at startup and refuses to start in production if they are too low. [[B|Elasticsearch requires lots of file descriptors]] [[B|will cause Elasticsearch to refuse to start]]
+src: B=d:deploy-manage/deploy/self-managed/bootstrap-checks W=l:store/NIOFSDirectory M=d:deploy-manage/deploy/self-managed/vm-max-map-count D=d:deploy-manage/deploy/self-managed/file-descriptors C=j:bootstrap/BootstrapChecks V=k:admin-guide/sysctl/vm G=g:DistributedArchitectureGuide N=l:store/NativeFSLockFactory E=j:env/NodeEnvironment F=j:index/store/FsDirectoryFactory P=l:codecs/lucene90/Lucene90CompoundFormat T=d:deploy-manage/deploy/self-managed/executable-jna-tmpdir H=j:libs/foreign-library/src/main/java/org/elasticsearch/foreign/LoaderHelper
+rel: directory, segments, startup, remote-storage
+par: node.store.allow_mmap, bootstrap.memory_lock
+# plain
+Each index is split into shards, each shard into segments, and each segment into several files. Together with the network connections, that is a lot of open files. [[B|every shard is composed of multiple segments and other files]]
+Operating systems limit how many files and how many memory maps one program may have. The usual limits are made for smaller programs. [[V|most applications need less than a thousand maps]]
+**Locks** are the second topic. A lock file makes sure that two programs never write the same data directory. [[G|prevents two Elasticsearch processes from sharing the same data directory]]
+# ops
+- **File descriptors: at least 65,535.** Running out can cause data loss. Packages for RPM and Debian set this for you. [[D|will most probably lead to data loss]] [[D|to 65,535 or higher]] [[D|already default the maximum number of file descriptors to 65535]]
+- **Memory maps: 1,048,576 recommended.** The startup check only insists on 262,144. The kernel default is 65,530. On systemd systems, the RPM and Debian packages of 9.6 set the recommended value for you. [[M|The package sets the value to 1048576]] [[M|recommended vm.max_map_count value is 1048576 or higher]] [[B|at least 262,144 memory-mapped areas]] [[V|The default value is 65530]]
+- **In Docker,** set `vm.max_map_count` on the host, not in the container. [[M|Set vm.max_map_count on the host, not in the container]]
+- **`/tmp` with `noexec`.** The manual says that the temporary directory must allow running code, because native libraries are unpacked there. It still describes an older library, JNA. The code of 9.6 looks for its own native libraries in the installation folder. If a hardened system gives errors at startup, check this point. [[T|files not to be on a filesystem mounted with the noexec option]] [[H|homeDir.resolve("lib/platform")]]
+- **Leftover lock files are harmless.** The system releases native locks when a process dies. The file may stay. [[N|existence of leftover lock files in the filesystem is fine]]
+```sh
+sysctl -w vm.max_map_count=1048576
+curl "localhost:9200/_nodes/stats/process?filter_path=**.max_file_descriptors"
+```
+# dev
+- **Three locks.** `node.lock` protects the data path, a `ShardLock` in memory protects a shard within the node, and Lucene's `write.lock` protects the index directory across processes. [[E|NODE_LOCK_FILENAME = "node.lock"]] [[G|at most one owner at a time has write access to a given shard directory]] [[G|even across processes]]
+- **Compound files save handles.** Small segments are packed into one `.cfs` file. [[P|systems that frequently run out of file handles]]
+- **The check in code.** `MaxMapCountCheck` compares with `1 << 18`, which is 262,144. [[C|LIMIT = 1 << 18]]
+- **A closed descriptor by accident.** If a thread is interrupted while it reads, Java can close the file for everyone. Lucene's documentation warns about this. [[W|close the underlying file descriptor immediately]]
+# scene
+rows: ["nd", "s1 s2", "f", "lim"]
+nodes:
+  nd: {t: "One node", k: actor}
+  s1: {t: "Shard 0", k: strip, cells: "seg|seg|seg"}
+  s2: {t: "Shard 1", k: strip, cells: "seg|seg"}
+  f: {t: "Files of one segment", k: strip, cells: ".tim|.tip|.doc|.dvd|.fdt|.kdd"}
+  lim: {t: "Memory maps", k: line, max: 1048576, m: {65530: "kernel default", 262144: "startup check", 1048576: "recommended"}}
+steps:
+- {t: "A node holds many shards, and each shard is a set of segments. [[B|every shard is composed of multiple segments]]", on: "nd s1 s2", fl: "nd>s1 nd>s2"}
+- {t: "Each segment has several files. The mapped ones need a file handle at first and at least one memory map. [[B|requires the ability to create many memory-mapped areas]]", on: "s1 f", fl: "s1>f", set: {f: {cells: ".tim^|.tip^|.doc^|.dvd^|.fdt|.kdd^"}}}
+- {t: "The Linux default allows 65,530 maps. The startup check asks for 262,144, and the documentation recommends 1,048,576. [[V|The default value is 65530]] [[M|1048576 or higher]]", on: "lim"}
+
+@ disk-space | Disk watermarks | Lucene and the file system
+sum: **Elasticsearch reacts before a disk is full, in three stages.** At 85% it stops placing shards, at 90% it moves shards away, and at 95% it blocks writes. [[A|will not allocate shards to nodes that have more than 85% disk used]] [[A|relocate shards away from a node whose disk usage is above 90%]] [[A|flood stage watermark, which defaults to 95%]]
+src: A=e:elasticsearch/configuration-reference/cluster-level-shard-allocation-routing-settings M=e:elasticsearch/index-settings/merge X=k:admin-guide/ext4 W=l:index/DocumentsWriter T=e:elasticsearch/index-settings/translog G=g:DistributedArchitectureGuide S=l:index/SegmentInfos B=e:elasticsearch/index-settings/index-block J=j:index/IndexSettings
+rel: merging, allocation, tiers, write-once
+par: cluster.routing.allocation.disk.watermark.low, cluster.routing.allocation.disk.watermark.high, cluster.routing.allocation.disk.watermark.flood_stage, indices.merge.disk.watermark.high
+# plain
+Lucene needs free space to work. A {merging|merge} writes the new, combined file before it deletes the old ones. A full disk therefore stops more than new data. [[M|temporary disk space, which is required while merges are executed]]
+So Elasticsearch watches each disk and acts early. First it stops sending new shards there. Then it moves shards to other nodes. As a last resort it refuses writes. [[A|low watermark and the high watermark]] [[A|as a last resort, once the disk usage reaches the flood-stage watermark]]
+# ops
+- **On large disks the percentages are capped.** By default the free space that must remain is at most 200 GB for the low mark, 150 GB for the high mark and 100 GB for the flood stage. [[A|Defaults to 200GB when]] [[A|Defaults to 150GB when]] [[A|Defaults to 100GB when]]
+- **Delete whole indices to free space.** While the block is active, deleting single documents is not allowed. Deleting an index is, and it frees its space almost at once. [[B|deleting documents is not permitted]] [[B|deleting the index entirely requires very little extra disk space]]
+- **The write block goes away by itself** when usage drops below the high watermark. [[A|automatically removes the write block]]
+- **Keep some nodes below the low mark.** If all nodes are above it, shards have nowhere to go. [[A|if all of your nodes have exceeded the low watermark]]
+- **Uneven disks are normal.** The balancer weighs shard count and load as well as disk use. [[A|using very different amounts of disk space]] [[A|combination of factors which includes the number of shards on each node]]
+- **Merges stop at 95% too.** On large disks they stop only when less than 100 GB is free. New merges wait until there is space, and their expected size is counted. [[M|beyond which no merge tasks can start execution]] [[M|Defaults to 100GB when indices.merge.disk.watermark.high is not explicitly set]] [[M|includes the estimated temporary disk space still required]]
+# dev
+- **`DiskThresholdDecider`** applies the marks during {allocation}. [[G|DiskThresholdDecider, that manages disk memory usage thresholds]]
+- **The low mark has an exception.** Primary shards of new indices are still placed. Their replicas are not. [[A|has no effect on the primary shards of newly-created indices]]
+- **A disk that fills during a flush** leaves a broken stored fields file. Lucene drops the documents since the last flush, and the {translog|transaction log} still has them. [[W|a disk full while flushing stored fields leaves this file in a corrupt state]] [[W|discard all docs added since the last flush]] [[T|recovered from the translog when the shard recovers]]
+- **The translog is kept small too.** The size that triggers a flush is never more than 1% of the disk. The manual says that the translog itself never exceeds 1%, but in the code this is only the trigger, so for a short time it can be larger. [[J|Never return more than 1% of the total disk space]] [[T|never exceed 1% of the disk size]]
+# scene
+rows: ["d", "n1 n2", "idx"]
+nodes:
+  d: {t: "Disk of node 1", k: gauge, v: 70, m: {85: "low", 90: "high", 95: "flood"}, tone: mem}
+  n1: {t: "Node 1", k: strip, cells: "s1|s2|s3|s4"}
+  n2: {t: "Node 2", k: strip, cells: "s5|.|.|."}
+  idx: {t: "Indices on node 1", s: "writes allowed", c: disk}
+steps:
+- {t: "At 70% everything is allowed. [[A|low watermark and the high watermark]]", on: "d"}
+- {t: "Above 85%, no more shards are placed on this node. [[A|more than 85% disk used]]", on: "d n1", set: {d: {v: 86}}}
+- {t: "Above 90%, Elasticsearch tries to move shards to another node. [[A|attempt to relocate shards away]]", on: "d n1 n2", fl: "n1>n2", set: {d: {v: 91, tone: dirty}, n1: {cells: "s1|s2|s3|s4~"}, n2: {cells: "s5|s4*|.|."}}}
+- {t: "If the disk still reaches 95%, every index with a shard on this node becomes read-only. You can still delete a whole index. [[A|enforces a read-only index block]] [[B|except that you can delete the index when this block is in place]]", on: "d idx", set: {d: {v: 96, tone: dirty}, idx: {s: "writes blocked", c: dirty}}}
+- {t: "When usage falls below the high mark, the block is removed. [[A|automatically removes the write block]]", on: "d idx", set: {d: {v: 82, tone: mem}, idx: {s: "writes allowed", c: disk}, n1: {cells: "s1|s2|s3|."}, n2: {cells: "s5|s4+|.|."}}}
+
+@ hard-links | Hard links: shrink, split and clone | Lucene and the file system
+sum: **Because files never change, a new index can share them with an old one.** Shrink, split and clone create hard links instead of copies when the file system allows it. [[G|to hard link or copy data from the source shard(s) directory]] [[H|files are write once]]
+src: G=g:DistributedArchitectureGuide H=l:misc/src/java/org/apache/lucene/misc/store/HardlinkCopyDirectoryWrapper L=n:link.2 S=j:index/shard/StoreRecovery O=k:filesystems/overlayfs B=b:Reflink U=n:unlink.2 E=j:index/engine/InternalEngine
+rel: write-once, routing, shard-sizing, merging
+par: index.number_of_shards, index.number_of_routing_shards
+# plain
+A **hard link** is a second name for the same file. Both names point to the same bytes, so it takes almost no space and no time. The data goes away only when the last name is removed. [[L|link() creates a new link (also known as a hard link) to an existing file]] [[U|If that name was the last link to a file and no processes have the file open, the file is deleted]]
+This would be dangerous if one side changed the file. Lucene never changes files, so it is safe. [[H|changes to the source file will be reflected in the target file]] [[H|should not be modified after they have been written]]
+# ops
+- **The number of primary shards is fixed** when an index is created. These three calls create a new index with a different number, or a copy with other settings. [[G|number of primary shards cannot be changed]] [[G|creates an index that has fewer shards]] [[G|creates an index that has more shards]] [[G|same number of shards as the original index]]
+- **Make the source read-only first.** The calls accept only read-only indices. [[G|only be executed against source indices that are marked read-only]]
+- **Stay on one file system.** A hard link cannot cross mounts. If source and target are on different ones, all data is copied. [[L|link() does not work across different mounts]] [[H|just fall back to normal file-copy]]
+- **On Windows** the data may be copied. [[G|if the runtime environment does not support hard links (e.g., on Windows)]]
+- **For shrink, move the shards yourself.** All source shards must first be on one node. [[G|Shard movement in this case needs to be performed manually]]
+# dev
+- **`HardlinkCopyDirectoryWrapper`** overrides `copyFrom`. It tries a link and falls back to a byte copy. [[H|to optionally use a hard-link instead of a full byte by byte file copy]]
+- **After linking,** `IndexWriter.addIndexes` adds the segments. A split then deletes the documents that belong to other shards. [[G|added using the IndexWriter#addIndexes API]] [[S|writer.deleteDocuments(new ShardSplittingQuery]]
+- **Merges follow later.** After the recovery, Elasticsearch asks Lucene to check whether a merge is due. Shared files stay until a merge replaces them. [[S|forceMerge(false, -1, false]] [[E|indexWriter.maybeMerge()]]
+- **Not a reflink.** Btrfs and others can also share blocks between two independent files. Lucene uses hard links, which work on more file systems. [[B|shares the blocks but otherwise the files are independent]] [[H|Hard-links are only used if the underlying filesystem supports it]]
+# scene
+rows: ["a b", "ino", "del"]
+nodes:
+  a: {t: "logs / shard 0", s: "_4.dvd", c: disk}
+  b: {t: "logs-clone / shard 0", s: "empty", c: ghost}
+  ino: {t: "The bytes on disk", s: "20 GB, 1 name", c: disk}
+  del: {t: "Delete the old index", k: actor, hide: true}
+steps:
+- {t: "An index has a file of 20 GB. Its name points to the bytes. [[G|copy of data from a provided index]]", on: "a ino", fl: "a>ino"}
+- {t: "A clone gives the same bytes a second name. Nothing is copied. [[G|hard link or copy data]]", on: "b ino", fl: "b>ino", set: {b: {s: "_4.dvd", c: disk}, ino: {s: "20 GB, 2 names"}}}
+- {t: "Deleting the old index removes one name. The clone still works. [[U|If that name was the last link to a file]]", on: "del a", show: "del", set: {a: {c: ghost, s: "deleted"}, ino: {s: "20 GB, 1 name"}}}
+
+@ searchable-snapshots | Searchable snapshots and the shared cache | Lucene and the file system
+sum: **An index can live in object storage, with only a cache on the local disk.** Frozen nodes keep one big cache file and load the parts that searches need. [[S|recently searched parts of the snapshotted index]] [[S|preallocates the shared cache as a single file in the data path]]
+src: S=d:deploy-manage/tools/snapshot-and-restore/searchable-snapshots B=j:x-pack/plugin/blob-cache/src/main/java/org/elasticsearch/blobcache/shared/SharedBytes C=j:x-pack/plugin/blob-cache/src/main/java/org/elasticsearch/blobcache/shared/SharedBlobCacheService N=j:libs/native/src/main/java/org/elasticsearch/nativeaccess/PosixNativeAccess
+rel: snapshots, tiers, page-cache, segments
+par: xpack.searchable.snapshot.shared_cache.size, xpack.searchable.snapshot.shared_cache.size.max_headroom
+# plain
+A {snapshots|snapshot} is a backup in cheap storage such as S3. A **searchable snapshot** lets you search that backup directly. [[S|use snapshots to search infrequently accessed and read-only data]]
+There are two ways. **Fully mounted** copies everything to the local disk, so it is about as fast as a normal index. **Partially mounted** keeps only the parts you used recently. [[S|Fully caches the snapshotted index]] [[S|normally comparable to a regular index]] [[S|only recently searched parts]]
+Replicas are not needed. If a node fails, another node loads the data from the snapshot again. [[S|No replicas are needed]]
+# ops
+- **Licence.** The feature needs an Enterprise licence. [[S|requires an Enterprise license]]
+- **Size of the cache.** On dedicated frozen nodes it takes 90% of the disk, or the whole disk minus 100 GB if that is more. Check that so much is free for the Elasticsearch user. ext4 keeps 5% for root by default, and on a large disk the node then does not start. [[S|greater of 90% of total disk space and total disk space subtracted a headroom of 100GB]] [[S|ext4 reserves 5% of the filesystem by default]] [[S|so the node fails to start even though the disk is empty]]
+- **Restart means cold.** The shared cache is cleared when the node restarts. Fully mounted data stays. [[S|The cache is cleared when a node is restarted]] [[S|On-disk data is preserved across restarts]]
+- **Force-merge to one segment first.** Fewer segments mean fewer reads from the repository, and each read costs time and money. [[S|force-merge indices to a single segment per shard]] [[S|takes time and costs money]]
+- **Do not delete the snapshot** while an index is mounted from it. [[S|should not delete a snapshot if it has any mounted indices]]
+# dev
+- **One file, many regions.** `SharedBytes` splits the cache file into regions of equal size. [[B|final long fileSize = (long) numRegions * regionSize]] A cache service decides which region holds which part of which file. [[C|an existing region will be evicted to make room]]
+- **Reserving the space.** The file is preallocated with a native call where the platform has one. [[B|tryPreallocate(cacheFile, fileSize)]] [[N|to preallocate size]]
+- **Eviction.** Data that is used rarely makes room for new data. [[S|evict infrequently used data from the cache]]
+# scene
+rows: ["q", "c", "repo"]
+nodes:
+  q: {t: "Search on a frozen index", k: actor}
+  c: {t: "Shared cache file on local disk", k: strip, cells: "a3|b1|c7|."}
+  repo: {t: "Snapshot repository", k: strip, cells: "a1|a2|a3|b1|b2|c7|c8"}
+steps:
+- {t: "The cache file is created once, at full size, and shared by all frozen shards on the node. [[S|preallocates the shared cache as a single file]] [[S|shared across shards of partially mounted indices]]", on: "c"}
+- {t: "A search needs a3 and b2. The first is in the cache. [[S|searches use data from local storage]]", on: "q c", fl: "q>c", set: {c: {cells: "a3^|b1|c7|."}}}
+- {t: "Part b2 is missing, so it is fetched from the repository. This search is slower. [[S|fetches the missing data from the snapshot repository]]", on: "repo c", fl: "repo>c", set: {repo: {cells: "a1|a2|a3|b1|b2^|c7|c8"}, c: {cells: "a3|b1|c7|b2+"}}}
+- {t: "The cache is full now. The next missing part replaces one that is rarely used. [[S|evict infrequently used data from the cache]]", on: "repo c", fl: "repo>c", set: {repo: {cells: "a1|a2|a3|b1|b2|c7|c8^"}, c: {cells: "a3|c8+|c7|b2"}}}

@@ -1,0 +1,154 @@
+@ heap | Heap, and what lives outside it | Memory
+sum: **If you set the JVM heap yourself, give it at most half of the memory, and stay below about 26 to 30 GB.** The other half is not idle: the operating system uses it to cache index files, and Elasticsearch needs it for network buffers too. [[J|no more than 50% of the total memory available to each Elasticsearch node]] [[J|no more than the threshold for compressed ordinary object pointers]] [[J|26GB is safe on most systems and can be as large as 30GB on some systems]] [[J|relies on the operating system’s filesystem cache for efficient access to files]]
+src: J=e:elasticsearch/jvm-settings H=j:distribution/tools/server-cli/src/main/java/org/elasticsearch/server/cli/MachineDependentHeap B=d:deploy-manage/deploy/self-managed/bootstrap-checks W=d:deploy-manage/deploy/self-managed/setup-configuration-memory Z=d:deploy-manage/production-guidance/optimize-performance/size-shards S=d:deploy-manage/production-guidance/optimize-performance/search-speed I=e:elasticsearch/configuration-reference/indexing-buffer-settings G=g:DistributedArchitectureGuide
+rel: page-cache, circuit-breakers, indexing-buffer, caches, startup
+par: bootstrap.memory_lock, indices.breaker.total.limit
+# plain
+Elasticsearch runs in a Java virtual machine. The memory that Java manages is the **heap**. It holds, for example, buffers for new documents and some caches. [[J|the more memory it can use for its internal caches]] [[I|10% of the total heap allocated to a node]]
+The index files themselves are not on the heap. They stay in the operating system's {page-cache|file system cache}. So a bigger heap can make searches slower, because it takes memory from that cache. [[J|This leaves less memory for the operating system to use for the filesystem cache]]
+# ops
+- **Leave it automatic.** Elasticsearch sizes the heap from the node's roles and memory, and recommends that for most production systems. [[J|automatically sets the JVM heap size based on a node’s roles and total memory]] [[J|recommended for most production environments]]
+- **If you set it,** set `Xms` and `Xmx` to the same value. Stay below the limit for compressed object pointers. 26 GB is safe on most systems, and some allow up to 30 GB. [[J|The minimum and maximum values must be the same]] [[J|26GB is safe on most systems]]
+- **Containers count too.** The total is the memory of the container, not of the host. [[J|the amount of memory available within the container]]
+- **Avoid swapping.** A major garbage collection touches every page of the heap. Pages on disk make that very slow. [[B|touches every page of the heap]] [[B|causes lots of disk thrashing]]
+```sh
+# config/jvm.options.d/heap.options, only if you must override the default
+-Xms26g
+-Xmx26g
+```
+# dev
+- **The automatic rule for data nodes:** 40% of memory below 1 GB, otherwise 50%, and never more than 31 GB. Dedicated masters get 60%. [[H|50% of total system memory when greater than 1 gigabyte up to a maximum of 31 gigabytes]] [[H|60% of total system memory up to a maximum of 31 gigabytes]]
+- **What costs heap per segment:** some metadata, including a copy of the name of each field. [[Z|per-segment-per-field heap overhead]]
+- **More memory than `Xmx` is normal.** The process also uses off-heap buffers, and the JVM itself needs some. [[J|It’s normal for Elasticsearch to use more memory than the limit configured with the Xmx setting]]
+- **Large heaps** can cause longer garbage collection pauses. [[J|Larger heaps can also cause longer garbage collection pauses]]
+# scene
+rows: ["g", "h pc", "dsk"]
+nodes:
+  g: {t: "Node with 64 GB", k: gauge, v: 48, tone: mem, m: {48: "heap 31 GB", 100: "rest"}}
+  h: {t: "Heap", s: "31 GB", c: mem}
+  pc: {t: "File system cache", s: "about 30 GB of index files", c: mem}
+  dsk: {t: "Index files on disk", s: "500 GB", c: disk}
+steps:
+- {t: "On a 64 GB data node, the automatic rule stops at 31 GB of heap. [[H|50% of total system memory when greater than 1 gigabyte up to a maximum of 31 gigabytes]]", on: "g h"}
+- {t: "Most of the rest caches index files. [[S|at least half the available memory goes to the filesystem cache]]", on: "pc dsk", fl: "dsk>pc"}
+- {t: "Someone raises the heap to 56 GB. The cache shrinks, and more searches have to read from disk. [[J|less memory for the operating system to use for the filesystem cache]]", on: "g h pc", set: {g: {v: 88, tone: dirty, m: {88: "heap 56 GB"}}, h: {s: "56 GB", c: dirty}, pc: {s: "about 6 GB", c: dirty}}}
+
+@ indexing-buffer | The indexing buffer | Memory
+sum: **New documents first collect in memory.** All shards of a node share one buffer, 10% of the heap by default. When it fills up, its content becomes a segment on disk. [[I|When it fills up, the documents in the buffer are written to a segment on disk]] [[I|10% of the total heap allocated to a node]]
+src: I=e:elasticsearch/configuration-reference/indexing-buffer-settings C=j:indices/IndexingMemoryController D=l:index/DocumentsWriter P=d:deploy-manage/production-guidance/optimize-performance/indexing-speed N=d:manage-data/data-store/near-real-time-search W=l:index/DocumentsWriterPerThreadPool
+rel: refresh, segments, heap, flush, indexing-pressure
+par: indices.memory.index_buffer_size, indices.memory.min_index_buffer_size, indices.memory.max_index_buffer_size, index.refresh_interval
+# plain
+Writing every document to its own file would be slow and would create far too many files. Lucene collects many documents first and then writes one **segment**. [[D|Once we have used our allowed RAM buffer]] [[I|The indexing buffer is used to store newly indexed documents]]
+Documents in the buffer cannot be found by a search yet. They become visible with the next {refresh}. [[N|A refresh makes all operations performed on an index since the last refresh available for search]]
+# ops
+- **When to raise it.** For heavy indexing, the documentation advises at most 512 MB per shard that is being written. More gives no better speed. [[P|at most 512 MB indexing buffer per shard]]
+- **An example from the docs:** with 10 GB of heap, the default gives 1 GB. That is enough for two shards with heavy indexing. [[P|will give 1GB to the index buffer]]
+- **Longer refresh intervals** leave more time to fill the buffer and can speed up indexing. [[P|increasing the index.refresh_interval to a larger value]]
+# dev
+- **Lower limit.** With a percentage, the buffer is at least 48 MB unless you set another minimum. [[C|ByteSizeValue.of(48, ByteSizeUnit.MB)]]
+- **`IndexingMemoryController`** looks at all shards every 5 seconds, and also while data is coming in. It writes out buffers when the total is too high. [[C|TimeValue.timeValueSeconds(5)]] [[C|statusChecker.bytesWritten(operation.estimatedSizeInBytes())]] [[C|if (totalBytesUsed > indexingBuffer]]
+- **One writer per active thread.** While a thread indexes, it has a `DocumentsWriterPerThread` from a pool for itself. Each of them becomes one segment, so many parallel threads make many small segments. [[W|obtained from the pool exclusively used for indexing a single document]] [[D|Each DWPT corresponds to one segment being written]]
+- **Some data skips the buffer.** Stored fields and term vectors go to files right away. [[D|Some formats write bytes to files immediately, e.g. stored fields and term vectors]]
+# scene
+rows: ["t1 t2", "b1 b2", "seg"]
+nodes:
+  t1: {t: "Write thread 1", k: actor}
+  t2: {t: "Write thread 2", k: actor}
+  b1: {t: "Buffer 1", k: strip, cells: ".|.|.|."}
+  b2: {t: "Buffer 2", k: strip, cells: ".|.|.|."}
+  seg: {t: "Segments", k: strip, cells: "_0+|.|."}
+steps:
+- {t: "Two threads index documents. Each one fills its own buffer. [[D|allocates a DWPT for this indexing thread]]", on: "t1 t2 b1 b2", fl: "t1>b1 t2>b2", set: {b1: {cells: "a*|b*|c*|."}, b2: {cells: "d*|e*|.|."}}}
+- {t: "Buffer 1 is full. It is written out as a new segment. [[D|the DWPT is checked out for flush and all changes are written to the directory]]", on: "b1 seg", fl: "b1>seg", set: {b1: {cells: ".|.|.|."}, seg: {cells: "_0+|_1*|."}}}
+- {t: "A refresh writes the rest, even if a buffer is only half full. [[N|Documents in the in-memory indexing buffer (Figure 1) are written to a new segment]]", on: "b2 seg", fl: "b2>seg", set: {b2: {cells: ".|.|.|."}, seg: {cells: "_0+|_1*|_2*"}}}
+
+@ caches | Query cache, request cache, field data | Memory
+sum: **Elasticsearch keeps three kinds of results on the heap: filters, whole answers and column lookups.** Each has its own size limit and its own moment when it becomes invalid. [[Q|The results of queries used in the filter context are cached in the node query cache]] [[R|caches the local results on each shard]] [[F|contains field data and global ordinals]]
+src: Q=e:elasticsearch/configuration-reference/node-query-cache-settings R=d:deploy-manage/distributed-architecture/shard-request-cache S=e:elasticsearch/configuration-reference/shard-request-cache-settings F=e:elasticsearch/configuration-reference/field-data-cache-settings G=e:elasticsearch/mapping-reference/eager-global-ordinals T=d:deploy-manage/production-guidance/optimize-performance/search-speed L=l:search/LRUQueryCache U=l:search/UsageTrackingQueryCachingPolicy X=e:elasticsearch/mapping-reference/text I=j:indices/IndicesQueryCache
+rel: page-cache, circuit-breakers, aggregations, doc-values, query-execution
+par: indices.queries.cache.size, indices.requests.cache.size, indices.fielddata.cache.size, index.queries.cache.enabled
+# plain
+The **query cache** remembers which documents match a filter. If you often ask for the same costly filter, such as "between January and March", the list is ready. [[Q|cached in the node query cache for fast lookup]]
+The **request cache** remembers the complete answer of a shard for the same question. It is meant for searches that only count or summarize. [[R|only cache the results of search requests where size=0]]
+The **field data cache** holds lookups that help to group by keyword values. It also holds field data for text fields, if you switch that on. [[F|used to support aggregations on certain field types]] [[X|field data is disabled by default on text fields]]
+# ops
+- **Use filters for yes or no questions.** Only queries in filter context can be cached in the query cache. Simple term queries are never cached. [[Q|Term queries and queries used outside of a filter context are not eligible for caching]]
+- **Do not use a bare `now`.** Most requests with `now` cannot be cached. Round the date to the minute or hour instead. [[R|Most queries that use now (see Date Math) cannot be cached]] [[T|rounded date]]
+- **Send the same JSON.** The key of the request cache is a hash of the whole body. A different order of keys is a different request. [[R|A hash of the whole JSON body is used as the cache key]]
+- **Field data has no size limit by default.** Only the {circuit-breakers|circuit breaker} stops it. [[F|The default cache size is unlimited]]
+- **Sizes:** the query cache takes up to 10% of the heap, the request cache 1%. [[Q|10000 queries in up to 10% of the total heap space]] [[S|as a percentage of the heap]]
+# dev
+- **The query cache works per segment.** A segment needs at least 10,000 documents and more than half the average segment size. The manual still says 3% of the shard, and this page follows the code. A merge makes entries useless. [[L|if (maxDoc < minSize)]] [[L|return maxDoc * 2 > averageTotalDocs]] [[I|cache = new ElasticsearchLRUQueryCache(count, size.getBytes())]] [[Q|at least 10000 documents and the segment has at least 3% of the total documents of a shard]] [[Q|merging segments can invalidate cached queries]]
+- **The request cache works per shard** and is invalid as soon as a refresh brings changes. [[R|Cached results are invalidated automatically whenever the shard refreshes to pick up changes]]
+- **Global ordinals.** Each segment numbers its terms on its own. To count over the whole shard, Elasticsearch builds one common numbering. It must be rebuilt when a new segment becomes visible. [[G|creates a unified mapping called global ordinals]] [[G|need to be rebuilt entirely when a new segment becomes visible]]
+- **Who pays?** By default the first search after a refresh builds them. `eager_global_ordinals` moves the cost to the refresh. [[G|loaded during search on the first time that global ordinals are needed]] [[G|shifts the cost of building global ordinals from search to index-time]]
+# scene
+rows: ["q", "rc", "qc", "seg"]
+nodes:
+  q: {t: "Dashboard search", s: "size 0, same every time", k: actor}
+  rc: {t: "Request cache of the shard", k: strip, cells: ".|."}
+  qc: {t: "Query cache of the node", k: strip, cells: ".|."}
+  seg: {t: "Segments", k: strip, cells: "big A|big B|small C"}
+steps:
+- {t: "The first search finds no cached answer and runs on all segments. [[R|each involved shard executes the search locally]]", on: "q seg", fl: "q>seg", set: {seg: {cells: "big A^|big B^|small C^"}}}
+- {t: "The shard keeps its answer. A filter that is used often is also kept for the large segments. [[R|caches the local results on each shard]] [[Q|maintains a query history to track occurrences]]", on: "rc qc", fl: "seg>rc seg>qc", set: {rc: {cells: "answer+|."}, qc: {cells: "A+|B+"}, seg: {cells: "big A|big B|small C"}}}
+- {t: "The same search again: the answer comes straight from the request cache. [[R|return results almost instantly]]", on: "q rc", fl: "rc>q", set: {rc: {cells: "answer^|."}}}
+- {t: "New documents arrive and the shard refreshes. The whole answer is invalid, but the filter lists for A and B are still good. [[R|invalidated automatically whenever the shard refreshes]] [[Q|Caching is done on a per segment basis]]", on: "rc qc seg", set: {rc: {cells: "answer~|."}, seg: {cells: "big A|big B|small C|new D*"}}}
+
+@ circuit-breakers | Circuit breakers | Memory
+sum: **Before a request takes a lot of memory, it has to ask.** If the answer would be too much, the request fails with an error, so that the node does not run out of memory. [[C|will reject further operations]] [[C|used to prevent operations from using an excessive amount of memory]]
+src: C=e:elasticsearch/configuration-reference/circuit-breaker-settings H=j:indices/breaker/HierarchyCircuitBreakerService T=d:troubleshoot/elasticsearch/circuit-breaker-errors
+rel: heap, caches, aggregations, indexing-pressure, thread-pools
+par: indices.breaker.total.limit, indices.breaker.total.use_real_memory, indices.breaker.request.limit, indices.breaker.fielddata.limit, network.breaker.inflight_requests.limit
+# plain
+A fuse at home switches off one circuit before the cables burn. Circuit breakers do the same for memory. One search fails, and the node lives on. [[C|the circuit breaker stops the operation and returns an error]]
+There are several breakers for different uses, and one parent that looks at the total. [[C|there is a parent-level breaker that specifies the total amount of memory]]
+# ops
+- **How you notice it:** HTTP status 429 and a `circuit_breaking_exception`. [[T|rejects the request with a 429 HTTP status code error]] [[T|'type': 'circuit_breaking_exception']]
+- **Do not just raise the limit.** Look for the cause first: too many buckets, field data on text, or too much traffic for the heap. Elastic advises to act when heap use stays above 85%. [[T|reduce memory pressure if usage consistently exceeds 85%]]
+- **They do not catch everything.** A node can still run out of memory. [[C|provide only incomplete protection against excessive memory usage]]
+- **Limits by default:** parent 95% of the heap, requests 60%, field data 40%. [[C|defaults to 95% of the JVM heap]] [[C|Limit for request breaker, defaults to 60% of JVM heap]] [[C|Defaults to 40% of JVM heap]]
+# dev
+- **Real memory.** By default the parent looks at the actual heap use, not only at what the breakers have counted. [[C|Determines whether the parent breaker should take real memory usage into account]] [[C|reserved by child circuit breakers (false). Defaults to true]]
+- **A last attempt.** With the G1 collector, the service first tries to trigger a garbage collection when the parent limit is exceeded, and measures again. [[T|Elasticsearch tries to free memory before it rejects an operation]] [[H|overLimitStrategy.overLimit(memoryUsed)]]
+- **In-flight requests** are counted by their size in bytes, up to 100% of the heap, so in practice the parent limit applies. [[C|bound by the limit configured for the parent circuit breaker]]
+# scene
+rows: ["r1 r2", "p", "heap"]
+nodes:
+  r1: {t: "Search A", s: "needs 2 GB for buckets", k: actor}
+  r2: {t: "Search B", s: "needs 9 GB for buckets", k: actor}
+  p: {t: "Request breaker, limit 60%", k: gauge, v: 10, m: {60: "limit"}, tone: mem}
+  heap: {t: "Heap", k: gauge, v: 45, m: {95: "parent limit"}, tone: mem}
+steps:
+- {t: "Search A asks for memory. The sum stays below both limits, so it may go on. [[C|specifies a limit for how much memory it may track]]", on: "r1 p heap", fl: "r1>p", set: {p: {v: 20}, heap: {v: 55}}}
+- {t: "Search B would exceed the request limit. It is refused before it uses the memory. [[C|per-request data structures]] [[C|reject further operations]]", on: "r2 p", fl: "r2>p", set: {p: {v: 78, tone: dirty}, r2: {s: "rejected"}}}
+- {t: "The node still runs, and search A finishes. [[C|prevent operations from using an excessive amount of memory]]", on: "r1 p heap", set: {p: {v: 0, tone: mem}, heap: {v: 45}}}
+
+@ indexing-pressure | Indexing pressure | Memory
+sum: **A node counts the bytes of all writes that are still in progress.** Above 10% of the heap it rejects new ones, so that a flood of writes cannot take the node down. [[P|This setting defaults to 10% of the heap]] [[P|When the load exceeds certain limits, new indexing work is rejected]]
+src: P=e:elasticsearch/configuration-reference/indexing-pressure-settings G=g:DistributedArchitectureGuide I=d:deploy-manage/production-guidance/optimize-performance/indexing-speed
+rel: thread-pools, circuit-breakers, primary-replica, transport
+par: indexing_pressure.memory.limit
+# plain
+A write is kept in memory until it is safe everywhere. If data comes in faster than it can be stored, these bytes pile up. [[P|the cluster can become saturated]]
+At the limit, the node answers "too many requests". The client should slow down and send the data again. [[G|bulk items are rejected with 429]] [[I|pause indexing a bit before trying again]]
+# ops
+- **Handle status 429 in your client,** with a growing, random pause. [[I|randomized exponential backoff]]
+- **Find the best batch size by testing.** Double the number of documents per bulk request until the speed no longer grows. [[I|doubling the number of documents in a bulk request]]
+- **Do not raise the limit lightly.** The default is generous, and other parts need heap too. [[P|10% default limit is generously sized]] [[P|You should only change it after careful consideration]]
+# dev
+- **Three stages count:** coordinating, primary and replica. The coordinating bytes are released only when all later stages are done. [[P|coordinating, primary, and replica]] [[P|will remain accounted for until primary and replica stages are complete]]
+- **Replicas get 1.5 times the limit.** So a node finishes replica work before it accepts new work. [[P|exceeds 1.5x the configured limit]] [[P|naturally stop accepting coordinating and primary work in favor of outstanding replica work]]
+- **Bulk bodies are read in pieces.** When pressure rises, the node stops reading from some connections. When it is too high, it rejects items. [[G|reading bytes from TCP sockets is paused for some connections]] [[G|bulk items are rejected with 429]]
+# scene
+rows: ["c", "n", "g"]
+nodes:
+  c: {t: "Bulk clients", k: actor}
+  n: {t: "Node", s: "accepts writes", c: disk}
+  g: {t: "Bytes in progress, % of heap", k: gauge, max: 20, v: 2, m: {10: "limit", 15: "limit for replicas"}, tone: mem}
+steps:
+- {t: "Writes come and go. Each one counts until all copies have answered. [[P|accounts for the bytes consumed by an indexing request]]", on: "c n g", fl: "c>n", set: {g: {v: 4}}}
+- {t: "The disks get slow. The count passes 10%, and new writes are refused. [[P|will start rejecting new indexing work at the coordinating or primary stage]]", on: "n g", set: {g: {v: 11, tone: dirty}, n: {s: "429 for new writes", c: dirty}}}
+- {t: "Replica writes from other nodes are still accepted, so running work can finish. [[P|at the replica stage when the number of outstanding replica indexing bytes exceeds 1.5x]]", on: "n g", set: {g: {v: 12}}}
+- {t: "The count falls, and the node accepts writes again. [[P|released at the end of the indexing stage]]", on: "n g", set: {g: {v: 5, tone: mem}, n: {s: "accepts writes", c: disk}}}

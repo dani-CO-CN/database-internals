@@ -1,0 +1,154 @@
+@ elections | Electing a master | Cluster coordination
+sum: **A master is elected by a strict majority of voting nodes.** Because two majorities always overlap, two masters can never both make changes. [[G|strict majority]] [[V|will not suffer from a "split-brain" inconsistency]]
+src: G=g:DistributedArchitectureGuide V=d:deploy-manage/distributed-architecture/discovery-cluster-formation/modules-discovery-voting E=j:cluster/coordination/ElectionSchedulerFactory
+rel: publication, fault-detection, nodes-roles, startup
+par: cluster.election.initial_timeout, cluster.election.back_off_time, cluster.election.max_timeout, cluster.auto_shrink_voting_configuration
+# plain
+A cluster needs one node that decides. If that node disappears, the others vote for a new one. A candidate needs **more than half** of the votes. [[G|a new one is elected from the remaining master-eligible nodes]] [[V|majority (more than half) of the nodes in the voting configuration respond]]
+Every election has a number, called the **term**. A node votes only once per term, so a term has at most one master. [[G|A term can have at most one master]] [[G|A node will never vote in the same term twice]]
+# ops
+- **Three voters at least.** High availability needs three master-eligible nodes, and at least two of them must be real candidates, not voting-only. [[V|require at least three master-eligible nodes, at least two of which are not voting-only nodes]]
+- **Never stop half of the voters at once.** The cluster would be unavailable until enough of them return. [[V|must not stop half or more of the nodes in the voting configuration at the same time]]
+- **An even number protects no better against lost nodes.** Elasticsearch leaves one node out of the voting set, so that the set stays odd. This way, one half still has a majority if the network splits in two equal parts. [[V|the cluster is still only fully tolerant to the loss of one node]] [[V|leaves one of them out of the voting configuration]] [[V|one of the halves will contain a majority of the voting configuration]]
+- **After removing a node, wait.** Voting sets adjust by themselves, but not instantly. [[V|important to wait for this adjustment to complete before you remove more nodes]]
+# dev
+- **The algorithm** is derived from Paxos and is specified in TLA+. `CoordinationState` keeps it safe, `Coordinator` keeps it moving. [[G|consensus algorithm derived from Paxos]] [[G|formally defined in a TLA+ specification]] [[G|whereas the Coordinator ensures liveness]]
+- **Pre-voting.** Before a candidate raises the term, it asks whether the others also miss the master. A node that was cut off can therefore not disturb a healthy cluster on its return. [[G|prevent a partitioned node from disrupting a healthy term]]
+- **Random delays** grow with each failed attempt, so that two candidates rarely collide. [[G|random delay that grows linearly with the number of failed attempts]]
+- **Two nodes can briefly both believe** they are the master. Only the one with the newer term can still get a majority for changes. [[G|two nodes may temporarily both believe they are the master]] [[G|at most one of them will be able to update the cluster state]]
+# scene
+rows: ["a b c", "t"]
+nodes:
+  a: {t: "Node A", s: "master, term 4", c: mem}
+  b: {t: "Node B", s: "follower, term 4", c: idle}
+  c: {t: "Node C", s: "follower, term 4", c: idle}
+  t: {t: "Votes in term 5", k: strip, cells: ".|.|."}
+steps:
+- {t: "Node A is the master. The others check it every second. [[G|sends a LeaderCheckRequest to the current master (every 1 second by default)]]", on: "a b c", fl: "b>a c>a"}
+- {t: "Node A disappears. B and C stop following it. [[G|will transition the node to CANDIDATE mode]]", on: "b c", set: {a: {c: ghost, s: "gone"}, b: {s: "candidate"}, c: {s: "candidate"}}}
+- {t: "B asks C first: do you see a master? C says no. [[G|a quorum of peers agrees that there is no active leader]]", on: "b c", fl: "b>c c>b"}
+- {t: "B starts term 5 and gets two of three votes, its own and C's. That is a majority. [[G|computes the new term: max(current, seen) + 1]] [[G|If enough JoinRequests are received to satisfy quorum]]", on: "b c t", fl: "c>b", set: {t: {cells: "B+|C+|."}}}
+- {t: "B is the master of term 5. If A returns with term 4, it cannot change anything. [[G|cluster state updates require a quorum of votes]]", on: "b", set: {b: {s: "master, term 5", c: mem}, c: {s: "follower, term 5"}, a: {c: idle, s: "back, joins B"}}}
+
+@ publication | Publishing a new cluster state | Cluster coordination
+sum: **A change counts only after a majority of voters has saved it.** The master first sends the new state, waits for enough answers, and then tells everyone to use it. [[C|collected acknowledgements from enough master-eligible nodes, the new cluster state is said to be committed]]
+src: G=g:DistributedArchitectureGuide C=d:deploy-manage/distributed-architecture/discovery-cluster-formation/cluster-state-overview X=j:cluster/coordination/FailedToCommitClusterStateException
+rel: cluster-state, elections, fsync, fault-detection
+par: cluster.publish.timeout, cluster.follower_lag.timeout
+# plain
+Imagine sending a new timetable to all offices. First you send it and ask each office to file it. When most have confirmed, you say: use it from now on. This is a **two-phase commit**. [[G|follows a two-step commit protocol]] [[C|does not yet apply the newly-received state]]
+If too few confirm in time, the master reports a failure and steps down. The change may or may not survive under the next master. [[C|the cluster state change is rejected and the elected master considers itself to have failed]] [[X|was published and may or may not have been committed]]
+# ops
+- **30 seconds** are allowed to reach the majority. After that the master gives up its job. [[C|cluster.publish.timeout setting, which defaults to 30s]] [[C|It stands down and starts trying to elect a new master node]]
+- **Lagging nodes** get 90 more seconds to apply the state and are then removed. [[C|elected master waits for the lagging nodes to catch up for a further time]]
+- **Fast disks for master-eligible nodes.** They save the state synchronously during this process. [[G|writes synchronously on the cluster coordination thread]] [[C|function of the speed of the storage on each master-eligible node]]
+# dev
+- **Diff or full.** Nodes that have the previous state get a diff. New nodes, or nodes that report an incompatible version, get the full state. [[G|the diff is sent to nodes that were already part of the cluster, while new nodes receive the full state directly]] [[G|retries with the full state]]
+- **Saved before answering.** A master-eligible node writes the state to disk before it sends its `PublishResponse`. [[G|The new state is persisted before the node sends its PublishResponse]] [[G|which writes synchronously on the cluster coordination thread]]
+- **Other nodes save later.** Nodes that cannot be master write to disk in the background. [[G|queues the disk write to a background thread]]
+- **The second answer** comes after a node has applied the state. The master then applies it itself, last. [[G|will try waiting for all nodes to apply the new state before applying its own state]]
+# scene
+rows: ["m", "v1 v2", "d"]
+nodes:
+  m: {t: "Master", s: "has state 42", k: actor}
+  v1: {t: "Voter 2", s: "uses 41", c: idle}
+  v2: {t: "Voter 3", s: "uses 41", c: idle}
+  d: {t: "Data node", s: "uses 41", c: idle}
+steps:
+- {t: "Phase 1. The master sends the difference between 41 and 42 to all nodes. [[G|the diff is sent to nodes that were already part of the cluster]]", on: "m v1 v2 d", fl: "m>v1 m>v2 m>d"}
+- {t: "Voter 2 saves it and answers. Nobody uses it yet. [[G|have persisted the new state but have not yet applied it]]", on: "v1 m", fl: "v1>m", set: {v1: {s: "saved 42, uses 41", c: disk}}}
+- {t: "Master and voter 2 are two of three voters. The state is now committed, even though voter 3 is slow. [[G|enough PublishResponses from master-eligible nodes to satisfy quorum]]", on: "m v1", set: {m: {s: "42 is committed"}}}
+- {t: "Phase 2. The master tells the nodes to apply it. [[C|instructing nodes to apply the now-committed state]]", on: "m v1 v2 d", fl: "m>v1 m>v2 m>d", set: {v1: {s: "uses 42", c: mem}, v2: {s: "uses 42", c: mem}, d: {s: "uses 42", c: mem}}}
+
+@ fault-detection | Noticing dead nodes | Cluster coordination
+sum: **The master checks every node, and every node checks the master, once per second.** Three failed checks in a row count as dead. A check waits up to 10 seconds for an answer, so a silent node is removed after about half a minute. A broken connection counts at once. [[G|LeaderChecker (run by followers) and the FollowersChecker (run by the leader)]] [[G|periodically (by default every 1s)]] [[G|the check fails too many times (3 by default)]] [[K|waits for a response to a follower check before considering it to have failed. Defaults to 10s]] [[F|this situation is treated as an immediate failure]]
+src: G=g:DistributedArchitectureGuide F=d:deploy-manage/distributed-architecture/discovery-cluster-formation/cluster-fault-detection K=e:elasticsearch/configuration-reference/discovery-cluster-formation-settings D=d:deploy-manage/distributed-architecture/shard-allocation-relocation-recovery/delaying-allocation-when-node-leaves H=j:monitor/fs/FsHealthService P=d:deploy-manage/maintenance/start-stop-services/full-cluster-restart-rolling-restart-procedures
+rel: elections, fsync, peer-recovery, allocation
+par: cluster.fault_detection.follower_check.interval, cluster.fault_detection.follower_check.retry_count, cluster.fault_detection.follower_check.timeout, cluster.fault_detection.leader_check.interval, index.unassigned.node_left.delayed_timeout, monitor.fs.health.enabled
+# plain
+Computers do not say goodbye when they crash. So nodes keep asking each other: are you still there? If the answer is missing several times, the master takes the node off the list. [[F|only after a number of consecutive checks have failed]]
+Copying all data to replace a lost node is expensive. Elasticsearch waits for one minute first, because many nodes come back quickly. [[D|likely to return soon]] [[D|which defaults to 1m]]
+# ops
+- **Keep the default timings.** The documentation warns that changing them may make the cluster unstable. Look for the reason of slow nodes instead. [[K|may cause your cluster to become unstable]] [[F|Troubleshooting an unstable cluster]]
+- **Planned restarts.** First set `cluster.routing.allocation.enable` to `primaries`, so that shards are not copied for nothing. Set it back when the node has returned. [[P|You can avoid racing the clock by disabling allocation of replicas before shutting down data nodes]] [[P|"cluster.routing.allocation.enable": "primaries"]] [[P|re-enable replica allocation by restoring cluster.routing.allocation.enable to its default]]
+- **A sick disk removes a node.** Each node regularly writes and deletes a small file. If that fails, it leaves the cluster until its disk works again. [[F|removed from the cluster until the data path recovers]]
+# dev
+- **Both directions** are needed, because two nodes use two separate TCP connections. [[G|having both checks is necessary to ensure full connectivity]]
+- **The master also checks itself.** Before it answers a check, it verifies that it is healthy and still elected. [[G|will verify that its local node is healthy, that it is still the elected master]]
+- **Follower lost:** the master publishes a state without it, and its shards are given to others. [[G|will cause its shards to be reallocated to other healthy nodes]]
+- **Slow is not dead.** `FsHealthService` logs a warning when its test write takes 5 seconds or more. [[H|TimeValue.timeValueSeconds(5)]]
+# scene
+rows: ["m", "a b", "sh"]
+nodes:
+  m: {t: "Master", k: actor}
+  a: {t: "Node A", s: "healthy", c: disk}
+  b: {t: "Node B", s: "healthy", c: disk}
+  sh: {t: "Copies of shard 3", k: strip, cells: "A: replica+|B: primary+"}
+steps:
+- {t: "Once per second the master checks each node, and each node checks the master. [[G|periodically (by default every 1s)]]", on: "m a b", fl: "m>a m>b a>m b>m"}
+- {t: "Node B stops answering. One missed check changes nothing. [[F|allows these checks to occasionally fail or timeout without taking any action]]", on: "b", set: {b: {s: "1 of 3 missed", c: dirty}}}
+- {t: "After three, which takes about half a minute, the master removes B. The replica on A becomes the primary, so writes go on. [[G|the master will conclude that the node has failed]] [[D|promoting a replica shard to primary]]", on: "m a sh", set: {b: {s: "removed", c: ghost}, sh: {cells: "A: primary*|B~"}}}
+- {t: "A new replica is not built at once. The master waits one minute, in case B returns. [[D|which defaults to 1m]]", on: "m sh"}
+
+@ allocation | Allocation and balancing | Cluster coordination
+sum: **The master works out an ideal layout of all shards and moves toward it step by step.** Rules decide what is allowed, and weights decide what is best. [[G|selects incremental shard movements towards the target allocation plan]] [[G|hard constraints on shard allocation]] [[G|even out the relative weight of shards on each node]]
+src: G=g:DistributedArchitectureGuide Q=j:cluster/routing/allocation/decider/SameShardAllocationDecider A=e:elasticsearch/configuration-reference/cluster-level-shard-allocation-routing-settings W=d:deploy-manage/distributed-architecture/shard-allocation-relocation-recovery/shard-allocation-awareness S=d:deploy-manage/distributed-architecture/shard-allocation-relocation-recovery
+rel: disk-space, tiers, peer-recovery, shard-sizing, cluster-state
+par: cluster.routing.allocation.type, cluster.routing.allocation.enable, cluster.routing.allocation.balance.shard, cluster.routing.allocation.balance.write_load, cluster.routing.allocation.awareness.attributes, cluster.routing.allocation.same_shard.host, index.routing.allocation.total_shards_per_node
+# plain
+Shards must live somewhere. When a node joins or leaves, or a disk fills up, the best place can change. The master decides again and moves shards. [[S|Shard allocation is the process of assigning shard copies to nodes]] [[S|when a node joins or leaves the cluster, or when the cluster is rebalancing]]
+Some rules are absolute. For example, two copies of the same shard never sit on the same node. [[G|hard constraints on shard allocation]] [[Q|prevents multiple instances of the same shard to be allocated on the same]]
+# ops
+- **Ask why.** `GET /_cluster/allocation/explain` tells you why a shard is not assigned or does not move. [[S|Cluster allocation explain]]
+- **Zones.** Give each node an attribute with its rack or zone. Then name that attribute in `cluster.routing.allocation.awareness.attributes`. Elasticsearch now spreads the copies. [[W|Specify the location of each node with a custom node attribute]] [[W|Tell Elasticsearch to take one or more awareness attributes into account when allocating shards]] [[W|minimize the risk of losing all shard copies in the event of a failure]]
+- **Several nodes on one machine?** Set `cluster.routing.allocation.same_shard.host` to `true`, or copies may end up on the same host. [[A|Defaults to false, meaning that copies of a shard may sometimes be allocated to nodes on the same host]] [[A|If true, forbids multiple copies of a shard from being allocated to distinct nodes on the same host]]
+- **Pause it during maintenance** with `cluster.routing.allocation.enable`. [[A|Enable or disable allocation for specific kinds of shards]]
+# dev
+- **Desired balance.** The computation runs in the background and gives a target. A reconciler then starts the next allowed moves toward it. [[A|which selects the desired balance allocator]] [[G|DesiredBalanceReconciler is invoked to choose the next steps]]
+- **The weight** of a node combines shard count, shards per index, write load and disk use. [[G|Node shard weight is based on a sum of factors]]
+- **Order of work.** Unassigned shards come first, primaries before replicas. Then come shards that break a rule, then balancing. [[G|The first priority is assigning unassigned shards, primaries being more important than replicas]] [[G|The second is to move shards that violate any rule]] [[G|The third priority is to rebalance shards]]
+- **The cluster state is the work list.** The master writes the planned moves there. Data nodes pick them up and report back. [[G|cluster state is used by allocation as a fancy work queue]]
+# scene
+rows: ["m", "tgt", "n1 n2 n3"]
+nodes:
+  m: {t: "Master", k: actor}
+  tgt: {t: "Desired layout", k: strip, cells: "N1: P0 R1|N2: P1 R0|N3: -"}
+  n1: {t: "Node 1", k: strip, cells: "P0|R1"}
+  n2: {t: "Node 2", k: strip, cells: "P1|R0"}
+  n3: {t: "Node 3 (new)", k: strip, cells: ".|."}
+steps:
+- {t: "Node 3 joins and is empty. That triggers a new computation. [[G|based on the latest cluster changes (add/remove nodes]]", on: "n3"}
+- {t: "The master computes a new target in which all three nodes share the work. [[G|produce DesiredBalance instances for the cluster]]", on: "m tgt", fl: "m>tgt", set: {tgt: {cells: "N1: P0|N2: P1 R0|N3: R1*"}}}
+- {t: "Rules are checked: R1 may go to node 3, because no other copy of shard 1 is there and the disk has space. [[G|DiskThresholdDecider, that manages disk memory usage thresholds]] [[Q|prevents multiple instances of the same shard]]", on: "tgt n3"}
+- {t: "R1 moves to node 3. The data node reports back when its copy is ready. [[S|moving shard copies from one node to another]] [[G|When the data node finishes a shard change, a request is sent to the master node]]", on: "n1 n3", fl: "n1>n3", set: {n1: {cells: "P0|R1~"}, n3: {cells: "R1*|."}}}
+
+@ shard-sizing | How many shards, and how big | Cluster coordination
+sum: **Fewer, larger shards are usually better, up to about 50 GB each.** Every index, shard, segment and field has a cost. [[Z|Aim for shard sizes between 10GB and 50GB]] [[Z|Each index, shard, segment and field has overhead]]
+src: Z=d:deploy-manage/production-guidance/optimize-performance/size-shards X=e:elasticsearch/index-settings/index-modules T=e:elasticsearch/configuration-reference/thread-pool-settings M=e:elasticsearch/configuration-reference/miscellaneous-cluster-settings L=l:index/IndexWriter S=j:search/SearchService Y=j:search/internal/ContextIndexSearcher
+rel: segments, routing, tiers, hard-links, thread-pools
+par: index.number_of_shards, cluster.max_shards_per_node, cluster.routing.allocation.total_shards_per_node
+# plain
+Every shard in a search is a separate task with its own overhead. Searching a thousand 50 MB shards costs far more than searching one 50 GB shard with the same data. [[Z|a small set of large shards uses fewer resources than many small shards]] [[Z|Searching a thousand 50MB shards will be substantially more expensive]]
+Shards that are too big are a problem as well. They take long to copy when a node fails. [[Z|longer to recover]]
+# ops
+- **Aim for 10 to 50 GB** per shard, and stay below 200 million documents. [[Z|Aim for shard sizes between 10GB and 50GB]] [[Z|documents on each shard below 200 million]]
+- **Hard limits.** A shard cannot hold more than 2,147,483,519 documents, and by default a cluster accepts 1,000 non-frozen shards per data node. [[Z|2,147,483,519]] [[M|defaults to 1000 shards per non-frozen data node]]
+- **Delete whole indices, not documents.** Deleted documents stay until a merge removes them, while deleting an index frees the space at once. [[Z|will continue to use resources until it’s removed during a periodic segment merge]] [[Z|can immediately remove deleted indices directly from the file system]]
+- **The number of primaries is set at creation.** You can only change it with a new index. See {hard-links}. [[X|can only be set at index creation time]]
+- **Test with your data.** [[Z|benchmark]]
+# dev
+- **Threads per shard.** The manual says that a shard is searched by one thread. In 9.6, some searches use several threads on a large shard, and this is on by default. Each part has at least 50,000 documents, so small shards still use one thread each. A segment is not split. [[S|search.query_phase_parallel_collection_enabled]] [[S|"search.minimum_docs_per_slice", 50_000,]] [[Y|LeafReaderContextPartition::createForEntireSegment]] [[Z|Each shard runs the search on a single CPU thread]]
+- **The document limit** comes from Lucene, where a document number is an `int`. `IndexWriter.MAX_DOCS` is `Integer.MAX_VALUE - 128`. [[L|MAX_DOCS = Integer.MAX_VALUE - 128]]
+- **Heap per segment.** Some segment metadata stays on the heap, including a copy of each field name per segment. [[Z|keeps some segment metadata in heap memory]] [[Z|per-segment-per-field heap overhead includes a copy of the field name]]
+- **At most 1,024 primaries per index** by default. [[X|limited to 1024 per index]]
+# scene
+rows: ["q", "s1 s2", "t"]
+nodes:
+  q: {t: "Search", k: actor}
+  s1: {t: "100 GB in 2 shards", k: strip, cells: "50 GB|50 GB"}
+  s2: {t: "100 GB in 10 shards", k: strip, cells: "10|10|10|10|10|10|10|10|10|10"}
+  t: {t: "Search threads on the node", k: strip, cells: ".|.|.|."}
+steps:
+- {t: "Two shards need two tasks. In this simple picture each task has one thread, and the node has threads left for other searches. [[Z|Each shard runs the search on a single CPU thread]]", on: "q s1 t", fl: "q>s1", set: {t: {cells: "a^|a^|.|."}}}
+- {t: "Ten shards on the same node need ten tasks. They fill the pool, and the rest wait. [[Z|deplete a node’s search thread pool]]", on: "q s2 t", fl: "q>s2", set: {t: {cells: "b^|b^|b^|b^"}}}
+- {t: "Small shards also carry the same fixed costs again and again. [[Z|a small set of large shards uses fewer resources than many small shards]]", on: "s2"}

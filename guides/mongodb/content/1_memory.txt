@@ -1,0 +1,207 @@
+@ cache | The WiredTiger cache | Memory
+sum: **One pool of memory holds the pages being worked on.** [[W1|memory used to hold copies]] Pages are read in when needed. [[W1|reads Btree pages into the cache on demand]] Writes change them there, and disk catches up later. [[W1|flushed to storage asynchronously]]
+src: W1=w:arch-cache W2=w:arch-eviction M1=m:includes/extracts-wired-tiger R1=r:storage/wiredtiger/wiredtiger_util.cpp M2=m:core/wiredtiger M3=m:reference/command/serverStatus W3=w:arch-block T1=t:dist/api_data.py
+rel: eviction, page-in-memory, fs-cache, checkpoints
+par: wiredTigerCacheSizeGB?, wiredTigerEvictionThreadsMin, wiredTigerEvictionDirtyTargetGB, wiredTigerEvictionDirtyMaxGB
+# plain
+On disk, pages are organized to take little space. [[W1|WiredTiger organizes pages in storage to minimize storage space]] WiredTiger copies a page into memory only when something asks for it. [[W1|reads Btree pages into the cache on demand]]
+The copy in memory is laid out differently from the copy on disk: memory is arranged for speed, [[W1|optimized for fast, concurrent access]] disk is arranged for size. [[W1|WiredTiger organizes pages in storage to minimize storage space]] Every trip between them is a conversion. [[W1|has to convert between the in-memory]]
+When you change a document, the copy in memory changes and disk follows later. [[W1|flushed to storage asynchronously]] That page is now **dirty**. [[W2|Any page that has been modified since it was read from]] WiredTiger counts clean and dirty bytes separately. [[W1|tracks the space used by _clean_|tracks the space used by clean]] A clean page is simply freed, [[W1|simply frees the page's memory]] but a dirty page must first be converted and written. [[W1|must first]]
+# ops
+- **Default size.** The larger of two values: [[M1|The default WiredTiger internal cache size is the larger of]] half of (RAM minus 1 GB), or 256 MB. [[R1|otherwise use 50% of available memory]] A 4 GB machine gets 1.5 GB. [[M1|on a system with a total of 4GB]]
+- **Shared by everything.** The cache belongs to the whole `mongod`, not to a database or a collection, [[M2|entire mongod instance, not per database]] and you cannot pin documents in it. [[M2|can't pin documents]]
+- **Leave the default alone.** The manual advises against raising it. [[M1|Avoid increasing the WiredTiger internal cache size above its default]] If a machine changes size, use `--wiredTigerCacheSizePct`, [[M1|to account for memory changes from vertical scaling]] up to 80% of available memory. [[M1|percentage of up to 80%]]
+- **Evicting does not shrink the process.** Freed memory goes back to the allocator, and the memory footprint of the process stays the same. [[W1|does not reduce the application's memory footprint]]
+- **What to watch.** `bytes currently in the cache` and `tracked dirty bytes in the cache`. [[M1|For an explanation of some key cache and eviction statistics]] The first should not be greater than `maximum bytes configured`, [[M3|This value should not be greater than the maximum bytes configured]] and the second should be less than the first. [[M3|should be less than the bytes currently in the cache]]
+```js
+const c = db.serverStatus().wiredTiger.cache
+const max = c["maximum bytes configured"]
+print("used  %", 100 * c["bytes currently in the cache"] / max)
+print("dirty %", 100 * c["tracked dirty bytes in the cache"] / max)
+```
+# dev
+- **Where it lives.** One `WT_CACHE` per connection, reached through `WT_CONNECTION_IMPL`. [[W1|single WT_CACHE for each connection]] It holds the counters and the eviction settings. [[W1|contains counters and parameter settings]]
+- **How a page is reached.** Every page sits behind a `WT_REF`, [[W1|Each page in the cache is accessed via a WT_REF]] which stands for a page in memory or for one that has not been loaded. [[W1|either a page in the cache or one that has not been loaded]] Opening a tree loads its root and the first level of internal pages. [[W1|loads the root page of the Btree into memory along with]]
+- **Loading a page.** The `WT_REF` holds an address cookie. [[W3|This address cookie is stored as the addr on the associated]] The block manager turns the cookie into a buffer. [[W1|passes the page's address cookie]] WiredTiger decrypts and decompresses it if needed, [[W1|decrypts and decompresses]] then builds the index used for binary search. [[W1|indexing structures to facilitate quick binary search]]
+- **What does not count.** Data handles, cursors and sessions sit outside the cache budget. [[W1|are not considered part of the cache]]
+```flow
+read a key
+  walk WT_REFs from the root
+  page in memory?  yes: use it
+                   no:  address cookie -> block manager -> buffer
+                        decrypt, decompress
+                        allocate WT_PAGE and row index
+```
+# scene
+rows: ["app", "root:2 fill:2", "p1 p2 p3", "file"]
+nodes:
+  app: {t: "Query thread", k: actor}
+  root: {t: "Root page", s: "loaded at open", c: mem}
+  fill: {t: "Cache fill", k: gauge, v: 30, m: {80: "target 80%", 95: "95%"}}
+  p1: {t: "Leaf A", s: "in memory", c: mem}
+  p2: {t: "Leaf B", s: "not loaded", c: ghost}
+  p3: {t: "Leaf C", s: "in memory", c: mem}
+  file: {t: "Collection file on disk", s: "compressed blocks", c: disk}
+steps:
+- {t: "A query looks for a key. [[-]] The search starts at the root page, [[W1|starts from the root page]] which was loaded when the tree was opened. [[W1|loads the root page of the Btree into memory along with]]", on: "app root", fl: "app>root"}
+- {t: "The root points to leaf B, but leaf B is not in memory. [[-]] WiredTiger must fetch it before it can continue. [[W1|encounters a page that is not in memory]]", on: "p2", fl: "root>p2"}
+- {t: "The block manager reads the block. [[W1|passes the page's address cookie]] WiredTiger decompresses it [[W1|decrypts and decompresses]] and builds the in-memory page. [[W1|it allocates an internal table with one entry for each entry]]", on: "file p2", fl: "file>p2", set: {p2: {s: "in memory", c: mem}, fill: {v: 48}}}
+- {t: "A write changes a document on leaf A. [[-]] Only memory changes for now, [[W1|flushed to storage asynchronously]] so the page is dirty. [[W2|Any page that has been modified since it was read from]]", on: "p1", set: {p1: {s: "dirty", c: dirty}, fill: {v: 55}}}
+- {t: "More pages arrive and the fill level climbs. [[-]] At the target, eviction starts to clear space. [[W2|Eviction worker threads are active when the cache contains at least]] [[T1|Config('eviction_target', '80']]", on: "fill", set: {fill: {v: 82}}}
+- {t: "Leaf C is clean, so its memory is simply freed. [[W1|simply frees the page's memory]] Leaf A is dirty and has to be written out first. [[W1|must first]]", on: "p1 p3 file", fl: "p1>file", set: {p3: {s: "freed", c: ghost}, p1: {s: "written, then freed", c: ghost}, fill: {v: 60}}}
+
+@ page-in-memory | A page in memory | Memory
+sum: **A page is an image from disk plus a list of changes.** [[W1|pointer to a buffer that contains the on-disk page image]] [[W1|adds a WT_PAGE_MODIFY structure]] Updates do not change the image, which stays the version of the last write to disk. [[W2|the version that was chosen to be written to disk in]] They are kept in small linked structures next to it. [[W1|chains them together in a linked list]] [[W1|skip lists represented by WT_INSERT]]
+src: W1=w:arch-cache W2=w:arch-transaction R1=r:storage/wiredtiger/wiredtiger_record_store.h R2=r:storage/wiredtiger/wiredtiger_record_store.cpp T1=t:dist/api_data.py
+rel: cache, btree, update-chains, eviction
+par: wiredTigerCursorCacheSize
+# plain
+Think of a printed page with sticky notes. [[-]] The print is the version that came from disk. [[W1|pointer to a buffer that contains the on-disk page image]] Each change is a new note, and the notes for one line hang together [[W1|chains them together in a linked list]] with the newest on top. [[W2|newest update at the head]]
+A brand new record has no printed line, so it goes into the gap between two lines. [[W1|skip lists represented by WT_INSERT]] WiredTiger keeps a separate sorted list for every gap. [[W1|separate skiplist for the gap between each pair of keys]]
+Deleting a record also adds a note: a special marker called a **tombstone**. [[W1|special tombstone value]]
+# ops
+- **Many threads, few locks.** Almost all operations on these structures are lock-free, which allows a high level of concurrency. [[W1|Almost all operations on these data structures are lock-free]]
+- **Pages can grow large in memory.** For collections MongoDB sets the maximum to 10 MB per page. [[R1|memoryPageMax{"10M"}]] [[R2|memory_page_max=]] WiredTiger's own default is 5 MB. [[T1|'memory_page_max', '5MB']] [[T1|the maximum size a page can grow to in memory]] The limit is soft. [[T1|This limit is soft - it is possible for]]
+- **Hot documents build chains.** Repeated updates to one item are chained in a list. [[W1|chains them together in a linked list]] A reader walks that list from the newest entry [[W2|newest update at the head]] until it finds one it may see. [[W2|traverses all the updates of that key still in memory]]
+# dev
+- **The page.** `WT_PAGE` holds the disk image, already decrypted and decompressed. [[W1|pointer to a buffer that contains the on-disk page image]] A row-store leaf adds an array of `WT_ROW`, one per record. [[W1|array of WT_ROW structures]]
+- **The changes.** The first modification allocates `WT_PAGE_MODIFY`. [[W1|adds a WT_PAGE_MODIFY structure]] It carries an array of `WT_UPDATE` pointers, one per existing record, [[W1|array of WT_UPDATE pointers]] and an array of `WT_INSERT` skip lists for new ones. [[W1|skip lists represented by WT_INSERT]]
+- **Internal pages.** They hold an array of `WT_REF`, [[W1|internal Btree page will have an array of WT_REF]] one entry for each entry on the page. [[W1|it allocates an internal table with one entry for each entry]]
+```flow
+WT_BTREE
+  root WT_REF -> WT_PAGE (internal)
+    WT_REF[]  -> WT_PAGE (row-store leaf)
+                   disk image
+                   WT_ROW[]
+                   WT_PAGE_MODIFY
+                     WT_UPDATE*[]   changes to existing rows
+                     WT_INSERT[]    skip list per gap
+```
+# scene
+rows: ["row", "k1 k2 k3", "u1 gap u3", "u1b . u3b"]
+nodes:
+  row: {t: "Page image from disk", k: strip, cells: "ann|bob|eve"}
+  k1: {t: "row ann", s: "WT_ROW", c: mem}
+  k2: {t: "gap", s: "between bob and eve", c: ghost}
+  k3: {t: "row eve", s: "WT_ROW", c: mem}
+  u1: {t: "ann v2", s: "WT_UPDATE", c: dirty, hide: true}
+  u1b: {t: "ann v3", s: "WT_UPDATE", c: dirty, hide: true}
+  gap: {t: "cat", s: "WT_INSERT", c: dirty, hide: true}
+  u3: {t: "tombstone", s: "delete of eve", c: dirty, hide: true}
+  u3b: {t: "", hide: true}
+steps:
+- {t: "A leaf page has just been read. [[-]] It has one WT_ROW entry per record [[W1|array of WT_ROW structures]] and no changes. [[W1|The first time WiredTiger needs to modify]]", on: "row k1 k3"}
+- {t: "Someone updates ann. [[-]] The first change to the page allocates the structures that track changes. [[W1|The first time WiredTiger needs to modify]]", on: "u1", show: "u1", fl: "k1>u1"}
+- {t: "Ann is updated again. [[-]] The new version joins the same chain, [[W1|chains them together in a linked list]] at the head. [[W2|newest update at the head]] The image keeps the version last written to disk. [[W2|the version that was chosen to be written to disk in]]", on: "u1b", show: "u1b", fl: "u1>u1b"}
+- {t: "A new record, cat, belongs between bob and eve, so it goes into the skip list for that gap. [[W1|separate skiplist for the gap between each pair of keys]]", on: "gap", show: "gap", fl: "k2>gap"}
+- {t: "Eve is deleted. [[-]] The delete is an update that carries a tombstone. [[W1|special tombstone value]]", on: "u3", show: "u3", fl: "k3>u3"}
+
+@ eviction | Eviction | Memory
+sum: **Background threads keep the cache below its limits, and your queries help when they fall behind.** [[W1|keep the cache in the margin]] [[W1|application threads are also forced]] Two pairs of percentages, for total and for dirty content, decide who does the work. [[T1|'eviction_target', '80']] [[T1|'eviction_trigger', '95']] [[T1|'eviction_dirty_target', '5']] [[T1|'eviction_dirty_trigger', '20']]
+src: W1=w:arch-eviction T1=t:dist/api_data.py W2=w:arch-cache R1=r:storage/wiredtiger/README R2=r:storage/wiredtiger/wiredtiger_global_options.idl T2=t:dist/stat_data.py M1=m:includes/extracts-wired-tiger
+rel: cache, history-store, cache-pressure, checkpoints
+par: wiredTigerEvictionThreadsMin, wiredTigerEvictionThreadsMax, wiredTigerEvictionDirtyTargetGB, wiredTigerEvictionDirtyMaxGB
+# plain
+When the cache runs low on space, pages must leave. [[W2|When the cache runs low on space, Eviction removes unneeded pages]] One thread walks the trees and looks for candidates. [[W1|The eviction server's goal]] [[W1|It has to walk the pages in a tree]] It picks the pages that have not been used for the longest time. [[W1|takes one-third oldest]] Other threads take pages from that list and remove them. [[W1|pop the pages from the queues]]
+Two limits matter. [[W1|the target size must be lower than its trigger size]] At the lower one, the **target**, worker threads begin to clean. [[W1|Eviction worker threads are active when]] At the higher one, the **trigger**, the threads that run your queries must help. [[W1|level at which application threads start]] Their own work waits until the cache is back in range. [[R1|block application threads from performing their work until cache returns]]
+Dirty data has its own pair of limits. [[W1|only apply to dirty data in cache]] They are much lower, 5% and 20%. [[T1|'eviction_dirty_target', '5']] [[T1|'eviction_dirty_trigger', '20']] At the upper one application threads are throttled. [[W1|throttled if the percentage of dirty data]] A dirty page must be written before it can leave. [[W2|To remove a dirty page, WiredTiger must first]]
+# ops
+- **The defaults.** Total content: target 80%, [[T1|'eviction_target', '80']] trigger 95%. [[T1|'eviction_trigger', '95']] Dirty content: target 5%, [[T1|'eviction_dirty_target', '5']] trigger 20%. [[T1|'eviction_dirty_trigger', '20']]
+- **A third pair covers updates.** The target is half of the dirty target by default, [[T1|Calculated as half of \c eviction_dirty_target|Calculated as half of]] unless precise checkpoints are on. [[T1|unless precise checkpoints are enabled, in which case it is]] The trigger is half of the dirty trigger. [[T1|of \c eviction_dirty_trigger by default]]
+- **Threads.** `mongod` starts eviction with a minimum [[R2|minimum number of threads that the WiredTiger instance]] of 4 and a maximum [[R2|maximum number of threads that the WiredTiger instance]] of 4 workers. [[R2|default: 4]] Both can be changed at runtime, [[R2|on_update: "WiredTigerKVEngine::updateEvictionThreadsMax"]] up to 64. [[R2|lte: 64]]
+- **The number to watch.** `page evict attempts by application threads`. [[T2|page evict attempts by application threads]] If it keeps rising, client operations are doing eviction work before they can go on. [[W1|application threads are also forced]] The manual uses the name `pages evicted by application threads`. [[M1|"pages evicted by application threads"]]
+```js
+const c = db.serverStatus().wiredTiger.cache
+c["page evict attempts by application threads"]
+c["unmodified pages evicted"]
+```
+# dev
+- **Three queues.** Two ordinary queues and one urgent queue. [[W1|two ordinary queues and one urgent]] The urgent one is served first. [[W1|take precedence]]
+- **Approximate LRU.** [[W1|approximate Least Recently Used]] The server walks one tree after another and remembers its position. [[W1|remembers where it was in a tree]] It sorts candidates by last access and keeps the oldest third. [[W1|takes one-third oldest]]
+- **Clean page.** Dropped from memory. [[W1|directly removed from the memory]] The disk copy is unchanged. [[W1|the page remains solely on the disk unchanged]]
+- **Dirty page.** Reconciled: [[W1|goes through reconciliation]] obsolete versions are discarded, the latest value goes to the data file, older values go to the {history-store|history store}. [[W1|latest value goes to the data store]]
+- **Exclusive access.** Eviction locks the page so that no reader can start using it in the middle. [[W1|lock and get exclusive access]]
+```flow
+eviction server
+  for each tree: walk pages, collect candidates
+  sort by last access, keep the oldest third
+  push to ordinary queue
+eviction worker
+  pop page (urgent queue first)
+  clean: free it
+  dirty: reconcile -> block manager write
+```
+# scene
+rows: ["app server:1.4", "queue", "w1 w2", "total dirty"]
+nodes:
+  app: {t: "Query thread", k: actor}
+  server: {t: "Eviction server", s: "walks the trees", k: actor}
+  queue: {t: "Eviction queue, oldest first", k: strip, cells: ".|.|.|.|."}
+  w1: {t: "Worker 1", k: actor}
+  w2: {t: "Worker 2", k: actor}
+  total: {t: "Cache used", k: gauge, v: 70, m: {80: "80", 95: "95"}}
+  dirty: {t: "Dirty", k: gauge, v: 3, max: 25, tone: dirty, m: {5: "5", 20: "20"}}
+steps:
+- {t: "The cache is 70% full and 3% dirty. [[-]] Both are below target, 80% [[T1|'eviction_target', '80']] and 5%, [[T1|'eviction_dirty_target', '5']] so the workers rest. [[R1|cache < target : no eviction occurs]]", on: "total dirty"}
+- {t: "Use passes 80%. [[T1|'eviction_target', '80']] The server walks the trees and queues the least recently used pages. [[W1|takes one-third oldest]] [[W1|approximate Least Recently Used]]", on: "server queue", fl: "server>queue", set: {total: {v: 83}, queue: {cells: "A|B*|C|D*|E"}}}
+- {t: "Workers pop pages. [[W1|pop the pages from the queues]] A and C are clean, so they are dropped. [[W1|directly removed from the memory]] B is dirty and must be written first. [[W1|goes through reconciliation]] [[W2|To remove a dirty page, WiredTiger must first]]", on: "w1 w2", fl: "queue>w1 queue>w2", set: {queue: {cells: ".|.|.|D*|E"}, total: {v: 79}}}
+- {t: "A burst of writes arrives faster than the workers can clean. [[W1|unable to reduce the cache content]] Dirty data reaches 20%, the trigger. [[T1|'eviction_dirty_trigger', '20']]", on: "dirty", set: {dirty: {v: 20.5}, total: {v: 88}, queue: {cells: "F*|G*|H*|D*|E"}}}
+- {t: "Now the query thread must evict pages itself before it may continue. [[W1|application threads are also forced]] [[W1|throttled if the percentage of dirty data]] Its own work waits. [[R1|block application threads from performing their work until cache returns]]", on: "app queue", fl: "app>queue"}
+- {t: "The backlog clears and the cache is back in range, so the query thread returns to its own work. [[R1|block application threads from performing their work until cache returns]]", on: "app", set: {dirty: {v: 4}, total: {v: 78}, queue: {cells: ".|.|.|.|E"}}}
+
+@ cache-pressure | When the cache cannot keep up | Memory
+sum: **If uncommitted work fills the cache, MongoDB rolls work back.** [[R1|If enough of these transactions fill the cache, none will be evicted]] [[R2|excessively rolled-back in the storage engine due to cache pressure]] Which error you see depends on how much of the changed data in the cache belongs to your operation. [[R2|threshold on the proportion of total dirty cache bytes]]
+src: R1=r:storage/wiredtiger R2=r:storage W1=w:arch-transaction R3=r:shard_role/lock_manager/exception_util.cpp R4=r:storage/wiredtiger/wiredtiger_global_options.idl R5=r:storage/wiredtiger/wiredtiger_error_util.cpp
+rel: eviction, write-conflicts, transactions, admission
+par: temporarilyUnavailableMaxRetries, temporarilyUnavailableBackoffBaseMs, transactionTooLargeForCacheThreshold
+# plain
+WiredTiger keeps all changes of an open transaction in memory. [[W1|happen in memory in WiredTiger]] [[W1|size of the transaction must fit in memory]] A transaction that is too large, or that stays open too long, holds cache space that cannot be freed until it ends. [[R1|periods of unavailability in the presence of large, long-running transactions]] [[R1|its state is held in-memory and it can not be evicted]]
+When that causes trouble, the storage engine rolls the operation back. [[R2|excessively rolled-back in the storage engine due to cache pressure]] MongoDB then retries it, [[R2|retry the operation internally at most]] or tells you that it is unlikely ever to fit. [[R2|unlikely to ever complete]]
+# ops
+- **`WriteConflict`.** Two operations changed the same document at the same time. [[R2|more than one operation stages an uncommitted write]] For most writes, MongoDB retries with a growing pause until the write succeeds. [[R2|bounded exponential back-off]] This is how optimistic concurrency control works. [[R2|optimistic concurrency control because it allows un-contended writes]]
+- **`TemporarilyUnavailable`.** The operation was rolled back because of cache pressure. [[R2|excessively rolled-back in the storage engine due to cache pressure]] Since 6.0 it is retried a limited number of times [[R2|retry the operation internally at most]] and then returned to the client. [[R2|escape the handler and be returned]]
+- **`TransactionTooLargeForCache`.** The operation is unlikely to fit even if nothing else runs on the server. [[R2|unlikely to ever complete]] On a primary it is not retried. [[R3|Surface error on primaries]]
+- **Inside a multi-document transaction** the client gets a `WriteConflict` instead of `TemporarilyUnavailable`, without an internal retry. [[R2|does not apply to multi-document transactions]] Since 6.3 it can also get `TransactionTooLargeForCache`. [[R2|Prior to 6.3, or when TransactionTooLargeForCacheException is disabled]]
+# dev
+- **One family.** All three derive from `StorageUnavailableException`. [[R2|base of exceptions related to concurrency]] The `writeConflictRetry` helper handles them. [[R2|using the writeConflictRetry helper]]
+- **The too-large test.** After a rollback, the server compares the transaction's dirty bytes with the total dirty bytes in the cache. [[R2|proportion of total dirty cache bytes]] The default threshold is 0.75, [[R4|default: 0.75]] and 1.0 turns the test off. [[R2|Setting this threshold to its maximum value]]
+- **On secondaries** the too-large error always becomes a write conflict. [[R2|which retries faster, to avoid stalling]] That is retried faster, so that replication does not stall longer than necessary. [[R2|which retries faster, to avoid stalling]]
+# scene
+rows: ["t1 t2", "dirty", "out"]
+nodes:
+  t1: {t: "Small update", k: actor}
+  t2: {t: "Huge update", s: "one storage transaction", k: actor}
+  dirty: {t: "Huge update: share of all dirty bytes, %", k: gauge, v: 5, max: 100, tone: dirty, m: {75: "75"}}
+  out: {t: "Outcome", s: "running"}
+steps:
+- {t: "Two operations run. [[-]] Everything they change stays in memory until commit. [[W1|happen in memory in WiredTiger]]", on: "t1 t2", fl: "t2>dirty", set: {dirty: {v: 40}}}
+- {t: "The huge update changes more and more. [[-]] Its state cannot be evicted until it ends. [[R1|its state is held in-memory and it can not be evicted]]", on: "t2 dirty", fl: "t2>dirty", set: {dirty: {v: 60}}}
+- {t: "The cache is under pressure, and the storage engine rolls the update back. [[R2|excessively rolled-back in the storage engine due to cache pressure]]", on: "out", set: {out: {s: "rolled back", c: ghost}}}
+- {t: "Its share was 75% or less, [[R5|return txnBytesDirtyOverCacheBytesDirty > threshold]] [[R4|default: 0.75]] so MongoDB waits and then tries again, up to a fixed number of times. [[R2|retry the operation internally at most]]", on: "dirty out", set: {out: {s: "TemporarilyUnavailable, retrying", c: dirty}}}
+- {t: "Another time its share is above 75%. [[R5|return txnBytesDirtyOverCacheBytesDirty > threshold]] [[R4|default: 0.75]] Then a primary does not retry, and the client gets the error. [[R3|Surface error on primaries]]", on: "dirty out", set: {dirty: {v: 90}, out: {s: "TransactionTooLargeForCache", c: ghost}}}
+
+@ fs-cache | Two caches: WiredTiger and the OS | Memory
+sum: **The same data can sit in memory twice, in two formats.** [[M1|utilizes both the WiredTiger internal cache and the filesystem cache]] WiredTiger holds collection data uncompressed. [[M1|Collection data in the WiredTiger internal cache is uncompressed]] The operating system holds it as it is on disk. [[M1|same as the on-disk format, including benefits of any compression]]
+src: M1=m:includes/extracts-wired-tiger W1=w:arch-cache
+rel: cache, compression, eviction
+par: wiredTigerCacheSizeGB?
+# plain
+By default MongoDB does not take all of the memory for its own cache: it takes half of the RAM above 1 GB, or 0.256 GB if that is more. [[M1|50% of (RAM - 1GB), or]] [[M1|0.256 GB]] The filesystem cache uses the free memory that is left. [[M1|automatically uses all free memory that is not used by the WiredTiger cache]] [[M1|used by the operating system to reduce disk I/O]]
+A page that has left the WiredTiger cache may still be in the operating system's cache. [[M1|utilizes both the WiredTiger internal cache and the filesystem cache]] Then no disk read is needed. [[M1|used by the operating system to reduce disk I/O]] The page only has to be decompressed, because that cache holds the form that is on disk. [[M1|same as the on-disk format, including benefits of any compression]] [[W1|decrypts and decompresses]]
+# ops
+- **Compressed there, not here.** Collections are uncompressed in the WiredTiger cache [[M1|Collection data in the WiredTiger internal cache is uncompressed]] and compressed in the filesystem cache, if the data files are compressed. [[M1|same as the on-disk format, including benefits of any compression]]
+- **Indexes keep part of their savings.** Prefix compression still applies to indexes in the WiredTiger cache. [[M1|can still take advantage of index prefix compression]]
+- **A bigger cache is not free.** The filesystem cache gets only the memory that the WiredTiger cache and other processes do not use. [[M1|automatically uses all free memory that is not used by the WiredTiger cache]] The filesystem cache holds data in the form that is on disk, so it benefits from compression. [[M1|same as the on-disk format, including benefits of any compression]] The manual warns against going above the default. [[M1|Avoid increasing the WiredTiger internal cache size above its default]]
+# dev
+- **Temporary buffers.** The memory used to read or write the disk form of a page is allocated only for the I/O and is not counted in the cache. [[W1|only allocated temporarily during the I/O]]
+# scene
+rows: ["q", "wt", "os", "disk"]
+nodes:
+  q: {t: "Query thread", k: actor}
+  wt: {t: "WiredTiger cache, uncompressed", k: strip, cells: "A|B|.|."}
+  os: {t: "Filesystem cache, compressed", k: strip, c: disk, cells: "a|b|c|d|e|f"}
+  disk: {t: "Data file", k: strip, c: disk, cells: "a|b|c|d|e|f|g|h"}
+steps:
+- {t: "Page A is in the WiredTiger cache. [[-]] The query uses it directly. [[W1|copies of recently accessed]]", on: "q wt", fl: "wt>q"}
+- {t: "Page C is not, but its compressed block is in the filesystem cache. [[M1|same as the on-disk format, including benefits of any compression]] No disk read is needed. [[M1|used by the operating system to reduce disk I/O]]", on: "os wt", fl: "os>wt", set: {wt: {cells: "A|B|C^|."}}}
+- {t: "Page G is in neither. [[-]] It is read from disk [[W1|encounters a page that is not in memory, it loads that page from storage]] and passes through both. [[M1|utilizes both the WiredTiger internal cache and the filesystem cache]]", on: "disk os wt", fl: "disk>os os>wt", set: {os: {cells: "b|c|d|e|f|g^"}, wt: {cells: "A|B|C|G^"}}}

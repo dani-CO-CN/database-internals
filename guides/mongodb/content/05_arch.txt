@@ -1,0 +1,197 @@
+@ connections | Connections and the wire protocol | Architecture
+sum: **Clients speak to MongoDB in binary messages over TCP.** [[M1|simple socket-based, request-response style]] [[M1|Clients communicate with the database server through a regular TCP/IP socket]] Each message has a small header followed by its data. [[M1|In general, each message consists of a standard message header]] The body is a BSON object. [[M1|A body section is encoded as a single BSON object]]
+src: M1=m:reference/mongodb-wire-protocol R1=r:auth R2=r:transport M2=m:core/document M3=m:administration/connection-pool-overview R3=r:repl
+rel: authentication, tls, life-of-a-read, admission
+par: maxIncomingConnections?, net.compression.compressors?
+# plain
+Opening a connection is the start of a conversation. [[-]] The client says hello and proves who it is. [[R1|begins with the client sending a cmdHello]] After that, requests and responses alternate. [[M1|simple socket-based, request-response style]] The server works on one request per connection at a time. [[R2|can only have one WorkItem in progress at a time]]
+What travels is BSON, [[M1|A body section is encoded as a single BSON object]] a binary form of JSON. [[M2|BSON is a binary representation of JSON]] It is the same format that MongoDB stores. [[M2|MongoDB stores data records as BSON]]
+# ops
+- **Default port 27017.** [[M1|The default port number for mongod and mongos]]
+- **Messages can be compressed** with snappy, [[M1|compressed using snappy]] zlib [[M1|compressed using zlib]] or zstd. [[M1|compressed using zstd]]
+- **Reuse connections.** After a new connection the client has to authenticate, [[R1|begins with the client sending a cmdHello]] which typically takes one to three round trips. [[R1|1 to 3 round trip conversation]] Drivers keep a pool of open connections, [[M3|A connection pool is a cache of open]] which lowers latency. [[M3|reduces application latency and the number of new connections created]]
+```js
+db.serverStatus().connections
+```
+# dev
+- **Header.** Four 32-bit integers: length, request id, response-to, opcode. [[M1|struct MsgHeader]] Little-endian. [[M1|little-endian byte order]]
+- **`OP_MSG`** is used for requests and for replies. [[M1|MongoDB uses the OP_MSG opcode for both]] It has flag bits, [[M1|flagBits integer is a bitmask encoding flags]] one or more sections, [[M1|contains one or more sections]] and an optional CRC-32C. [[M1|optional CRC-32C checksum, as]]
+- **`moreToCome`** announces that another message follows without a new request. [[M1|Another message will follow this one without further action]] A request with several replies is called an exhaust command. [[R2|A request that can produce multiple responses is an "exhaust" command]] Secondaries fetch the oplog this way. [[R3|establish an exhaust cursor]]
+- **In the server.** A `Session` moves messages, and a `SessionWorkflow` organizes them into the MongoDB protocol, [[R2|organizes these into a higher layer]] as requests and responses. [[R2|into simple request and response sequences represented internally as WorkItem objects]]
+# scene
+rows: ["cl", "hdr", "body", "srv"]
+nodes:
+  cl: {t: "Driver", s: "connected", k: actor}
+  hdr: {t: "Header, 16 bytes", k: strip, cells: ".|.|.|."}
+  body: {t: "Body", k: strip, cells: ".|.|."}
+  srv: {t: "mongod", s: "SessionWorkflow", k: actor}
+steps:
+- {t: "The driver has a command to send. [[R2|issues commands, and receives responses]]", on: "cl"}
+- {t: "The header says how long the message is, gives it a number, and names the format, [[M1|struct MsgHeader]] here OP_MSG. [[M1|MongoDB uses the OP_MSG opcode for both]]", on: "hdr", fl: "cl>hdr", set: {hdr: {cells: "length|id 7|reply to 0|2013"}}}
+- {t: "The body has flags and one or more sections. [[M1|flagBits integer is a bitmask encoding flags]] [[M1|contains one or more sections]] One of them, the body section, holds the command [[M1|standard command request and reply body]] as BSON. [[M1|A body section is encoded as a single BSON object]]", on: "body", set: {body: {cells: "flags|{find: …}|crc"}}}
+- {t: "The server reads it and runs the command. [[R2|sent to the ServiceEntryPoint::handleRequest function]] It will not work on another from this connection until it is done. [[R2|can only have one WorkItem in progress at a time]]", on: "srv", fl: "body>srv", set: {srv: {s: "working"}}}
+- {t: "The reply has the same form, [[M1|MongoDB uses the OP_MSG opcode for both]] and its reply-to field points to request 7. [[M1|struct MsgHeader]]", on: "hdr cl", fl: "hdr>cl", set: {hdr: {cells: "length|id 91|reply to 7^|2013"}, body: {cells: "flags|{ok: 1, …}|crc"}, srv: {s: "idle"}}}
+
+@ catalog | The catalog | Architecture
+sum: **A table called `_mdb_catalog` knows which file belongs to which collection.** [[R1|with the _mdb_catalog ident]] [[R1|a mapping from logical user-level namespaces to durable storage engine entities]] It is a table with BSON documents, each describing a collection and its indexes. [[R1|persisted as a table with BSON documents]]
+src: R1=r:shard_role/shard_catalog R2=r:storage R3=r:storage/wiredtiger R4=r:storage/wiredtiger/README
+rel: files, index-builds, recovery, locks
+# plain
+The catalog is the table of contents. [[-]] For each collection it describes the options and the indexes. [[R1|describes the properties of a collection and its indexes]] It also maps names to idents, [[R2|map application-layer names to storage engine idents]] and each ident is a table in its own `.wt` file. [[R2|idents are implemented as tables and, each with a .wt file]]
+A copy is kept in memory, because that is quicker to use. [[R1|An in-memory catalog caches this data]]
+# ops
+- **Look inside** with `$listCatalog`. [[R1|used to inspect the contents of the durable catalog]] It shows the idents [[R1|"list_catalog.simple", "ident"]] and also whether an index is ready. [[R1|"ready" : true, "multikey" : false, "multikeyPaths"]]
+- **Dropping happens in two phases.** [[R1|Collections and indexes are dropped in two phases]] The catalog entry goes first. [[R1|The first phase removes the catalog entry associated]] The data is deleted later, when the drop can no longer be rolled back and nobody uses the table. [[R1|will be dropped when both the drop timestamp becomes]]
+```js
+db.getSiblingDB("admin").aggregate([{ $listCatalog: {} }])
+```
+# dev
+- **Creating a collection takes two steps that cannot be one.** [[R3|requires two WT operations that cannot be made atomic]] First the WiredTiger table, then the catalog entry. [[R4|A WT table must be created with WT_SESSION::create and]] [[R3|Update _mdb_catalog to reference the table]] After a crash in between, the table is dangling and can be deleted at the next start. [[R3|the WT table is dangling and can be safely deleted]]
+- **Fields.** `ns`, `ident`, `idxIdent` and `md`. [[R1|Knows only about top-level BSON fields]]
+- **Not journaled.** Catalog changes become durable with a checkpoint. [[R3|the _mdb_catalog is not logged]]
+# scene
+rows: ["u", "cat", "t1 t2", "note"]
+nodes:
+  u: {t: "createCollection(\"orders\")", k: actor}
+  cat: {t: "_mdb_catalog", k: strip, c: disk, cells: "users|."}
+  t1: {t: "collection-1f3…wt", s: "users", c: disk}
+  t2: {t: "collection-8a3…wt", s: "", c: ghost}
+  note: {t: "If it crashes now", s: "nothing to clean up"}
+steps:
+- {t: "The user asks for a new collection. [[R1|The user issues db.createCollection]]", on: "u"}
+- {t: "First, the table is created. [[R3|A WT table must be created with WT_SESSION::create]] The catalog does not know it yet. [[R4|the WT table is dangling and can be safely deleted]]", on: "t2 note", fl: "u>t2", set: {t2: {s: "new, unknown", c: dirty}, note: {s: "the table is dropped at the next start"}}}
+- {t: "Then the catalog entry is written. [[R3|Update _mdb_catalog to reference the table]] Only now has the creation succeeded. [[R4|those steps, the collection/index creation never succeeded]]", on: "cat", fl: "cat>t2", set: {cat: {cells: "users|orders*"}, t2: {s: "orders", c: disk}, note: {s: "both or neither, after recovery"}}}
+- {t: "A drop works in reverse: [[R3|follows the same pattern, but in reverse]] first the entry, [[R3|Delete the table from the _mdb_catalog]] then the table. [[R1|The second phase of drop deletes the data]]", on: "cat t2", set: {cat: {cells: "users|orders~"}, t2: {s: "waiting to be deleted", c: ghost}}}
+
+@ startup-shutdown | Starting up and shutting down | Architecture
+sum: **A clean shutdown finishes the work and writes all data to the data files.** [[M1|flushes all data to data files, and closes all data files]] After that the log does not need to be replayed at the next start. [[W1|recovery determines that the log does not need to be replayed]]
+src: M1=m:tutorial/manage-mongodb-processes W1=w:arch-logging M2=m:includes/quiesce-period R1=r:storage R2=r:repl/replication_coordinator_impl.idl M3=m:tutorial/perform-maintenance-on-replica-set-members R3=r:repl R4=r:storage/wiredtiger/README
+rel: recovery, elections, checkpoints, catalog
+par: shutdownTimeoutMillisForSignaledShutdown
+# plain
+A primary that is told to stop first tries to hand its job to a secondary. [[M2|Attempts to step down to a secondary]] Then it accepts no new connections [[M2|Clients cannot open new connections to a mongod or mongos]] and gives running operations some time to end. [[M2|allow any ongoing database operations to complete]]
+At the next start the server opens the last checkpoint. [[R1|open the storage engine at the last-made data checkpoint]] WiredTiger always runs recovery [[W1|will always run recovery]] and replays its log if the shutdown was not clean. [[W1|recovery replays all operations from the LSN]] Then replication recovery brings the collection data in line with the oplog. [[R1|getting collection data in sync with the oplog]]
+# ops
+- **Use SIGTERM or `db.shutdownServer()`,** [[M1|To ensure a clean shutdown, always shutdown mongod instances]] [[M1|Shut down the mongod from mongosh using the shutdownServer() method]] [[M1|kill <mongod process ID> kill -2 <mongod process ID>]] never `kill -9`. [[M1|Never use kill -9 (i.e. SIGKILL) to terminate]] After SIGTERM the server takes a limited time to step down and let operations finish, [[R2|The time taken for stepdown and quiesce mode at shutdown]] 15 seconds by default. [[R2|default: 15000]] Then it ends the rest. [[M2|Ends any remaining database operations]]
+- **Restart secondaries first,** and the primary last. [[M3|starting with a secondary member, perform]] When a primary steps down it chooses a secondary to take over, [[R3|it will choose an eligible secondary to run the replSetStepUp command]] which skips the election timeout. [[R3|skips waiting for the election timeout]]
+- **Recovery at start.** The server replays the oplog from the recovery timestamp, [[R1|starts replaying oplog from the recovery timestamp]] which is the timestamp of the checkpoint it started on. [[R4|that checkpoint's timestamp is known as the recovery_timestamp]] It applies everything from there to the top of the oplog. [[R3|starting at the recovery timestamp through the top of the oplog]]
+```js
+db.adminCommand({ shutdown: 1, timeoutSecs: 60 })
+```
+# dev
+- **Quiesce mode.** The server answers `hello` with a shutdown error, so that clients stop sending it new operations. [[R3|enters quiesce mode]]
+- **Start-up order.** Storage engine first. [[R1|The first step, of course, is starting the storage engine]] Then catalog reconciliation, [[R1|bring MongoDB's catalog in line with the storage engine's]] then unfinished index builds, [[R1|The second step of recovering the catalog is reconciling unfinished]] then replication recovery. [[R1|control is passed to replication recovery]]
+# scene
+rows: ["cl", "p s", "wt", "ph"]
+nodes:
+  cl: {t: "Clients", s: "write to A", k: actor}
+  p: {t: "Member A", s: "primary", c: mem}
+  s: {t: "Member B", s: "secondary", c: mem}
+  wt: {t: "Data files of A", s: "", c: disk}
+  ph: {t: "Phase", s: "running"}
+steps:
+- {t: "Member A receives a shutdown request. [[M2|receives a shut down request]]", on: "p", set: {ph: {s: "shutdown requested"}}}
+- {t: "It steps down, [[M2|Attempts to step down to a secondary]] and B takes over without waiting for the election timeout. [[R3|skips waiting for the election timeout]]", on: "p s", fl: "p>s", set: {p: {s: "secondary"}, s: {s: "primary"}, cl: {s: "write to B"}, ph: {s: "stepping down"}}}
+- {t: "In the quiesce period, A tells clients to go elsewhere [[R3|enters quiesce mode]] while running operations finish. [[M2|allow any ongoing database operations to complete]]", on: "p", set: {p: {s: "quiescing"}, ph: {s: "quiesce"}}}
+- {t: "What is left is ended, [[M2|Ends any remaining database operations]] and the data files are closed. [[M1|flushes all data to data files, and closes all data files]]", on: "p wt", fl: "p>wt", set: {p: {s: "stopped", c: ghost}, wt: {s: "clean"}, ph: {s: "stopped"}}}
+- {t: "A starts again. [[-]] The journal needs no replay, because the shutdown was clean. [[W1|recovery determines that the log does not need to be replayed]]", on: "p wt", fl: "wt>p", set: {p: {s: "secondary, catching up", c: mem}, ph: {s: "running"}}}
+
+@ locks | Locks | Architecture
+sum: **Readers and writers announce what they are doing and do not block each other.** [[M1|intent shared (IS) and intent exclusive (IX)]] [[M1|do not block other readers and writers]] Only an exclusive lock keeps everyone else out. [[M1|simultaneously be locked in IS and IX]] Documents are not locked here but in the storage engine. [[R1|locking at this level is done in the storage engine itself]]
+src: M1=m:faq/concurrency R1=r:shard_role/lock_manager R2=r:admission/README_flow_control R3=r:shard_role/shard_catalog M2=m:core/transactions-production-consideration R4=r:server_feature_flags.idl R5=r:repl/INTENT_REGISTRATION_README
+rel: write-conflicts, admission, index-builds, engines
+par: maxTransactionLockRequestTimeoutMillis
+# plain
+Think of a building. [[-]] If you work in one room, you hang a sign on the front door that says "someone is inside". [[-]] Others can come in too. [[-]] Only someone who wants to pull down the building has to wait until all the signs are gone. [[-]]
+Those signs are **intent locks**. [[M1|intent shared (IS) and intent exclusive (IX)]] They say that a lock is taken further down. [[R1|Used to indicate that an X lock is taken at a level in the hierarchy below]] A write on a collection hangs up IX on the server, [[R2|acquire a global IX lock to execute a write]] the database [[M1|all higher levels are locked using an intent lock]] and the collection. [[R1|explicit reads (IS) or writes (IX) at the document level]] An ordinary find hangs up only one sign, IS on the server. [[R3|Lock-free reads (only take the global lock in MODE_IS)]] Intent locks do not get in each other's way. [[M1|do not block other readers and writers]]
+# ops
+- **What waits for what.** X conflicts with everything. [[M1|simultaneously be locked in IS and IX]] S conflicts with IX and X. [[M1|simultaneously be locked in IS and IX]] IS and IX go together. [[M1|simultaneously be locked in IS and IX]]
+- **Danger: an open transaction plus one X request.** An index drop [[M1|The dropIndexes command and corresponding db.collection.dropIndex()]] needs an exclusive lock on the collection. [[M1|These administrative operations require an exclusive lock]] It waits for the open transaction. [[M2|new DDL operations that affect the same]] Meanwhile, new transactions on that collection cannot get their locks and abort after a timeout. [[M2|cannot obtain the required locks and and will abort]]
+- **Transactions wait only 5 ms** for a lock by default, [[M2|wait up to 5 milliseconds]] then abort. [[M2|cannot acquire its required locks within the 5 milliseconds]]
+```js
+db.currentOp({ waitingForLock: true })
+db.serverStatus().locks
+```
+# dev
+- **Order.** Global, then database, then collection, [[R1|one must first lock the one Global resource]] [[R1|Finally, the Collection resource is locked]] always from the top. [[R1|Each resource must be locked in order from the top]]
+- **RSTL.** A global-level lock [[R1|The Replication State Transition Lock is of ResourceType Global]] for changes of replication state, such as from primary to secondary. [[R1|used to synchronize replica state transitions]] In 9.0 a feature flag puts intent registration in its place. [[R4|Enables intent registration in place of RSTL]] An operation then registers a read or write intent when it takes the global lock. [[R5|typically occurs implicitly when the GlobalLock or DBLock is acquired]] Such a request is granted or rejected without blocking. [[R5|grant or reject read or write operation intents]]
+- **Two-phase locking.** `WriteUnitOfWork` manages it. [[R1|The WriteUnitOfWork class manages two-phase locking]] Locks taken inside it are released only when it ends. [[R1|the responsibility of unlocking the locks is transferred]]
+# scene
+rows: ["r w d", "g", "c", "q"]
+nodes:
+  r: {t: "Read in a transaction", s: "", k: actor}
+  w: {t: "Writer", s: "", k: actor}
+  d: {t: "Drop index", s: "", k: actor}
+  g: {t: "Global lock holders", k: strip, cells: ".|.|."}
+  c: {t: "Collection lock holders", k: strip, cells: ".|.|."}
+  q: {t: "Waiting for the collection", k: strip, cells: ".|.|."}
+steps:
+- {t: "A read inside a transaction takes IS [[R1|explicit reads (IS) or writes (IX) at the document level]] from the top down. [[R1|Each resource must be locked in order from the top]]", on: "r g c", fl: "r>g g>c", set: {g: {cells: "IS|.|."}, c: {cells: "IS|.|."}}}
+- {t: "A writer takes IX. [[R1|explicit reads (IS) or writes (IX) at the document level]] That is compatible, so both work at once. [[M1|simultaneously be locked in IS and IX]] [[M1|do not block other readers and writers]]", on: "w g c", fl: "w>g g>c", set: {g: {cells: "IS|IX*|."}, c: {cells: "IS|IX*|."}}}
+- {t: "Someone drops an index, which needs X on the collection. [[M1|These administrative operations require an exclusive lock]] [[M1|The dropIndexes command and corresponding db.collection.dropIndex()]] It has to wait. [[M1|simultaneously be locked in IS and IX]] [[R1|wait in the waiting queue|must wait in the]]", on: "d q", fl: "d>g", set: {g: {cells: "IS|IX*|IX*"}, q: {cells: "X*|.|."}}}
+- {t: "Reader and writer finish. [[-]] Now X can be granted. [[R1|wait in the waiting queue|must wait in the]]", on: "d c", set: {g: {cells: ".|.|IX*"}, c: {cells: "X*|.|."}, q: {cells: ".|.|."}, r: {s: "done"}, w: {s: "done"}}}
+
+@ admission | Tickets: limiting work in the storage engine | Architecture
+sum: **Only a limited number of operations may be inside the storage engine at once.** [[R1|limits the number of concurrent storage engine transactions]] The others wait until a ticket is free. [[R1|the operation still acquires a ticket and waits if none are available]] The server looks for the limit that gives the highest throughput. [[R1|automatically adjusts the number of concurrent transactions]]
+src: R1=r:admission/execution_control R2=r:admission R3=r:admission/execution_control/throughput_probing.cpp M1=m:core/wiredtiger M2=m:reference/command/serverStatus
+rel: locks, eviction, flow-control, life-of-a-read
+par: executionControlConcurrentReadTransactions, executionControlConcurrentWriteTransactions, executionControlConcurrencyAdjustmentAlgorithm, throughputProbingMaxConcurrency
+# plain
+A kitchen with a hundred cooks makes fewer meals than one with ten. [[-]] In the same way, a limit reduces contention on the resources of the storage engine. [[R1|limits the number of concurrent storage engine transactions]] So an operation needs a ticket before it can take the global lock. [[R2|it must acquire a ticket from one, or both, of the]] There is one pool for reads and one for writes. [[R1|separate pools of available tickets for read operations]]
+Since version 7.0 MongoDB finds the right number by itself. [[R1|automatically adjusts the number of concurrent transactions]] It tries a few more when the tickets run out, [[R3|so try increasing concurrency]] or a few fewer when they do not. [[R3|so try decreasing concurrency to just]] Then it watches whether throughput rises. [[R3|Increasing concurrency caused throughput to increase]]
+# ops
+- **A low `available` is not an alarm by itself.** [[M1|A low value of available in queues.execution does not indicate]] Look at the number of queued tickets instead. [[M1|Use the number of queued read and write tickets]]
+- **A limit is there for a reason.** It reduces contention on the resources of the storage engine. [[R1|limits the number of concurrent storage engine transactions]]
+```js
+db.serverStatus().queues.execution
+```
+# dev
+- **Two algorithms.** `throughputProbing` is dynamic [[R1|automatically adjusts the number of concurrent transactions]] [[R1|limits concurrency with a throughput-probing algorithm]] and `fixedConcurrentTransactions` is static. [[R1|A static algorithm where]] [[R1|The fixedConcurrentTransactions algorithm provides a static concurrency model]]
+- **Low-priority pools.** An optional second pair, off by default. [[R1|the low-priority ticket pools are not used]] It is for long-running operations [[R1|Automatically deprioritizes long-running operations]] and background work, such as index builds and TTL deletes. [[R1|Automatically assigns background operations]]
+- **Yielding gives the ticket back.** After each {engines|yield} the operation takes a new one. [[R1|the number of times it has yielded execution control]] [[M2|total number of ticket acquisitions, including re-acquisitions after yields]]
+# scene
+rows: ["wait", "eng", "tp", "lim"]
+nodes:
+  wait: {t: "Waiting at the door", k: strip, cells: ".|.|.|.|."}
+  eng: {t: "Inside the storage engine", k: strip, cells: ".|.|.|.|.|."}
+  tp: {t: "Throughput", k: gauge, v: 40, m: {}}
+  lim: {t: "Ticket limit", s: "4"}
+steps:
+- {t: "Four tickets, four operations at work. [[R1|limits the number of concurrent storage engine transactions]] Three more have to wait. [[R1|the operation still acquires a ticket and waits if none are available]]", on: "eng wait", set: {eng: {cells: "a|b|c|d|.|."}, wait: {cells: "e|f|g|.|."}, tp: {v: 55}}}
+- {t: "All tickets are in use, so the server tries five. [[R3|so try increasing concurrency]] Throughput rises, so the limit moves up. [[R3|Increasing concurrency caused throughput to increase]]", on: "lim tp", fl: "wait>eng", set: {lim: {s: "5"}, eng: {cells: "a|b|c|d|e^|."}, wait: {cells: "f|g|.|.|."}, tp: {v: 70}}}
+- {t: "It tries six. [[R3|so try increasing concurrency]] In this example they get in each other's way, and throughput falls. [[R1|limits the number of concurrent storage engine transactions]]", on: "lim tp", set: {lim: {s: "6"}, eng: {cells: "a*|b*|c*|d*|e*|f*"}, wait: {cells: "g|.|.|.|."}, tp: {v: 52}}}
+- {t: "Throughput did not rise, so the server goes back to five. [[R3|did not cause throughput to increase, so go back to stable]]", on: "lim tp", set: {lim: {s: "5"}, eng: {cells: "a|b|c|d|e|."}, wait: {cells: "g|.|.|.|."}, tp: {v: 70}}}
+
+@ background-threads | Background threads | Architecture
+sum: **Not all work is done by the threads that serve your queries.** [[W1|takes the burden of closing and syncing files]] Other threads evict pages, [[W2|one eviction server, zero or more eviction worker threads]] write the oplog, [[R1|There is a dedicated thread called OplogWriter to write]] flush the journal [[R2|Periodically and upon request flushes the journal]] and delete expired documents. [[R3|runs as a background job on each mongod]] [[R3|On a mongod primary, the TTLMonitor is responsible]]
+src: J9=m:core/journaling W1=w:arch-logging W2=w:arch-eviction R1=r:repl R2=r:storage R3=r:ttl M1=m:includes/extracts-wired-tiger R4=r:storage/storage_options.h R5=r:ttl/ttl.idl M2=m:administration/full-time-diagnostic-data-capture R6=r:storage/wiredtiger R7=r:s/README_migrations W3=w:arch-prefetch W4=w:arch-compact T1=t:dist/api_data.py R8=r:storage/wiredtiger/README
+rel: eviction, journal, checkpoints, ttl, repl-pipeline, chunks
+par: ttlMonitorSleepSecs, syncdelay, journalCommitInterval, diagnosticDataCollectionPeriodMillis
+# plain
+Slow disk work is taken off the threads that serve clients. [[W1|takes the burden of closing and syncing files]] Other threads also clear memory, [[W2|The goal of eviction worker threads is to pop the pages]] delete expired data [[R3|runs as a background job on each mongod]] [[R3|On a mongod primary, the TTLMonitor is responsible]] and copy from other members. [[R1|This is done via the OplogFetcher which runs in its own]]
+# ops
+- **Every 100 ms: journal flusher.** [[M1|At every 100 milliseconds]] Syncs {journal}. [[R2|Periodically and upon request flushes the journal]]
+- **Every 60 s: checkpointer.** [[R4|static constexpr double kDefaultSyncDelaySecs = 60.0]] Writes a {checkpoints|checkpoint}. [[M1|writing the snapshot data to disk at intervals of 60 seconds]] The time counts from the end of the last one. [[R4|after the completion of the previous one]]
+- **Every 60 s, on the primary: TTL monitor.** [[R5|default: 60]] [[R3|On a mongod primary, the TTLMonitor is responsible]] Deletes {ttl|expired documents}. [[R3|sleeps for 'ttlMonitorSleepSecs']]
+- **When needed: eviction.** Worker threads are active when {cache} reaches its target, [[W2|Eviction worker threads are active when]] and try to keep it at that level. [[W2|the level at which WiredTiger attempts to keep the overall cache]]
+- **Always, on secondaries:** the {repl-pipeline|replication threads}, such as `BackgroundSync`. [[R1|runs continuously while a node is in SECONDARY]]
+- **Diagnostics (FTDC).** Collects server statistics periodically [[M2|FTDC periodically collects statistics produced by the following commands]] and stores them in `diagnostic.data`. [[M2|store FTDC data files in a diagnostic.data directory]] They help MongoDB engineers analyze server behavior. [[M2|To help MongoDB engineers analyze server behavior]]
+# dev
+- **Oplog cap maintainer.** This thread creates the first truncate markers of {oplog}. [[R6|as part of the OplogCapMaintainer thread]] Each marker covers a range. [[R2|Each truncate marker tracks a range in the collection]] When the oplog is over its size limit, the range of the oldest marker is deleted. [[R6|oplog is deleted when the oplog size exceeds]]
+- **Range deleter.** Runs on shard primaries and cleans up documents [[R7|running on shard primary nodes]] that belong to a range which moved to another shard. [[R7|These documents are called orphan documents]]
+- **WiredTiger's own.** Log server, [[W1|main thread, called log_server]] log file server, [[W1|This is the log_file_server thread]] eviction server and workers, [[W2|one eviction server, zero or more eviction worker threads]] prefetch workers [[W3|Pre-fetch worker threads will pop off pages]] and background compaction. [[W4|Background compaction is a WiredTiger service]]
+# scene
+rows: ["clk", "jf ck", "ev ttl", "cache", "disk"]
+nodes:
+  clk: {t: "Seconds", k: line, max: 65, m: {now: 0}}
+  jf: {t: "Journal flusher", s: "every 0.1 s", k: actor}
+  ck: {t: "Checkpointer", s: "every 60 s", k: actor}
+  ev: {t: "Eviction", s: "when needed", k: actor}
+  ttl: {t: "TTL monitor", s: "every 60 s", k: actor}
+  cache: {t: "Dirty data in cache", k: gauge, v: 0, max: 10, tone: dirty, m: {5: "target 5%"}}
+  disk: {t: "On disk", k: strip, c: disk, cells: "journal|data files|diagnostics"}
+steps:
+- {t: "Clients write. [[-]] Ten times a second [[M1|At every 100 milliseconds]] the journal flusher syncs the journal, [[R2|Periodically and upon request flushes the journal]] which mostly holds their oplog entries. [[J9|most journal records contain inserts into the oplog]]", on: "jf disk", set: {clk: {m: {now: 1}}, cache: {v: 1}, disk: {cells: "journal^|data files|diagnostics"}}}
+- {t: "At second 25 the dirty share passes 5%, the default target. [[T1|Config('eviction_dirty_target', '5']] Eviction starts in worker threads [[T1|when the cache contains at least this much dirty]] and cleans a few pages. [[W2|only apply to dirty data in cache]]", on: "ev cache", fl: "ev>cache", set: {clk: {m: {now: 25}}, cache: {v: 5.6}, disk: {cells: "journal|data files^|diagnostics"}}}
+- {t: "At second 60 [[R4|static constexpr double kDefaultSyncDelaySecs = 60.0]] the checkpointer writes the changed data up to the stable timestamp. [[R8|with a timestamp <= the stable_timestamp will be included]] Newer changes are not included in this checkpoint. [[R6|None of the data writes later than the]]", on: "ck disk", set: {clk: {m: {now: 60}}, cache: {v: 0.3}, disk: {cells: "journal|data files^|diagnostics"}}}
+- {t: "The TTL monitor wakes on its own clock and deletes expired documents. [[R3|sleeps for 'ttlMonitorSleepSecs']] The deletes change pages, and a changed page is dirty. [[W2|Any page that has been modified since it was read from]]", on: "ttl cache", fl: "ttl>cache", set: {clk: {m: {now: 62}}, cache: {v: 1.2}, disk: {cells: "journal|data files|diagnostics"}}}

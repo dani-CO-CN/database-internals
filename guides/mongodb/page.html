@@ -1,0 +1,429 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>MongoDB internals atlas</title>
+<meta name="claude:search" content="Visual guide to how MongoDB 9.0 and the WiredTiger storage engine work inside: cache, eviction, B-trees, journal, checkpoints, MVCC, indexes, query planner, replication, elections, sharding, transactions and security. Step-by-step diagrams, a live write-path simulation, a server parameter catalog, and a quoted source for every claim.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+@font-face{font-family:Archivo;src:url(fonts/archivo.woff2) format("woff2");font-weight:100 900;font-stretch:62% 125%;font-display:swap}
+@font-face{font-family:JBMono;src:url(fonts/mono.woff2) format("woff2");font-weight:100 800;font-display:swap}
+:root{
+--bg:#fff;--ink:#17120d;--soft:#5b534b;--line:#d9d4cd;--panel:#f6f4f1;--tiger:#f47521;--on-tiger:#17120d;--link:#a63f00;
+--dirty:#ffa766;--dirty-l:#c04d00;--disk:#a9dfc6;--disk-l:#0b6f4b;--mem:#c3d6fb;--mem-l:#2456c4;--idle:#eceae6;--idle-l:#8b847b;--paper:#fff;
+color-scheme:light}
+:root[data-look=dark]{
+--bg:#15110e;--ink:#f6efe8;--soft:#bdb1a5;--line:#3d352e;--panel:#201b17;--tiger:#f47521;--on-tiger:#17120d;--link:#ffa263;
+--dirty:#8f3f08;--dirty-l:#ff9147;--disk:#0f553b;--disk-l:#4fce9c;--mem:#213f83;--mem-l:#86abff;--idle:#332d28;--idle-l:#93887d;--paper:#1b1613;
+color-scheme:dark}
+:root[data-look=outline]{
+--bg:#0c1722;--ink:#eaf3fa;--soft:#a9bfd0;--line:#2b4256;--panel:#10202e;--tiger:#0c1722;--on-tiger:#eaf3fa;--link:#ffb27d;
+--dirty:transparent;--dirty-l:#ff9147;--disk:transparent;--disk-l:#4fdba5;--mem:transparent;--mem-l:#8fb4ff;--idle:transparent;--idle-l:#7f98ab;--paper:#0c1722;
+color-scheme:dark}
+*{box-sizing:border-box}
+html{scroll-padding-top:76px;-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.6 Archivo,"Helvetica Neue",Arial,sans-serif}
+a{color:var(--link);text-underline-offset:3px;text-decoration-thickness:1px}
+h1,h2,h3{font-stretch:112%;line-height:1.12;text-wrap:balance;margin:0}
+h1{font-weight:780;letter-spacing:-.02em;font-size:clamp(2.1rem,5vw,3.5rem)}
+h2{font-weight:720;font-size:1.55rem}
+h3{font-weight:680;font-size:1.1rem}
+code,pre{font-family:JBMono,Menlo,Consolas,monospace}
+code{font-size:.86em;overflow-wrap:anywhere}
+button,input,select{font:inherit;color:inherit}
+button{cursor:pointer}
+:focus-visible{outline:3px solid var(--mem-l);outline-offset:2px;border-radius:4px}
+.wrap{max-width:1240px;margin:0 auto;padding:0 24px}
+header.top{position:sticky;top:0;z-index:20;background:var(--tiger);color:var(--on-tiger)}
+:root[data-look=outline] header.top{border-bottom:1px solid var(--line)}
+header.top .wrap{display:flex;align-items:center;gap:4px 18px;min-height:60px}
+header.top a{color:inherit;text-decoration:none;display:inline-flex;align-items:center;min-height:44px}
+header.top nav a:hover{text-decoration:underline}
+.brand{font-weight:780;font-stretch:112%;font-size:1.06rem;margin-right:auto;white-space:nowrap}
+header nav{display:flex;gap:18px}
+.tool{background:transparent;border:1.5px solid currentColor;border-radius:8px;min-height:44px;padding:0 14px}
+select.tool{font-size:16px;padding:0 8px}
+select.tool option{color:#17120d;background:#fff}
+.hero{background:var(--tiger);color:var(--on-tiger);padding:34px 0 44px}
+.hero .wrap{display:grid;gap:24px}
+.hero h1{max-width:17ch}
+.hero .lead{max-width:60ch;margin:14px 0 0;font-size:1.12rem;line-height:1.5}
+.intro{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(0,1fr);gap:12px 48px;align-items:end}.intro .lead{margin:0 0 6px}
+.hero .lead a{color:inherit;font-weight:650}
+.sim{background:var(--paper);color:var(--ink);border-radius:14px;padding:20px 22px}
+:root[data-look=outline] .sim{border:1px solid var(--line)}
+.sim-grid{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,.8fr) minmax(0,1.25fr);gap:12px 26px;align-items:start}
+.sim h2{font-size:1.02rem;margin-bottom:8px}
+.sim p{margin:0}
+.cells{display:grid;grid-template-columns:repeat(16,1fr);gap:3px}
+.cells i{aspect-ratio:1;border-radius:3px;background:var(--idle);border:1.5px solid transparent;display:block}
+.cells i.m{background:var(--mem);border-color:var(--mem-l)}
+.cells i.d{background:var(--dirty);border-color:var(--dirty-l)}
+.cells i.k{background:var(--disk);border-color:var(--disk-l)}
+.cells i.n{background:transparent;border:1.5px dashed var(--disk-l)}
+.cells i.r{background:var(--ink)}
+.jr{display:grid;grid-template-columns:repeat(10,1fr);gap:3px;align-content:start}
+.jr i{height:12px;border-radius:2px;background:var(--disk);border:1.5px solid var(--disk-l);display:block}
+.jr i.u{background:var(--dirty);border-color:var(--dirty-l)}
+.jr i.e{background:var(--idle);border-color:transparent}
+.sub{font-size:.88rem;color:var(--soft);line-height:1.4;margin-top:8px!important;font-variant-numeric:tabular-nums}
+.meter{height:12px;border-radius:6px;background:var(--idle);position:relative;margin:10px 0 0;border:1px solid var(--line)}
+.meter b{position:absolute;inset:0 auto 0 0;background:var(--dirty);border-right:2px solid var(--dirty-l);border-radius:6px 0 0 6px}
+.meter s{position:absolute;top:-4px;bottom:-4px;width:2px;background:var(--ink)}
+.mlab{position:relative;height:20px;font-size:.82rem;color:var(--soft)}
+.mlab span{position:absolute;white-space:nowrap;padding-left:0}
+.say{min-height:3.1em;margin-top:16px!important;font-weight:560;border-top:1px solid var(--line);padding-top:12px}
+.ctl{display:flex;flex-wrap:wrap;gap:10px 14px;align-items:center;margin-top:8px}
+.btn{background:var(--ink);color:var(--bg);border:1.5px solid var(--ink);border-radius:8px;min-height:44px;padding:0 16px;font-weight:600}
+.btn.alt{background:transparent;color:var(--ink)}
+.btn:disabled{opacity:.45;cursor:default}
+.ctl label{display:flex;align-items:center;gap:10px;min-height:44px}
+input[type=range]{accent-color:var(--dirty-l);width:150px;height:44px}
+.legend{display:flex;flex-wrap:wrap;gap:4px 18px;font-size:.88rem;color:var(--soft);margin:12px 0 0;padding:0;list-style:none}
+.legend i{display:inline-block;width:14px;height:14px;border-radius:3px;border:1.5px solid;margin-right:7px;vertical-align:-2px}
+.legend .d{background:var(--dirty);border-color:var(--dirty-l)}.legend .k{background:var(--disk);border-color:var(--disk-l)}.legend .m{background:var(--mem);border-color:var(--mem-l)}.legend .n{border:1.5px dashed var(--disk-l)}.legend .g{background:transparent;border:1.5px dashed var(--idle-l)}
+.sec{display:grid;grid-template-columns:minmax(180px,3fr) 9fr;gap:8px 40px;padding:34px 0;border-top:1px solid var(--line)}
+.sec:first-child{border-top:0}
+.sec ul{list-style:none;margin:0;padding:0;columns:2;column-gap:40px}
+.sec li{break-inside:avoid;padding:0 0 18px}
+.sec li a{font-weight:660;font-size:1.06rem;display:inline-block;padding:4px 0;color:var(--ink);text-decoration-color:var(--tiger);text-decoration-thickness:2px}
+:root[data-look=outline] .sec li a{text-decoration-color:var(--dirty-l)}
+.sec li a:hover{color:var(--link)}
+.sec li span{display:block;color:var(--soft);font-size:.96rem;line-height:1.45}
+.page{display:grid;grid-template-columns:230px minmax(0,1fr);gap:48px;padding-top:28px;padding-bottom:60px}
+.side{position:sticky;top:78px;max-height:calc(100vh - 90px);overflow:auto;font-size:.95rem;align-self:start;padding-right:8px}
+.side details{border-bottom:1px solid var(--line)}
+.side summary{cursor:pointer;padding:9px 0;font-weight:640}
+.side a{display:block;padding:5px 0 5px 14px;color:var(--soft);text-decoration:none;line-height:1.35}
+.side a:hover{color:var(--ink);text-decoration:underline}
+.side a[aria-current]{color:var(--ink);font-weight:680}
+.crumb{font-size:.95rem;color:var(--soft);margin:0 0 10px}
+.sum{font-size:1.2rem;line-height:1.5;max-width:62ch;margin:16px 0 28px}
+.scene{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:28px;background:var(--panel);border-radius:14px;padding:22px;margin:0 0 40px}
+:root[data-look=outline] .scene{border:1px solid var(--line)}
+.stage svg{display:block;width:100%;height:auto;overflow:visible}
+.steps{list-style:none;margin:0;padding:0;font-size:1rem;line-height:1.45}
+.steps li{display:grid;grid-template-columns:44px 1fr;gap:4px;border-radius:10px;padding:4px 10px 4px 0;color:var(--soft)}
+.steps li>button{width:44px;height:44px;border:0;background:transparent;font-weight:680;border-radius:10px;font-variant-numeric:tabular-nums}
+.steps li>div{padding:10px 0 8px;cursor:pointer}
+.steps li.now{background:var(--bg);color:var(--ink)}
+.steps li.now>button{color:var(--link)}
+.bar{display:flex;gap:10px;margin-top:14px;align-items:center;flex-wrap:wrap}
+.bar span{font-size:.92rem;color:var(--soft)}
+.body{display:grid;grid-template-columns:minmax(0,68ch) minmax(190px,1fr);gap:44px}
+.tier{margin:0 0 38px}
+.tier h2{margin-bottom:12px}
+.tier p{margin:0 0 14px}
+.tier ul{margin:0;padding:0 0 0 20px}
+.tier li{margin:0 0 12px;padding-left:2px}
+.tier li::marker{color:var(--dirty-l)}
+pre{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px 16px;overflow-x:auto;font-size:.86rem;line-height:1.55;margin:16px 0}
+.cite{border:0;background:transparent;color:var(--link);font-size:13px;font-weight:660;line-height:1;padding:7px 4px;margin:-7px 0;vertical-align:super;text-decoration:underline;text-underline-offset:2px;font-variant-numeric:tabular-nums}
+.cite[aria-expanded=true]{background:var(--link);color:var(--bg);border-radius:4px}
+aside.rail{font-size:.96rem}
+.rail h2{font-size:1.05rem;margin:0 0 6px}
+.rail section{margin-bottom:28px}
+.rail a{display:block;padding:7px 0;line-height:1.35;overflow-wrap:anywhere}
+.refs{padding-left:30px;margin:12px 0 0;font-size:.95rem;line-height:1.5}
+.refs li{margin-bottom:16px;padding-left:4px}
+.refs q{display:block;color:var(--ink);overflow-wrap:anywhere}
+.refs .from{color:var(--soft);overflow-wrap:anywhere}
+.pn{display:flex;justify-content:space-between;gap:20px;border-top:1px solid var(--line);padding-top:18px;margin-top:36px;flex-wrap:wrap}
+.pn a{min-height:44px;display:inline-flex;align-items:center;font-weight:640}
+#pop{position:absolute;z-index:40;width:min(420px,calc(100vw - 32px));background:var(--bg);color:var(--ink);border:1.5px solid var(--ink);border-radius:12px;padding:16px 18px;font-size:.98rem;line-height:1.5;box-shadow:0 10px 30px rgba(0,0,0,.22)}
+#pop q{display:block;margin-bottom:8px;overflow-wrap:anywhere;max-height:40vh;overflow:auto}
+#pop p{margin:0;color:var(--soft);overflow-wrap:anywhere}
+#pop .x{float:right;border:0;background:transparent;min-width:44px;min-height:44px;margin:-12px -14px 0 4px}
+.filters{display:flex;flex-wrap:wrap;gap:12px;margin:22px 0}
+.field{min-height:48px;border:1.5px solid var(--idle-l);border-radius:8px;background:var(--bg);padding:0 14px;font-size:17px;min-width:0}
+.filters input{flex:1 1 280px}
+.filters select{flex:0 1 260px}
+.prm{border-top:1px solid var(--line);padding:16px 0;display:grid;grid-template-columns:minmax(0,5fr) minmax(0,3fr);gap:4px 32px}
+.prm h2{font:640 1rem/1.4 JBMono,Menlo,monospace;overflow-wrap:anywhere;letter-spacing:0}
+.prm p{margin:4px 0 0}
+.prm dl{margin:0;font-size:.95rem;display:grid;grid-template-columns:auto 1fr;gap:2px 12px;align-content:start}
+.prm dt{color:var(--soft)}.prm dd{margin:0;overflow-wrap:anywhere}
+.simple{padding-top:36px;padding-bottom:70px}
+.simple>p{max-width:68ch}
+.srcs{list-style:none;padding:0;margin:14px 0 36px}
+.srcs li{border-top:1px solid var(--line);padding:12px 0;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 20px}
+.srcs span{color:var(--soft);overflow-wrap:anywhere}
+.srcs div{overflow-wrap:anywhere}
+dialog{border:1.5px solid var(--ink);border-radius:14px;background:var(--bg);color:var(--ink);width:min(680px,calc(100vw - 32px));padding:18px;margin-top:9vh;max-height:78vh}
+dialog::backdrop{background:rgba(15,10,6,.55)}
+dialog .row{display:flex;gap:10px}
+dialog input{flex:1}
+.hits{list-style:none;margin:12px 0 0;padding:0}
+.hits a{display:block;padding:10px 8px;color:inherit;text-decoration:none;border-radius:8px}
+.hits a:hover,.hits a:focus{background:var(--panel)}
+.hits b{display:block}.hits span{color:var(--soft);font-size:.94rem;display:block;overflow-wrap:anywhere}
+footer{border-top:1px solid var(--line);padding:26px 0 50px;color:var(--soft);font-size:.96rem}
+footer p{max-width:76ch;margin:0 0 8px}
+#app:focus{outline:none}
+svg text{font-family:Archivo,"Helvetica Neue",Arial,sans-serif;fill:var(--ink)}
+svg .t{font-size:15px;font-weight:660}svg .s{font-size:14px;fill:var(--soft)}svg .cl{font-size:14px;font-variant-numeric:tabular-nums}
+svg .s.dk{fill:var(--ink)}
+svg .edge{fill:none;stroke:var(--ink);stroke-width:2.5;stroke-dasharray:7 6;animation:run .7s linear infinite}
+@keyframes run{to{stroke-dashoffset:-13}}
+svg rect{transition:fill .3s,stroke .3s,width .4s}
+@media (max-width:1080px){.page{grid-template-columns:minmax(0,1fr)}.side{display:none}}
+@media (max-width:900px){
+.intro{grid-template-columns:minmax(0,1fr)}.sec{grid-template-columns:1fr;padding:28px 0}.body{grid-template-columns:minmax(0,1fr);gap:0}
+.scene{grid-template-columns:minmax(0,1fr);padding:16px}
+.sim-grid{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}.sim-grid>div:nth-child(2){grid-column:1/-1;order:3}.jr{grid-template-columns:repeat(20,1fr)}
+.steps li:not(.now){display:none}.steps{min-height:120px}
+.prm{grid-template-columns:minmax(0,1fr)}}
+@media (max-width:740px){header.top .wrap{flex-wrap:wrap;padding-top:6px;padding-bottom:6px;gap:6px 10px}header nav{order:3;flex:1 1 calc(100% - 120px);justify-content:space-between;gap:8px}#look{order:4}header.top{position:static}}
+@media (max-width:640px){
+.wrap{padding-left:16px;padding-right:16px}.sec ul{columns:1}
+
+.brand{width:auto}header.top{position:static}.hero{padding:20px 0 28px}
+.sim{padding:16px 14px;border-radius:12px}.sim-grid{gap:16px}.cells{grid-template-columns:repeat(8,1fr)}
+.jr{grid-template-columns:repeat(12,1fr)}
+}
+@media (prefers-reduced-motion:reduce){svg .edge{animation:none}*{transition:none!important}}
+</style>
+<script>
+(function(){var r=document.documentElement,k=null;try{k=localStorage.getItem('look')}catch(e){}
+function auto(){var t=r.getAttribute('data-theme');return t==='dark'||t==='light'?t:(matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light')}
+window.setLook=function(v){k=v;try{v?localStorage.setItem('look',v):localStorage.removeItem('look')}catch(e){}r.setAttribute('data-look',v||auto())};
+window.getLook=function(){return k||''};
+r.setAttribute('data-look',k||auto());
+new MutationObserver(function(){if(!k)r.setAttribute('data-look',auto())}).observe(r,{attributes:true,attributeFilter:['data-theme']});
+matchMedia('(prefers-color-scheme:dark)').addEventListener('change',function(){if(!k)r.setAttribute('data-look',auto())});
+})();
+</script>
+</head>
+<body>
+<header class="top"><div class="wrap">
+<a class="brand" href="#home">MongoDB internals atlas</a>
+<nav aria-label="Main"><a href="#topics">Topics</a><a href="#parameters">Parameters</a><a href="#sources">Sources</a></nav>
+<button class="tool" id="find">Search</button>
+<select class="tool" id="look" aria-label="Theme"><option value="">Auto</option><option value="light">Light</option><option value="dark">Dark</option><option value="outline">Outline</option></select>
+</div></header>
+<main id="app" tabindex="-1"></main>
+<footer><div class="wrap">
+<p>Written for MongoDB 9.0.9 and the WiredTiger version that ships with it. Other versions can differ.</p>
+<p>This is an unofficial learning project and is not affiliated with MongoDB, Inc. The idea of the format comes from <a href="https://dbinternals.dev/">DB Internals Atlas</a>, which covers PostgreSQL. Text and drawings here are new.</p>
+</div></footer>
+<dialog id="dlg" aria-label="Search"><div class="row"><input class="field" id="q" type="search" placeholder="eviction, journal, ttlMonitorSleepSecs" aria-label="Search topics and parameters" autocomplete="off"><button class="btn alt" id="dx">Close</button></div><ul class="hits" id="hits"></ul></dialog>
+<script>
+(function(){
+'use strict';
+var $=function(s,r){return (r||document).querySelector(s)},$$=function(s,r){return [].slice.call((r||document).querySelectorAll(s))};
+var app=$('#app'),T=[],byId={},P=null,PP=null,stop=[],still=matchMedia('(prefers-reduced-motion:reduce)').matches;
+var esc=function(s){return String(s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})};
+function md(s,nocite){
+ return s.split(/(`[^`]+`)/).map(function(p){
+  if(p[0]==='`'&&p.length>1)return '<code>'+esc(p.slice(1,-1))+'</code>';
+  return esc(p).replace(/\{([a-z0-9-]+)(?:\|([^}]*))?\}/g,function(m,id,t){return byId[id]?'<a href="#'+id+'">'+(t||byId[id].title.replace(/^[A-Z](?=[a-z ])/,function(c){return c.toLowerCase()}))+'</a>':(t||id)})
+   .replace(/\s*\[\^(\d+)\]/g,function(m,n){return nocite?'':'\u2060<button class="cite" data-n="'+n+'" aria-expanded="false" aria-label="Source '+n+'">'+n+'</button>'});
+ }).join('').replace(/\*\*(.+?)\*\*/g,'<strong>$1</strong>').replace(/(^|[^*])\*([^*\s][^*]*?)\*/g,'$1<em>$2</em>')}
+function plain(s){return s.replace(/\s*\[\^\d+\]/g,'').replace(/\{([a-z0-9-]+)(?:\|([^}]*))?\}/g,function(m,i,t){return t||(byId[i]?byId[i].title:i)}).replace(/\*\*?|`/g,'')}
+function lead(t){var m=t.sum.match(/\*\*(.+?)\*\*/);return plain(m?m[1]:t.sum)}
+var CATS=[];
+/* ---------- scene ---------- */
+var cv=document.createElement('canvas').getContext('2d');
+function tw(s,size,w){cv.font=(w||400)+' '+size+'px Archivo,"Helvetica Neue",Arial,sans-serif';return cv.measureText(s).width}
+function wrapT(s,max,size,w){var out=[],l='';String(s).split(' ').forEach(function(x){if(tw(x,size,w)>max){var pc=x.split(/(?<=[-_.])|(?=[A-Z][a-z])/),q='';pc.forEach(function(y,i){if(tw(q+y,size,w)>max&&q){if(l){out.push(l);l=''}out.push(q);q=y}else q+=y});x=q}var t=l?l+' '+x:x;if(l&&tw(t,size,w)>max){out.push(l);l=x}else l=t});if(l)out.push(l);return out}
+function cellsOf(n){return String(n.cells==null?'':n.cells).split('|').map(function(c){if(c==='.')return {t:'',e:1};var m=c.match(/^(.*?)([*+~^])$/);return m&&m[1]?{t:m[1].trim(),k:m[2]}:{t:c.trim()}})}
+function marks(n){var o=[],m=n.m||{};Object.keys(m).forEach(function(k){if(typeof m[k]==='number')o.push([m[k],k]);else o.push([+k,m[k]])});return o.sort(function(a,b){return a[0]-b[0]})}
+function Scene(sc,el){
+ var ids=Object.keys(sc.nodes),states=[],cur={};
+ ids.forEach(function(i){cur[i]=Object.assign({},sc.nodes[i])});
+ states.push(cur);
+ sc.steps.forEach(function(s){var n={};ids.forEach(function(i){n[i]=Object.assign({},cur[i],(s.set||{})[i]||{});if((s.show||[]).indexOf(i)>=0)n[i].hide=false});cur=n;states.push(n)});
+ var W=0,geo={},H=0;
+ function kind(n){return n.k||'box'}
+ function hgt(n,w){
+  var h=10,k=kind(n),tl=wrapT(n.t||'',w-20,15,660).length;
+  h+=tl*18;if(n.s)h+=wrapT(n.s,w-20,14).length*18;
+  if(k==='strip'){var g=grid(n,w);h+=6+g.rows*32}
+  if(k==='gauge'||k==='line')h+=24+labRows(n,w)*17;
+  return Math.max(h+10,k==='strip'?64:46)}
+ function grid(n,w){var c=cellsOf(n),need=26;c.forEach(function(x){need=Math.max(need,tw(x.t,14)+12)});var iw=w-20,per=Math.max(1,Math.min(c.length,Math.floor((iw+3)/(need+3))));if(per<c.length){var r=Math.ceil(c.length/per);per=Math.ceil(c.length/r)}return {c:c,per:per,rows:Math.ceil(c.length/per),cw:(iw-3*(per-1))/per}}
+ function place(n,w){var mx=n.max||100,iw=w-20,ends=[],out=[];marks(n).forEach(function(m){var x=10+iw*Math.min(1,m[0]/mx),l=tw(m[1],14),a=Math.max(10,Math.min(w-10-l,x-l/2)),r=0;while(ends[r]!=null&&ends[r]>a-8)r++;ends[r]=a+l;out.push({x:x,a:a,r:r,t:m[1]})});return {o:out,rows:Math.max(1,ends.length)}}
+ function labRows(n,w){return place(n,w).rows}
+ function layout(){
+  W=Math.max(270,Math.min(640,el.clientWidth||560));var mg=W<420?13:20,y=4;geo={};
+  sc.rows.forEach(function(r,ri){
+   var ws=r.map(function(x){var p=x.split(':');return [p[0],+(p[1]||1)]}),tot=ws.reduce(function(a,b){return a+b[1]},0),gp=ws.length>2?(W<330?6:14):22,av=W-2*mg-gp*(ws.length-1),x=mg,hh=0;
+   ws.forEach(function(q){var w=av*q[1]/tot;if(q[0]!=='.'){var h=0;states.forEach(function(s){h=Math.max(h,hgt(s[q[0]],w))});geo[q[0]]={x:x,w:w,r:ri,y:y};hh=Math.max(hh,h)}x+=w+gp});
+   ws.forEach(function(q){if(geo[q[0]])geo[q[0]].h=hh});y+=hh+30});
+  H=y-24}
+ var C={mem:['--mem','--mem-l'],disk:['--disk','--disk-l'],dirty:['--dirty','--dirty-l'],idle:['--idle','--idle-l'],ghost:['--paper','--idle-l']};
+ function node(i,n,on){
+  if(n.hide)return '';var g=geo[i],k=kind(n),o='',c=C[n.c]||['--paper','--idle-l'],strip=k==='strip'||k==='gauge'||k==='line';
+  if(strip)c=['--paper','--idle-l'];
+  var tc=on.indexOf(i)>=0;
+  o+='<g transform="translate('+g.x+','+g.y+')"><rect width="'+g.w+'" height="'+g.h+'" rx="'+(k==='actor'?Math.min(22,g.h/2):9)+'" style="fill:var('+c[0]+');stroke:var('+(tc?'--ink':c[1])+')" stroke-width="'+(tc?3:1.5)+'"'+(n.c==='ghost'?' stroke-dasharray="5 4"':'')+'/>';
+  var tl=wrapT(n.t||'',g.w-20,15,660),sl=n.s?wrapT(n.s,g.w-20,14):[],ty,hh=(tl.length+sl.length)*18;
+  ty=strip?24:(g.h-hh)/2+14;
+  tl.forEach(function(l){o+='<text class="t" x="'+(strip?10:g.w/2)+'" y="'+ty+'"'+(strip?'':' text-anchor="middle"')+'>'+esc(l)+'</text>';ty+=18});
+  sl.forEach(function(l){o+='<text class="s'+(c[0]!=='--paper'?' dk':'')+'" x="'+(strip?10:g.w/2)+'" y="'+ty+'"'+(strip?'':' text-anchor="middle"')+'>'+esc(l)+'</text>';ty+=18});
+  if(k==='strip'){var q=grid(n,g.w),y0=ty-8;
+   q.c.forEach(function(x,j){var cx=10+(j%q.per)*(q.cw+3),cy=y0+Math.floor(j/q.per)*32,f=x.e?['--paper','--line']:C[n.c]||C.idle,ex='';
+    if(x.k==='*')f=C.dirty;if(x.k==='+')f=C.disk;if(x.k==='~')f=['--paper','--idle-l'],ex=' stroke-dasharray="4 3"';if(x.k==='^')f=C.mem;
+    o+='<rect x="'+cx+'" y="'+cy+'" width="'+q.cw+'" height="28" rx="5" style="fill:var('+f[0]+');stroke:var('+f[1]+')" stroke-width="'+(x.k==='^'?2.5:1.5)+'"'+ex+'/>';
+    if(x.t)o+='<text class="cl" x="'+(cx+q.cw/2)+'" y="'+(cy+19)+'" text-anchor="middle"'+(x.k==='~'?' text-decoration="line-through"':'')+'>'+esc(x.t)+'</text>'})}
+  if(k==='gauge'||k==='line'){var by=ty-4,iw=g.w-20,pl=place(n,g.w),mx=n.max||100;
+   if(k==='gauge'){o+='<rect x="10" y="'+by+'" width="'+iw+'" height="12" rx="6" style="fill:var(--idle);stroke:var(--idle-l)"/>';var f2=C[n.tone]||C.mem;o+='<rect x="10" y="'+by+'" width="'+Math.max(2,iw*Math.min(1,(n.v||0)/mx))+'" height="12" rx="6" style="fill:var('+f2[0]+');stroke:var('+f2[1]+')" stroke-width="1.5"/>'}
+   else o+='<path d="M10 '+(by+6)+'H'+(g.w-10)+'" style="stroke:var(--idle-l)" stroke-width="3"/>';
+   pl.o.forEach(function(m){o+='<path d="M'+m.x+' '+(by-3)+'V'+(by+16)+'" style="stroke:var(--ink)" stroke-width="2"/><text class="cl" x="'+m.a+'" y="'+(by+31+m.r*17)+'">'+esc(m.t)+'</text>'})}
+  return o+'</g>'}
+ function edge(f,ix){
+  var p=f.split('>'),a=geo[p[0]],b=geo[p[1]],d;if(!a||!b)return '';
+  var ac=a.x+a.w/2,bc=b.x+b.w/2,down=b.r>a.r;
+  if(a.r===b.r){var L=a.x<b.x?a:b,R=L===a?b:a,mid=Object.keys(geo).some(function(i){var g=geo[i];return g.r===a.r&&g.x>L.x&&g.x<R.x});
+   if(!mid)d=a.x<b.x?'M'+(a.x+a.w)+' '+(a.y+a.h/2)+'H'+(b.x-3):'M'+a.x+' '+(a.y+a.h/2)+'H'+(b.x+b.w+3);
+   else d='M'+ac+' '+(a.y+a.h)+'v13H'+bc+'v-10'}
+  else if(Math.abs(a.r-b.r)===1){var lo=Math.max(a.x,b.x)+16,hi=Math.min(a.x+a.w,b.x+b.w)-16,x=lo<=hi?Math.max(lo,Math.min(hi,(a.w<b.w?ac:bc)+(ix%2?10:-10)*(lo+30<hi?1:0))):null;
+   var y1=down?a.y+a.h:a.y,y2=down?b.y-3:b.y+b.h+3;
+   if(x!=null)d='M'+x+' '+y1+'V'+y2;else{var ym=(y1+y2)/2;d='M'+ac+' '+y1+'V'+ym+'H'+bc+'V'+y2}}
+  else{var left=(ac+bc)/2<W/2,gx=left?(W<420?3:6)+(ix%2)*5:W-(W<420?3:6)-(ix%2)*5,rowA=Object.keys(geo).some(function(i){var g=geo[i];return g.r===a.r&&(left?g.x<a.x:g.x>a.x)}),rowB=Object.keys(geo).some(function(i){var g=geo[i];return g.r===b.r&&(left?g.x<b.x:g.x>b.x)});
+   var s=rowA?'M'+ac+' '+(down?a.y+a.h:a.y)+'v'+(down?14:-14)+'H'+gx:'M'+(left?a.x:a.x+a.w)+' '+(a.y+a.h/2)+'H'+gx;
+   var e=rowB?'V'+(down?b.y-15:b.y+b.h+15)+'H'+bc+'V'+(down?b.y-3:b.y+b.h+3):'V'+(b.y+b.h/2)+'H'+(left?b.x-3:b.x+b.w+3);d=s+e}
+  return '<path class="edge" d="'+d+'" marker-end="url(#ah)"/>'}
+ var at=1;
+ function draw(){var st=states[at],s=sc.steps[at-1];
+  el.innerHTML='<svg viewBox="0 0 '+W+' '+H+'" role="img" aria-label="'+esc('Diagram, step '+at+': '+plain(s.t))+'"><defs><marker id="ah" viewBox="0 0 8 8" refX="6" refY="4" markerWidth="4.5" markerHeight="4.5" orient="auto-start-reverse"><path d="M0 0L8 4L0 8Z" style="fill:var(--ink)"/></marker></defs>'+
+  ids.map(function(i){return geo[i]?node(i,st[i],s.on):''}).join('')+s.fl.map(edge).join('')+'</svg>'}
+ return {n:sc.steps.length,go:function(i){at=i;draw()},fit:function(){layout();draw()},at:function(){return at},box:function(){return geo}}}
+function mountScene(t){
+ var box=$('.scene'),st=$('.stage>div',box),S=Scene(t.scene,st),lis=$$('.steps li',box),pl=$('.play',box),tm=null,info=$('.bar span',box);
+ function go(i){S.go(i);lis.forEach(function(l,j){l.classList.toggle('now',j===i-1);var b=$('button',l);if(j===i-1)b.setAttribute('aria-current','step');else b.removeAttribute('aria-current')});info.textContent='Step '+i+' of '+S.n;$('.prev',box).disabled=i<2;$('.next',box).disabled=i>=S.n}
+ function halt(){clearInterval(tm);tm=null;pl.textContent='Play'}
+ S.fit();go(1);
+ lis.forEach(function(l,j){l.addEventListener('click',function(e){if(e.target.closest('.cite,a'))return;halt();go(j+1)})});
+ $('.prev',box).onclick=function(){halt();go(Math.max(1,S.at()-1))};$('.next',box).onclick=function(){halt();go(Math.min(S.n,S.at()+1))};
+ pl.onclick=function(){if(tm)return halt();if(S.at()>=S.n)go(1);pl.textContent='Pause';tm=setInterval(function(){if(S.at()>=S.n)return halt();go(S.at()+1);if(S.at()>=S.n)halt()},4200)};
+ var w=st.clientWidth,ro=new ResizeObserver(function(){if(Math.abs(st.clientWidth-w)>3){w=st.clientWidth;S.fit()}});ro.observe(st);
+ if(document.fonts&&document.fonts.ready)document.fonts.ready.then(function(){if(document.contains(st))S.fit()});
+ stop.push(function(){halt();ro.disconnect()})}
+/* ---------- views ---------- */
+function refs(t){return '<section class="tier" id="refs"><h2>Sources</h2><ol class="refs">'+t.refs.map(function(r){return '<li><q>'+esc(r.q)+'</q><span class="from">'+where(r)+links(r)+'</span></li>'}).join('')+'</ol></section>'}
+function where(r){return esc(r.n)+(r.l?', line '+r.l+'. ':'. Copied from the page on 29 December 2026, not matched by the script. ')}
+function links(r){return !r.g?'<a href="'+esc(r.u)+'" target="_blank" rel="noopener">Read the ticket</a>':(r.u?'<a href="'+esc(r.u)+'" target="_blank" rel="noopener">Read the page</a> or <a href="'+esc(r.g)+'" target="_blank" rel="noopener">see the line on GitHub</a>':'<a href="'+esc(r.g)+'" target="_blank" rel="noopener">See the line on GitHub</a>')}
+function tier(h,a){return '<section class="tier"><h2>'+h+'</h2>'+block(a)+'</section>'}
+function block(a){var o='',ul=0;a.forEach(function(x){if(x.b!=null){if(!ul){o+='<ul>';ul=1}o+='<li>'+md(x.b)+'</li>'}else{if(ul){o+='</ul>';ul=0}o+=x.c!=null?'<pre tabindex="0"><code>'+esc(x.c)+'</code></pre>':'<p>'+md(x.p)+'</p>'}});return o+(ul?'</ul>':'')}
+var LEG='<ul class="legend"><li><i class="d"></i>changed, or not safe yet</li><li><i class="k"></i>safe on disk, or done</li><li><i class="m"></i>in memory, or being read</li><li><i class="g"></i>gone or not used</li></ul>';
+function topic(t){
+ var ix=T.indexOf(t),pv=T[ix-1],nx=T[ix+1];
+ app.innerHTML='<div class="wrap page"><nav class="side" aria-label="Topics">'+CATS.map(function(c){return '<details'+(c===t.cat?' open':'')+'><summary>'+c+'</summary>'+T.filter(function(x){return x.cat===c}).map(function(x){return '<a href="#'+x.id+'"'+(x===t?' aria-current="page"':'')+'>'+esc(x.title)+'</a>'}).join('')+'</details>'}).join('')+'</nav><article>'+
+ '<p class="crumb"><a href="#topics">Topics</a> / '+t.cat+'</p><h1>'+esc(t.title)+'</h1><p class="sum">'+md(t.sum)+'</p>'+
+ '<div class="scene"><div class="stage"><div></div><div class="bar"><button class="btn play">Play</button><button class="btn alt prev">Back</button><button class="btn alt next">Next</button><span aria-live="polite"></span></div>'+LEG+'</div><ol class="steps">'+t.scene.steps.map(function(s,i){return '<li><button aria-label="Go to step '+(i+1)+'">'+(i+1)+'</button><div>'+md(s.t)+'</div></li>'}).join('')+'</ol></div>'+
+ '<div class="body"><div>'+tier('In plain words',t.plain)+tier('For DBAs and operators',t.ops)+tier('For developers: inside the source',t.dev)+refs(t)+'</div><aside class="rail">'+
+ (t.par.length?'<section><h2>Parameters that shape this</h2>'+t.par.map(function(p){return '<a href="#parameters/'+esc(p)+'"><code>'+esc(p)+'</code></a>'}).join('')+'</section>':'')+
+ '<section><h2>Related topics</h2>'+t.rel.map(function(r){return '<a href="#'+r+'">'+esc(byId[r].title)+'</a>'}).join('')+'</section></aside></div>'+
+ '<nav class="pn" aria-label="Previous and next">'+(pv?'<a href="#'+pv.id+'">Previous: '+esc(pv.title)+'</a>':'<span></span>')+(nx?'<a href="#'+nx.id+'">Next: '+esc(nx.title)+'</a>':'')+'</nav></article></div>';
+ mountScene(t);
+ var cu=$('.side [aria-current]');if(cu)$('.side').scrollTop=Math.max(0,cu.offsetTop-200)}
+function home(){
+ var n=T.reduce(function(a,t){return a+t.refs.length},0);
+ app.innerHTML='<section class="hero"><div class="wrap"><div class="intro"><h1>What happens inside MongoDB when you write a document</h1><p class="lead">'+T.length+' illustrated topics on MongoDB and its storage engine WiredTiger, with '+n.toLocaleString('en')+' quoted sources. New here? Begin with <a href="#big-picture">the big picture</a>.</p></div>'+
+ '<div class="sim" id="sim"><div class="sim-grid"><div><h2>WiredTiger cache, in memory</h2><div class="cells" id="cc"></div><p class="sub">Share of the cache that is dirty</p><div class="meter"><b id="mb"></b><s style="left:20%"></s><s style="left:80%"></s></div><div class="mlab"><span style="left:20%;transform:translateX(-50%)">5% target</span><span style="left:80%;transform:translateX(-50%)">20% trigger</span></div></div>'+
+ '<div><h2>Journal, on disk: oplog entries</h2><div class="jr" id="cj"></div><p class="sub" id="sj"></p></div>'+
+ '<div><h2>Data files, on disk</h2><div class="cells" id="cf"></div><p class="sub" id="sf"></p></div></div>'+
+ '<p class="say" id="say" aria-live="off"></p><div class="ctl"><label>Writes <input type="range" id="rate" min="0" max="10" value="3"></label><button class="btn alt" id="ckb">Checkpoint now</button><button class="btn" id="cr">Pull the plug</button><button class="btn alt" id="pp">Pause</button></div>'+
+ '<ul class="legend"><li><i class="d"></i>changed, not yet on disk</li><li><i class="m"></i>clean copy in memory</li><li><i class="k"></i>in the last checkpoint, or an oplog entry in the journal</li><li><i class="n"></i>written early by eviction, not in a checkpoint yet</li></ul>'+
+ '<p class="sub">A simplified model of a replica set member, about four times faster than real time. The limits are WiredTiger’s defaults, the speeds are invented. Details: <a href="#eviction">eviction</a>, <a href="#journal">journal</a>, <a href="#checkpoints">checkpoints</a>, <a href="#recovery">recovery</a>.</p></div></div></section>'+
+ '<div class="wrap" id="topics">'+CATS.map(function(c){return '<section class="sec"><h2>'+c+'</h2><ul>'+T.filter(function(x){return x.cat===c}).map(function(x){return '<li><a href="#'+x.id+'">'+esc(x.title)+'</a><span>'+esc(lead(x))+'</span></li>'}).join('')+'</ul></section>'}).join('')+'</div>';
+ sim()}
+/* ---------- live write path ---------- */
+function sim(){
+ var N=96,CAP=60,cc=$('#cc'),cf=$('#cf'),cj=$('#cj'),mk=function(e,n){for(var i=0;i<n;i++)e.appendChild(document.createElement('i'));return $$('i',e)};
+ var A=mk(cc,N),F=mk(cf,N),J=mk(cj,CAP);
+ var c=[],f=[],j=[],i,t=0,ck=7,last=0,acc=0,ev=0,mode='run',q=[],hold=0,run=!still,early=0,lost=0;
+ for(i=0;i<N;i++){f[i]=1;c[i]=i%5===3?0:1}
+ function dirty(){return c.filter(function(x){return x===2}).length}
+ function say(s){$('#say').textContent=s}
+ function checkpoint(){if(mode!=='run')return;mode='ck';q=[];c.forEach(function(x,k){if(x===2)q.push(k)})}
+ function write(){var hot=Math.random()<.45?Math.floor(Math.random()*14)*7%N:Math.floor(Math.random()*N);c[hot]=2;j.push({p:hot,u:2});if(j.length>CAP)checkpoint()}
+ function crash(){if(mode!=='run'&&mode!=='ck')return;lost=j.filter(function(x){return x.u>0}).length;j=j.filter(function(x){return x.u<=0});for(var k=0;k<N;k++){c[k]=0;f[k]=1}mode='down';hold=16;q=[]}
+ function tick(){
+  t+=.5;
+  var r=+$('#rate').value,d=dirty()/N,i,k;
+  if(mode==='run'||mode==='ck'){
+   j.forEach(function(x){if(x.u>0)x.u--});
+   var lim=d>=.2?.35:1;acc+=r*.13*lim;while(acc>=1){acc--;write()}
+   if(mode==='run'){
+    if(d>.05){ev+=d>=.2?1.5:.55;while(ev>=1){ev--;k=c.indexOf(2,Math.floor(Math.random()*N));if(k<0)k=c.indexOf(2);if(k>=0){c[k]=1;f[k]=2;early++}}}else ev=0;
+    if(t-last>=60)checkpoint()}
+   if(mode==='ck'){for(i=0;i<3&&q.length;i++){k=q.shift();if(c[k]===2){c[k]=1;f[k]=2}}
+    if(!q.length){for(i=0;i<N;i++)f[i]=1;var keep=j.filter(function(x){return c[x.p]===2}).slice(-CAP);j=keep;ck++;last=t;mode='run'}}
+   d=dirty()/N;
+   say(mode==='ck'?'Checkpoint '+(ck+1)+' is being written. Until it is complete, checkpoint '+ck+' stays valid.':d>=.2?'20% of the cache is dirty. Client threads now have to help with eviction, so writes slow down.':d>.05?'More than 5% is dirty. Eviction threads write pages early, in the background.':r===0?'No writes. Nothing to do until something changes.':'Writes change pages in memory. Each write also adds an oplog entry, and that entry goes to the journal. The data files wait for the next checkpoint.')
+  }else if(mode==='down'){say('Power is gone, and memory with it. Checkpoint '+ck+' and the synced journal are still on disk.'+(lost?' '+lost+(lost===1?' oplog entry that was':' oplog entries that were')+' not synced yet '+(lost===1?'is':'are')+' lost on this server.':''));if(--hold<=0){mode='jrn';hold=24;q=j.map(function(x){return x.p})}}
+  else if(mode==='jrn'){say('Restart. WiredTiger opens checkpoint '+ck+' and reads the journal. That brings back the oplog. The collections are still as old as the checkpoint.');if(--hold<=0)mode='replay'}
+  else if(mode==='replay'){say('MongoDB now applies the oplog to the data, starting at checkpoint '+ck+': '+q.length+(q.length===1?' entry':' entries')+' to go.');if(q.length){for(i=0;i<2&&q.length;i++)c[q.shift()]=2}else{mode='run';last=t-1;for(i=0;i<N;i++)if(c[i]===0&&i%5!==3)c[i]=1}}
+  paint()}
+ function paint(){
+  var i;for(i=0;i<N;i++){A[i].className=['','m','d'][c[i]];F[i].className=f[i]===2?'n':'k'}
+  for(i=0;i<CAP;i++)J[i].className=j[i]?(j[i].u>0?'u':''):'e';
+  $('#mb').style.width=Math.min(100,dirty()/N*400)+'%';
+  $('#sj').textContent=j.length+' oplog entries since checkpoint '+ck+'. Synced every 100 ms.';
+  $('#sf').textContent='Checkpoint '+ck+'. Next one in '+Math.max(0,Math.ceil(60-(t-last)))+' s.';
+  $('#ckb').disabled=mode!=='run';$('#cr').disabled=mode!=='run'&&mode!=='ck'}
+ for(i=0;i<30;i++)tick();
+ var iv=setInterval(function(){if(run&&!document.hidden)tick()},125);
+ var pp=$('#pp');pp.textContent=run?'Pause':'Run';pp.onclick=function(){run=!run;pp.textContent=run?'Pause':'Run'};
+ $('#ckb').onclick=function(){run=true;pp.textContent='Pause';checkpoint();paint()};$('#cr').onclick=function(){run=true;pp.textContent='Pause';crash();tick()};
+ stop.push(function(){clearInterval(iv)})}
+/* ---------- parameters ---------- */
+function loadP(){return PP||(PP=fetch('params.json').then(function(r){if(!r.ok)throw 0;return r.json()}).then(function(d){P=d;return d}).catch(function(e){PP=null;throw e}))}
+function params(sel){
+ app.innerHTML='<div class="wrap simple"><h1>Server parameters</h1><p>These are the <code>setParameter</code> settings declared in the MongoDB 9.0.9 source, with test-only ones left out. The text comes from the source files. Many names that begin with <code>internal</code> are not meant to be changed.</p><p id="pc">Loading…</p></div>';
+ loadP().then(function(){
+  if(location.hash.indexOf('#parameters')!==0)return;
+  var cats=[];P.forEach(function(p){if(cats.indexOf(p.c)<0)cats.push(p.c)});
+  $('#pc').outerHTML='<div class="filters"><input class="field" id="pf" type="search" aria-label="Filter parameters" placeholder="Filter by name or description" value="'+esc(sel||'')+'"><select class="field" id="ps" aria-label="Category"><option value="">All categories</option>'+cats.map(function(c){return '<option>'+esc(c)+'</option>'}).join('')+'</select></div><p id="pn" aria-live="polite"></p><div id="pl"></div>';
+  var used={};T.forEach(function(t){t.par.forEach(function(p){(used[p]=used[p]||[]).push(t)})});
+  var lim=40;function show(){var q=$('#pf').value.trim().toLowerCase(),c=$('#ps').value,r=P.filter(function(p){return (!c||p.c===c)&&(!q||(p.n+' '+p.d).toLowerCase().indexOf(q)>=0)});
+   if(q)r.sort(function(a,b){return (b.n.toLowerCase()===q)-(a.n.toLowerCase()===q)});
+   $('#pn').textContent=r.length+' of '+P.length+' parameters'+(r.length>lim?', first '+lim+' shown':'')+'.';
+   $('#pl').innerHTML=(r.slice(0,lim).map(function(p){return '<div class="prm"><div><h2>'+esc(p.n)+'</h2><p>'+esc(p.d||'The source gives no description.')+'</p>'+(used[p.n]?'<p>See '+used[p.n].map(function(t){return '<a href="#'+t.id+'">'+esc(t.title)+'</a>'}).join(', ')+'</p>':'')+'</div><dl><dt>Default</dt><dd>'+(p.df==null||p.df===''?'not stated in this file':'<code>'+esc(p.df)+'</code>')+'</dd>'+(p.r?'<dt>Allowed</dt><dd>'+esc(p.r)+'</dd>':'')+'<dt>Set at</dt><dd>'+esc(p.s.join(' and ')||'not stated')+'</dd><dt>Area</dt><dd>'+esc(p.c)+'</dd><dt>Source</dt><dd><a target="_blank" rel="noopener" href="https://github.com/mongodb/mongo/blob/r9.0.9/'+esc(p.f)+'#L'+p.l+'">'+esc(p.f.split('/').pop())+', line '+p.l+'</a></dd></dl></div>'}).join('')||'<p>No parameter matches. Try a shorter word.</p>')+(r.length>lim?'<p><button class="btn alt" id="more">Show 100 more</button></p>':'');
+   var m=$('#more');if(m)m.onclick=function(){lim+=100;show()}}
+  $('#pf').oninput=$('#ps').onchange=function(){lim=40;show()};show()
+ }).catch(function(){var e=$('#pc');if(e)e.textContent='The parameter list could not be loaded. Reload the page to try again.'})}
+/* ---------- sources ---------- */
+function sources(){
+ var m={};T.forEach(function(t){t.refs.forEach(function(r){var s=m[r.n]||(m[r.n]={n:r.n,u:r.u||r.g.replace(/\?plain=1/,'').replace(/#L\d+$/,''),c:0,t:[]});s.c++;if(s.t.indexOf(t)<0)s.t.push(t)})});
+ var g=[['MongoDB manual','The official documentation, in the version of commit eb6d234 of its public repository.'],['WiredTiger docs','The architecture guide by the WiredTiger developers. It is part of the MongoDB source tree.'],['Server source','Design notes and code in the MongoDB repository, at tag r9.0.9.'],['WiredTiger source','Code and configuration definitions of WiredTiger, at the same tag.'],['Linux kernel docs','Documentation of ext4, XFS and memory settings, at version 6.12.'],['Linux kernel source','Code and comments of the file systems, at version 6.12.'],['Linux manual pages','The descriptions of the system calls, release 5.13.'],['Btrfs docs','The documentation of the Btrfs project, at version 7.1 of its tools.'],['OpenZFS docs','The tuning guide of the OpenZFS project, at commit 2ae3b49.'],['OpenZFS source','Manual pages and code comments, at version 2.3.0.'],['MongoDB issue tracker','Tickets from 2015 and 2016. Their quotes were copied on 29 December 2026 and not matched by the script.'],['Papers and articles','Two research papers and two articles about file systems. Their quotes were copied on 29 December 2026 and not matched by the script.']];
+ app.innerHTML='<div class="wrap simple"><h1>Sources</h1><p>Each statement in the topics is followed by a number. Select it to read the sentence behind it. A script matched the quotes to their file and line, except those from tickets, papers and articles. Formatting marks were removed from the quotes, and long ones were shortened.</p><p>A sentence without a number makes no claim about MongoDB. It is an everyday comparison, the set-up of an example, simple arithmetic or a pointer to another topic. The values in the drawings are made up.</p>'+g.map(function(x){var l=Object.keys(m).filter(function(k){return k.indexOf(x[0]+':')===0}).map(function(k){return m[k]}).sort(function(a,b){return b.c-a.c});return l.length?'<h2>'+x[0]+'</h2><p>'+x[1]+'</p><ul class="srcs">'+l.map(function(s){return '<li><div><a href="'+esc(s.u)+'" target="_blank" rel="noopener">'+esc(s.n.slice(x[0].length+2))+'</a></div><span>'+s.c+(s.c===1?' quote':' quotes')+'</span><div>'+s.t.map(function(t){return '<a href="#'+t.id+'">'+esc(t.title)+'</a>'}).join(', ')+'</div></li>'}).join('')+'</ul>':''}).join('')+'</div>'}
+/* ---------- popover, search, routing ---------- */
+var pop=null,popB=null;
+function shut(){if(pop){pop.remove();pop=null;popB.setAttribute('aria-expanded','false');popB=null}}
+document.addEventListener('click',function(e){
+ var b=e.target.closest('.cite');if(b){var same=popB===b;shut();if(same)return;var t=byId[location.hash.slice(1)];if(!t)return;var r=t.refs[+b.dataset.n-1];
+  pop=document.createElement('div');pop.id='pop';pop.setAttribute('role','dialog');pop.setAttribute('aria-label','Source '+b.dataset.n);pop.innerHTML='<button class="x" aria-label="Close">Close</button><q>'+esc(r.q)+'</q><p>'+where(r)+links(r)+'</p>';document.body.appendChild(pop);
+  var g=b.getBoundingClientRect(),w=pop.offsetWidth,h=pop.offsetHeight,x=Math.max(16,Math.min(document.documentElement.clientWidth-w-16,g.left-30)),y=g.bottom+8;if(y+h>innerHeight&&g.top-h-8>0)y=g.top-h-8;pop.style.left=x+scrollX+'px';pop.style.top=y+scrollY+'px';b.setAttribute('aria-expanded','true');popB=b;$('.x',pop).focus({preventScroll:true});return}
+ if(pop&&(!pop.contains(e.target)||e.target.closest('.x'))){var o=popB;shut();if(e.target.closest('.x'))o.focus({preventScroll:true})}});
+document.addEventListener('keydown',function(e){if(e.key==='Escape'&&pop){var b=popB;shut();b.focus()}
+ if(e.key==='/'&&!/INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName)){e.preventDefault();openS()}});
+var dlg=$('#dlg');function openS(){dlg.showModal();$('#q').value='';hits();$('#q').focus();loadP().then(hits).catch(function(){})}
+function hits(){var q=$('#q').value.trim().toLowerCase(),o=[];
+ if(!q){o=T.slice(0,6).map(function(t){return [t.id,t.title,lead(t)]})}
+ else{var sc=T.map(function(t){t._x=t._x||plain([t.sum].concat(t.plain,t.ops,t.dev).map(function(x){return typeof x==='string'?x:(x.p||x.b||x.c||'')}).join(' ')).toLowerCase();var ti=t.title.toLowerCase(),w=q.split(/\s+/),s=0;if(ti.indexOf(q)>=0)s+=50;if(ti.indexOf(q)===0)s+=20;if(lead(t).toLowerCase().indexOf(q)>=0)s+=10;if(w.every(function(x){return (ti+' '+t._x).indexOf(x)>=0}))s+=1+Math.min(9,t._x.split(w[0]).length-1);return [s,t]}).filter(function(x){return x[0]}).sort(function(a,b){return b[0]-a[0]});
+  o=sc.slice(0,8).map(function(x){return [x[1].id,x[1].title,lead(x[1])]});
+  if(P)P.filter(function(p){return p.n.toLowerCase().indexOf(q)>=0}).slice(0,8).forEach(function(p){o.push(['parameters/'+p.n,p.n,p.d.slice(0,140)])})}
+ $('#hits').innerHTML=o.map(function(x){return '<li><a href="#'+esc(x[0])+'"><b>'+esc(x[1])+'</b><span>'+esc(x[2])+'</span></a></li>'}).join('')||'<li>Nothing found. Try another word.</li>'}
+$('#find').onclick=openS;$('#dx').onclick=function(){dlg.close()};$('#q').oninput=hits;
+$('#q').onkeydown=function(e){if(e.key==='Enter'){var a=$('#hits a');if(a){a.click()}}};
+$('#hits').onclick=function(e){if(e.target.closest('a'))dlg.close()};
+$('#look').value=getLook();$('#look').onchange=function(){setLook(this.value)};
+var first=true;
+function route(){
+ shut();stop.forEach(function(f){f()});stop=[];
+ var h=decodeURIComponent(location.hash.slice(1)),b='MongoDB internals atlas';
+ if(byId[h]){topic(byId[h]);document.title=byId[h].title+' · '+b}
+ else if(h.split('/')[0]==='parameters'){params(h.split('/')[1]);document.title='Parameters · '+b}
+ else if(h==='sources'){sources();document.title='Sources · '+b}
+ else{home();document.title=b}
+ if(h==='topics'){var e=$('#topics');e.scrollIntoView()}else scrollTo(0,0);
+ if(!first)app.focus({preventScroll:true});first=false}
+app.innerHTML='<div class="wrap simple"><p>Loading the topics…</p></div>';
+fetch('topics.json').then(function(r){if(!r.ok)throw 0;return r.json()}).then(function(d){T=d;d.forEach(function(t){byId[t.id]=t;if(CATS.indexOf(t.cat)<0)CATS.push(t.cat)});window.addEventListener('hashchange',route);route()}).catch(function(){app.innerHTML='<div class="wrap simple"><h1>The topics could not be loaded</h1><p>Reload the page to try again.</p></div>'});
+})();
+</script>
+</body>
+</html>

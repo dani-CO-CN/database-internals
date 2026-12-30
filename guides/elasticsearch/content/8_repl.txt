@@ -1,0 +1,170 @@
+@ primary-replica | Primaries and replicas | Replication and recovery
+sum: **Each shard has one primary copy and any number of replicas. A write goes to the primary first, then to all replicas that are up to date.** Only then do you get your answer. [[R|a single copy from the replication group that acts as the primary shard]] [[R|Once all in-sync replicas have successfully performed the operation and responded to the primary]]
+src: R=d:deploy-manage/distributed-architecture/reading-and-writing-documents G=g:DistributedArchitectureGuide I=d:deploy-manage/production-guidance/optimize-performance/indexing-speed S=d:deploy-manage/production-guidance/optimize-performance/search-speed Q=d:deploy-manage/production-guidance/availability-and-resilience/resilience-in-small-clusters T=e:elasticsearch/index-settings/translog
+rel: seq-nos, in-sync, peer-recovery, routing, publication
+par: index.number_of_replicas
+# plain
+The primary is like the original of a document at an office. All changes are made there first. Then they are passed on to the copies on other nodes. If the node with the original fails, one of the copies becomes the new original. [[R|main entry point for all indexing operations]] [[R|promote one of the replicas to be a new primary]]
+Copies have two uses. They protect against failure, and they can answer searches as well. [[R|a single in-sync copy is sufficient to serve read requests]]
+# ops
+- **Two copies are enough** to keep the data of a shard if one node is lost. Systems that vote on each write need three. The cluster itself still needs three master-eligible nodes. [[Q|adding a third node and making all three nodes master-eligible]] [[R|fault tolerant while maintaining only two copies of the data]]
+- **One slow node slows all writes** to its shards, because the primary waits for every in-sync copy. [[R|a single slow shard can slow down the entire replication group]]
+- **Big first import?** You can set replicas to 0 and add them later. If a node fails in between, data can be lost, so you need the source data at hand. [[I|it may be beneficial to set index.number_of_replicas to 0 in order to speed up indexing]] [[I|losing a single node may incur data loss]]
+- **More replicas do not always make searches faster.** Each shard then gets a smaller part of the file system cache. [[S|the setup with fewer shards per node in total performs better]]
+# dev
+- **Document replication.** Each replica analyses and indexes the document itself. No segment files are copied for normal writes. [[R|Each in-sync replica copy performs the indexing operation locally]]
+- **The model** is primary-backup, as in the PacificA paper by Microsoft Research. [[R|described very well in the PacificA paper of Microsoft Research]]
+- **An old primary cannot do harm.** If it was replaced without knowing, the replicas refuse its writes. [[R|Operations that come from a stale primary will be rejected by the replicas]]
+- **Dirty reads are possible.** A search on the primary can see a change before it is confirmed. [[R|to already see the change before it has been acknowledged]]
+# scene
+rows: ["c", "p", "r1 r2"]
+nodes:
+  c: {t: "Client", k: actor}
+  p: {t: "Primary (node A)", k: strip, cells: "1+|2+|."}
+  r1: {t: "Replica (node B)", k: strip, cells: "1+|2+|."}
+  r2: {t: "Replica (node C)", k: strip, cells: "1+|2+|."}
+steps:
+- {t: "The client sends document 3. It is passed to the primary, which checks and indexes it. [[R|Execute the operation locally]]", on: "c p", fl: "c>p", set: {p: {cells: "1+|2+|3*"}}}
+- {t: "The primary forwards it to both replicas at the same time. [[R|If there are multiple replicas, this is done in parallel]]", on: "p r1 r2", fl: "p>r1 p>r2", set: {r1: {cells: "1+|2+|3*"}, r2: {cells: "1+|2+|3*"}}}
+- {t: "Both confirm. With the default settings, all copies now have document 3 in their logs on disk. [[R|responded to the primary]] [[T|committed on the primary and on every allocated replica]]", on: "r1 r2 p", fl: "r1>p r2>p", set: {p: {cells: "1+|2+|3+"}, r1: {cells: "1+|2+|3+"}, r2: {cells: "1+|2+|3+"}}}
+- {t: "The client gets its answer. [[R|the primary acknowledges the successful completion of the request to the client]]", on: "p c", fl: "p>c"}
+
+@ seq-nos | Sequence numbers and checkpoints | Replication and recovery
+sum: **Every change in a shard has a number. Checkpoints say up to which number a copy has everything.** So after an interruption, only the missing changes have to be sent. [[G|The sequence number is another monotonically increasing id for mutations on the shard history]] [[H|much more efficient to replay the few operations it missed]]
+src: G=g:DistributedArchitectureGuide O=e:elasticsearch/rest-apis/optimistic-concurrency-control H=e:elasticsearch/index-settings/history-retention T=j:index/seqno/ReplicationTracker L=j:index/seqno/LocalCheckpointTracker
+rel: primary-replica, peer-recovery, concurrency-control, ccr, deletes-updates
+par: index.soft_deletes.retention_lease.period
+# plain
+Think of numbered letters. If you have received 1 to 5 and 7, you know that 6 is missing. The **local checkpoint** of a copy is 5: everything up to 5 has arrived. [[L|the highest number for which all previous sequence numbers have been processed (inclusive)]]
+The **global checkpoint** is the lowest of these values among the copies that are in sync. Everything up to it is safe on all of them. [[G|the minimum of those per-copy local checkpoints among in-sync shard copies]]
+# ops
+- **Short node restarts are cheap,** because history is kept for a while. After 12 hours without contact, the whole shard may have to be copied. [[H|defaults to 12h]] [[H|will fall back to copying the whole index]]
+# dev
+- **Primary term.** Whenever a new primary is chosen, this number goes up. Term and sequence number together identify a change. [[G|It advances when a new primary must take over following a primary failure]]
+- **`LocalCheckpointTracker`** remembers which numbers have been processed and moves the checkpoint forward when gaps are closed. [[G|the local checkpoint only advances when the contiguous prefix is complete]]
+- **Global checkpoint** is computed by the primary in `ReplicationTracker` and passed on to the replicas. [[T|This class is responsible for tracking the replication group with its progress and safety markers]]
+# scene
+rows: ["p", "r1", "r2", "g"]
+nodes:
+  p: {t: "Primary, local checkpoint 7", k: strip, cells: "4+|5+|6+|7+"}
+  r1: {t: "Replica B, local checkpoint 7", k: strip, cells: "4+|5+|6+|7+"}
+  r2: {t: "Replica C, local checkpoint 5", k: strip, cells: "4+|5+|.|7+"}
+  g: {t: "Global checkpoint", s: "5", c: disk}
+steps:
+- {t: "Replica C has received 7 but not 6. So its local checkpoint stays at 5. [[G|the local checkpoint only advances when the contiguous prefix is complete]]", on: "r2"}
+- {t: "The global checkpoint is the smallest one: 5. Everything up to 5 is on all copies. [[G|the highest seq_no known to be processed on every in-sync copy]]", on: "p r1 r2 g", fl: "r2>g"}
+- {t: "Number 6 arrives at replica C. Its checkpoint jumps to 7. [[L|all sequence numbers no more than this number have been processed]]", on: "r2", fl: "p>r2", set: {r2: {t: "Replica C, local checkpoint 7", cells: "4+|5+|6*|7+"}}}
+- {t: "Now the global checkpoint moves to 7 as well. [[G|whenever an in-sync copy’s local checkpoint advances]]", on: "g", fl: "r2>g", set: {g: {s: "7"}}}
+
+@ in-sync | Which copies can be trusted? | Replication and recovery
+sum: **The master keeps a list of copies that have every confirmed write. Only these may become primary.** This list is called the in-sync set. [[R|This list is called the in-sync copies and is maintained by the master node]] [[R|guaranteed to have processed all of the index and delete operations that have been acknowledged to the user]]
+src: R=d:deploy-manage/distributed-architecture/reading-and-writing-documents G=g:DistributedArchitectureGuide A=j:cluster/metadata/IndexMetadata X=d:troubleshoot/elasticsearch/red-yellow-cluster-status
+rel: primary-replica, seq-nos, cluster-state, allocation
+par:
+# plain
+A copy that missed a write must never become the original. Otherwise a confirmed document would be gone. So before the primary answers you, it has every failed copy struck off the list. [[R|the primary sends a message to the master requesting that the problematic shard be removed from the in-sync replica set]] [[R|Only once removal of the shard has been acknowledged by the master does the primary acknowledge the operation]]
+# ops
+- **Status red** means that a primary is missing. **Yellow** means that a replica is missing. [[X|A red status means one or more primary shards are unassigned]] [[X|A yellow status means only replicas are unassigned]]
+- **No good copy left?** Try to bring back the node that has it. If that is impossible, restore the data from a snapshot. [[X|If a node containing a primary shard is lost]] [[X|restore the missing data from snapshot]]
+# dev
+- **Allocation IDs.** Each copy has its own ID. The cluster state lists the IDs that are in sync, so a copy can be recognised after a restart. [[A|KEY_IN_SYNC_ALLOCATIONS = "in_sync_allocations"]] [[G|Allocation ids that are still in the in-sync set but no longer have a live shard in routing are marked stale]]
+- **The primary cannot strike copies by itself.** It must ask the master. So the master always knows if only one good copy is left. [[R|the primary cannot fail other shards on its own but request the master to do so on its behalf]]
+# scene
+rows: ["m", "p", "r1 r2"]
+nodes:
+  m: {t: "Master: in-sync list", s: "A, B, C", c: disk}
+  p: {t: "Copy A (primary)", k: strip, cells: "8+|9+|."}
+  r1: {t: "Copy B", k: strip, cells: "8+|9+|."}
+  r2: {t: "Copy C", k: strip, cells: "8+|9+|."}
+steps:
+- {t: "Write 10 arrives. Copy C does not answer. [[R|a replica which is part of the in-sync replica set misses an operation]]", on: "p r1 r2", fl: "p>r1 p>r2", set: {p: {cells: "8+|9+|10*"}, r1: {cells: "8+|9+|10*"}, r2: {c: ghost}}}
+- {t: "Before the primary confirms the write, it asks the master to remove C. [[R|requesting that the problematic shard be removed]]", on: "p m", fl: "p>m", set: {m: {s: "A, B"}}}
+- {t: "Only now is write 10 confirmed. If A fails, B may take over. C may not. [[R|will not promote any other (out-of-date) shard copy to be a new primary]]", on: "p r1", set: {p: {cells: "8+|9+|10+"}, r1: {cells: "8+|9+|10+"}}}
+- {t: "The master has a new copy built elsewhere. [[R|instruct another node to start building a new shard copy]]", on: "m r2", fl: "m>r2", set: {r2: {t: "New copy D", c: disk, cells: "8*|9*|10*"}, m: {s: "A, B, D"}}}
+
+@ peer-recovery | Copying a shard to another node | Replication and recovery
+sum: **A new copy gets the segment files first and then the changes it missed meanwhile.** If the copy was only away for a short time, the missed changes alone are enough. [[G|transmitting any missing files to the target shard]] [[H|much more efficient to replay the few operations it missed]]
+src: G=g:DistributedArchitectureGuide H=e:elasticsearch/index-settings/history-retention R=e:elasticsearch/configuration-reference/index-recovery-settings P=j:indices/recovery/RecoverySourceHandler N=d:deploy-manage/distributed-architecture/shard-allocation-relocation-recovery/delaying-allocation-when-node-leaves L=j:x-pack/plugin/snapshot-based-recoveries/src/main/java/org/elasticsearch/xpack/snapshotbasedrecoveries/SnapshotBasedRecoveriesPlugin A=d:deploy-manage/maintenance/start-stop-services/full-cluster-restart-rolling-restart-procedures
+rel: seq-nos, write-once, primary-replica, allocation, crash-recovery
+par: indices.recovery.max_bytes_per_sec, indices.recovery.use_snapshots, index.unassigned.node_left.delayed_timeout, cluster.routing.allocation.node_concurrent_recoveries
+# plain
+It is like moving to a new house while mail still arrives. First the boxes are moved. That takes long. Then the letters that came in during the move are brought over. After that, the new house is up to date. [[G|The next step is to transfer any operations from the source translog]]
+# ops
+- **Speed limit.** Recovery uses at most 40 MB/s per node by default, so that it does not disturb searches. If it is too high, recoveries take too much bandwidth and disturb the rest of the cluster. [[R|Defaults to 40mb]] [[R|ongoing recoveries may consume an excess of bandwidth]]
+- **From a snapshot.** If the files are in a snapshot repository, the new node can take them from there and spare the primary. The repository needs the setting `use_for_peer_recovery`, and the feature needs an Enterprise licence. [[L|"snapshot-based-recoveries"]] [[L|License.OperationMode.ENTERPRISE]] [[R|will attempt to copy the index data from a recent snapshot first]] [[R|repositories having the setting use_for_peer_recovery=true]]
+- **Planned restart:** a missing node is given one minute to come back before copies are built elsewhere. So first set `cluster.routing.allocation.enable` to `primaries`, and set it back when the node has returned. [[N|defaults to 1m]] [[A|You can avoid racing the clock by disabling allocation of replicas before shutting down data nodes]] [[A|"cluster.routing.allocation.enable": "primaries"]]
+# dev
+- **Phase 1** sends the files of a commit that the target does not have. **Phase 2** replays the operations after it. [[P|copies over the segments that are missing]] [[P|sending translog operations across the wire once the segments have been copied]]
+- **File comparison.** Only files that differ between source and target are sent. [[G|discovering any differences between the source and target shards]]
+- **Kinds of recovery:** a new empty shard, files already on the node, a snapshot, other shards on the same node (after a shrink or split), or a peer. [[G|The simplest form of recovery is EMPTY_STORE]] [[G|Local shards recovery is a type of recovery that reuses existing data from other shard(s)]]
+- **Handover.** At the end the target joins the in-sync set. If a primary is being moved, its role is handed over as well. [[G|the target is ready to be started as an in sync replica]] [[G|handing off the primary role to the recovered replica during finalization]]
+# scene
+rows: ["p", "net", "t"]
+nodes:
+  p: {t: "Primary", k: strip, cells: "_0+|_1+|_2+|op 51"}
+  net: {t: "Network", s: "at most 40 MB/s", k: actor}
+  t: {t: "New copy", k: strip, cells: ".|.|.|."}
+steps:
+- {t: "The new copy reports which files it has: none. [[P|Phase1 examines the segment files on the target node]]", on: "t p", fl: "t>p"}
+- {t: "Phase 1: the segment files are sent. Writes to the primary go on. [[G|it may be receiving index operations while recovery is in process]]", on: "p net t", fl: "p>net net>t", set: {t: {cells: "_0*|_1*|_2*|."}, p: {cells: "_0+|_1+|_2+|op 51-58*"}}}
+- {t: "Phase 2: the operations that arrived in the meantime are replayed. [[G|replays the translog to the target up to that point]]", on: "p net t", fl: "p>net net>t", set: {t: {cells: "_0+|_1+|_2+|op 51-58*"}}}
+- {t: "The copy has everything and joins the in-sync set. [[G|the target is ready to be started as an in sync replica]]", on: "t", set: {t: {cells: "_0+|_1+|_2+|op 51-58+"}, p: {cells: "_0+|_1+|_2+|op 51-58+"}}}
+
+@ routing | Which shard gets the document? | Replication and recovery
+sum: **Normally, the shard is computed from the document ID.** Every node can do this calculation, so no directory of documents is needed. [[M|A document is routed to a particular shard in an index using the following formula]] [[M|The default _routing value is the document’s _id]]
+src: M=e:elasticsearch/mapping-reference/mapping-routing-field R=d:deploy-manage/distributed-architecture/reading-and-writing-documents Z=d:deploy-manage/production-guidance/optimize-performance/size-shards A=j:cluster/routing/Murmur3HashFunction I=j:cluster/metadata/IndexMetadata T=d:manage-data/data-store/data-streams/time-bound-tsds
+rel: primary-replica, shard-sizing, life-of-an-index, life-of-a-get, hard-links
+par: index.number_of_shards, index.routing_partition_size, index.number_of_routing_shards
+# plain
+The ID is turned into a number that looks random. The number is divided by the number of shards, and the remainder is the shard. For example, 1,234,567 divided by 3 leaves 1, so the document goes to shard 1. [[M|shard_num = hash(_routing) % num_primary_shards]]
+This is why the number of primary shards cannot simply be changed. Another divisor would send the same ID to another shard. [[M|can change how documents are distributed across shards]]
+# ops
+- **Own routing value.** If you route by customer, all documents of one customer are in one shard, and a search for this customer asks only this shard. Send the same value when you read, change or delete. [[M|the request can be sent to just the shard that matches the specific routing value]] [[M|it is important to provide the routing value whenever indexing, getting, deleting, or updating a document]]
+- **Danger of big customers.** One very large customer makes one shard very large. `index.routing_partition_size` spreads each value over several shards. [[M|This helps mitigate the risk of ending up with an imbalanced cluster]]
+- **IDs may double.** With own routing, the same ID can exist in two shards. [[M|the uniqueness of the _id is not guaranteed across all of the shards in the index]]
+# dev
+- **Hash function:** Murmur3. [[A|Hash function based on the Murmur3 algorithm]]
+- **Changed in 9.4.** New indices use the simple formula. Older ones use `index.number_of_routing_shards`. An index can still be split into a multiple of its number of shards. [[M|Indices created before Elasticsearch 9.4.0 use the legacy routing function]] [[M|Existing indices keep the legacy routing function based on their creation version]] [[I|if (factor * sourceNumberOfShards != targetNumberOfShards]]
+- **Time series data streams** route by the dimension fields of a document, not by its ID. [[T|Documents with the same dimensions are routed to the same shards]]
+# scene
+rows: ["d", "h", "s0 s1 s2"]
+nodes:
+  d: {t: "Document", s: "_id: order-77", k: actor}
+  h: {t: "hash % 3", s: "", k: actor}
+  s0: {t: "Shard 0", k: strip, cells: "a|b"}
+  s1: {t: "Shard 1", k: strip, cells: "c|."}
+  s2: {t: "Shard 2", k: strip, cells: "d|e"}
+steps:
+- {t: "The ID is hashed. The hash of order-77 is, say, 1,234,567. [[M|hash(_routing)]]", on: "d h", fl: "d>h", set: {h: {s: "1,234,567"}}}
+- {t: "Divided by 3 shards, the remainder is 1. So it belongs to shard 1. [[M|% num_primary_shards]]", on: "h s1", fl: "h>s1", set: {h: {s: "remainder 1"}, s1: {cells: "c|77*"}}}
+- {t: "A GET for order-77 does the same calculation and goes straight to shard 1. [[R|typically based on the document ID]]", on: "d h s1", fl: "d>h h>s1", set: {s1: {cells: "c|77^"}}}
+
+@ ccr | Copies in another cluster | Replication and recovery
+sum: **With cross-cluster replication, a second cluster keeps read-only copies of your indices.** It pulls the changes from the first cluster all the time. [[C|the data is replicated to one or more read-only follower indices]] [[C|the follower indices pull changes from the leader index on the remote cluster]]
+src: C=d:deploy-manage/tools/cross-cluster-replication H=e:elasticsearch/index-settings/history-retention E=d:deploy-manage/distributed-architecture/clusters-nodes-shards L=j:x-pack/plugin/core/src/main/java/org/elasticsearch/xpack/core/ccr/CcrConstants B=d:deploy-manage/tools/snapshot-and-restore
+rel: seq-nos, primary-replica, snapshots, deletes-updates
+par: index.soft_deletes.retention_lease.period
+# plain
+Replicas protect against the loss of a node. But if a whole data centre fails, all copies in it are gone. A second cluster in another place can then answer the searches. [[C|Continue handling search requests in the event of a datacenter outage]]
+It also helps users who are far away: they search the copy that is near them. [[C|Reduce search latency by processing search requests in geo-proximity to the user]]
+# ops
+- **Licence.** The feature needs a paid subscription. In the code, the level is Platinum. [[L|License.OperationMode.PLATINUM]]
+- **Active and passive.** You write to the leader index only. For writes in both places, each cluster has its own leader index and follows the other one. [[C|active-passive model]] [[C|each cluster contains both leader and follower indices]]
+- **Not a backup.** If you delete documents in the leader index, they are deleted in the follower as well. To go back to an older state, you need {snapshots}. Deleting the whole leader index is not copied. [[C|replicates document-level delete operations, but it does not propagate index deletions]] [[B|A snapshot is a backup of a running Elasticsearch cluster]]
+- **Versions.** The following cluster must have the same or a newer version than the leader's cluster. [[C|must be running the same or newer (later) version]]
+- **Users and roles are not copied.** Set up security in each cluster. [[C|you must configure security independently on every cluster]]
+# dev
+- **Based on sequence numbers.** The follower asks for the operations after the last one it has. The leader finds them in its Lucene index, thanks to soft deletes. [[H|preserve recent deletions in the Lucene index so that they can be replayed]]
+- **Retention leases** keep the history on the leader, for 12 hours by default. If a follower is away longer, part of the history may be gone. Then it must be built anew. [[H|might be a shard of a follower index when using cross-cluster replication]] [[C|which is 12 hours by default]] [[C|the follower cannot recover automatically so you must recreate it]]
+# scene
+rows: ["a", "l", "f", "b"]
+nodes:
+  a: {t: "Vienna: application writes", k: actor}
+  l: {t: "Leader index", k: strip, cells: "1+|2+|3+|."}
+  f: {t: "Follower index (Dublin)", k: strip, cells: "1+|2+|3+|."}
+  b: {t: "Dublin: users search", k: actor}
+steps:
+- {t: "A write goes to the leader index in Vienna. [[C|You index to a leader index]]", on: "a l", fl: "a>l", set: {l: {cells: "1+|2+|3+|4*"}}}
+- {t: "The follower in Dublin asks for news and gets operation 4. [[C|pull changes from the leader index]]", on: "f l", fl: "l>f", set: {l: {cells: "1+|2+|3+|4+"}, f: {cells: "1+|2+|3+|4*"}}}
+- {t: "Users in Dublin search their near copy. [[C|geo-proximity]]", on: "f b", fl: "f>b", set: {f: {cells: "1+|2+|3+|4^"}}}
+- {t: "If Vienna fails, Dublin still answers searches. [[C|if the production datacenter is unavailable]]", on: "f b", fl: "f>b", set: {l: {c: ghost}, a: {c: ghost}}}

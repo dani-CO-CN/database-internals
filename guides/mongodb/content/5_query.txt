@@ -1,0 +1,199 @@
+@ query-lifecycle | Life of a query inside the server | Query processing
+sum: **Parse, plan, run.** A query becomes a standard form, the planner proposes ways to run it, [[R1|query planner generates multiple candidate plans]] and one winner is executed. [[R2|one winning QuerySolution is the output of the QO system]]
+src: R1=r:query/plan_enumerator R2=r:query R3=r:exec/runtime_planners/classic_runtime_planner M1=m:core/query-plans M2=m:reference/explain-results R4=r:query/plan_cache
+rel: planner, plan-cache, engines, explain
+# plain
+You describe what you want, and MongoDB finds a good way to get it. [[R2|interpreting the user's request]] It first turns your request into a standard internal form. [[R2|A standardized form for queries]]
+Then it looks at the indexes and lists the possible plans. [[R1|query planner generates multiple candidate plans]] If there is more than one, [[R3|If we have more than one QuerySolution, multiplanning begins]] it normally tries them for a short time and keeps the one that produced most for the least work. [[M1|produces the most results during the trial period]]
+The winner is a tree of steps, [[R2|tree structure of QuerySolutionNodes]] for example an index scan and then a fetch of the documents. [[R1|such as index scan scans, collection scans, and fetches]] Each step passes its results up to the next one. [[M2|Each stage passes its resulting documents or index keys]]
+# ops
+- **See the plan.** `explain("executionStats")` shows the winning plan as a tree [[M2|present the query plans as a tree of stages]] and the work it did. [[M2|information details the execution of the winning plan]] See {explain}. [[-]]
+- **Any usable index beats a full scan for the planner.** If an indexed plan exists, it is chosen over a collection scan. [[R1|we will always choose one of them over a collection scan]] A {clustered|clustered} collection whose clustered index fits the query is an exception. [[R1|The collection is clustered, and the clustered index is used]]
+```js
+db.orders.find({ customer: "ann" }).sort({ day: -1 }).explain("executionStats")
+```
+# dev
+- **`CanonicalQuery`** holds the parsed filter, projection and sort. [[R2|container for the parsed query, projection, and sort]] The filter is a tree called `MatchExpression`. [[R2|The filter portion is parsed into a MatchExpression]] [[R2|The parsed Abstract Syntax Tree (AST)]]
+- **`QueryPlanner::plan()`** is where planning starts. [[R1|entrypoint to query planning is QueryPlanner::plan()]] It returns a list of possible `QuerySolution` plans. [[R1|the function returns a list of possible query solutions]]
+- **`PlanExecutor`** runs the winner by cranking its tree of stages. [[R2|executes a QuerySolution plan by cranking]]
+```flow
+find command
+  parse        -> CanonicalQuery (filter = MatchExpression)
+  plan cache   -> hit: use the cached plan
+  enumerate    -> QuerySolution[]
+  rank         -> multiplanner, or cost-based ranker
+  execute      -> PlanExecutor -> documents
+```
+# scene
+rows: ["req", "cq pc", "s1 s2 s3", "ex"]
+nodes:
+  req: {t: "find({customer, day})", k: actor}
+  cq: {t: "CanonicalQuery", s: "", c: ghost}
+  pc: {t: "Plan cache", s: "no entry", c: ghost}
+  s1: {t: "Index customer", s: "", c: ghost}
+  s2: {t: "Index day", s: "", c: ghost}
+  s3: {t: "Full scan", s: "", c: ghost}
+  ex: {t: "PlanExecutor", s: "", c: ghost}
+steps:
+- {t: "The request is parsed into a standard form. [[R2|A standardized form for queries]] It holds the filter, sort and projection. [[R2|container for the parsed query, projection, and sort]]", on: "req cq", fl: "req>cq", set: {cq: {s: "filter, sort, projection", c: mem}}}
+- {t: "The plan cache is checked for an entry. [[R4|the plan cache is immediately consulted to confirm whether]] This time there is none for this shape. [[M1|No entry for this shape exists in the cache]]", on: "pc", fl: "cq>pc"}
+- {t: "In this example the planner finds two usable indexes. [[-]] With an indexed plan available, a full scan is not chosen. [[R1|we will always choose one of them over a collection scan]]", on: "s1 s2 s3", fl: "cq>s1 cq>s2", set: {s1: {s: "candidate", c: mem}, s2: {s: "candidate", c: mem}, s3: {s: "not considered"}}}
+- {t: "Both candidates run for a short trial, turn by turn. [[R3|running each candidate for a trial period in a round-robin]]", on: "s1 s2", set: {s1: {s: "many results"}, s2: {s: "few results"}}}
+- {t: "The winning plan is executed in full. [[R3|deemed as the winning plan and is executed in full]] It is also stored in the plan cache, [[M1|store the chosen plan in the query plan cache]] at first as inactive. [[R4|added to the cache, they are marked as inactive]]", on: "s1 ex pc", fl: "s1>ex", set: {s2: {c: ghost}, ex: {s: "index scan, fetch", c: mem}, pc: {s: "1 entry, inactive", c: mem}}}
+
+@ planner | Choosing a plan | Query processing
+sum: **MongoDB lets the candidate plans race.** Each gets a turn at one small unit of work, [[R1|evaluated by running each candidate]] [[R1|performing one unit of work for each]] and the most productive one wins. [[R2|picks the most productive plan as the result]] Since 8.3 a cost-based ranker can step in. [[M1|multi-planning with a cost-based ranker backup]]
+src: R1=r:exec/runtime_planners/classic_runtime_planner R2=r:exec/runtime_planners/classic_runtime_planner_for_sbe M1=m:core/query-plans M2=m:reference/explain-results M3=m:reference/command/setQuerySettings R3=r:query/plan_enumerator
+rel: query-lifecycle, plan-cache, explain, index-types
+par: internalQueryPlanEvaluationWorks, internalQueryPlanEvaluationMaxResults, internalQueryConcurrentMultiPlanningThreshold
+# plain
+MongoDB's classic way is to try: it starts all the candidates, [[R1|This involves partially executing all query plans]] gives them small turns in rotation, [[R1|performing one unit of work for each]] and picks the one that found the most for the least work. [[M1|produces the most results during the trial period]]
+A race can be misleading, because a weaker plan can look best during the trial. [[R1|a suboptimal plan appears optimal during the multiplanning trial period]] The goal is a generally good plan, not a guaranteed best one. [[R1|pick a generally efficient plan]] [[R1|we do not have a complete guarantee]]
+The trial looks for a plan that can return a result in the time given. [[M1|plan capable of returning a result within the timeframe]] If none does, the **cost-based ranker** may decide instead. [[M1|If the attempt is unsuccessful]] It estimates the cost of each plan [[M1|based on a cost function and its cardinality estimations]] and picks the lowest. [[M1|selects the plan with the lowest overall cost]]
+# ops
+- **When the wrong plan wins.** Explain lists the losers under `rejectedPlans`. [[M2|candidate plans considered and rejected by the query optimizer]] You can restrict the indexes that the planner may use with query settings (`setQuerySettings`). [[M3|restrict the set of indexes available to the planner]] Index filters are deprecated since 8.0. [[M3|Starting in MongoDB 8.0, index filters are deprecated.]]
+- **The cost-based ranker is still rare.** The manual says it is used for a small number of queries. [[M1|only invokes the CBR for a small amount of queries]]
+- **A top-level `$or` is planned branch by branch.** [[R2|each clause in a rooted $or query is planned separately]] So each clause can get its own index. [[R1|each branch undergoes multiplanning separately]]
+# dev
+- **Two phases before the race.** Tag each predicate with usable indexes, [[R3|identifies the indexes that can be used]] then enumerate combinations. [[R3|generates a set of feasible execution plans]]
+- **`MultiPlanStage::pickBestPlan()`** starts the race. [[R1|initiates planning within MultiPlanStage::pickBestPlan]] It calls `work()` on each plan in turn. [[R1|performing one unit of work for each]] The result is `ADVANCED` (a document), [[R2|I have returned a document]] `NEED_TIME` (some work, no document) [[R2|no document is returned, but I did some work]] or `IS_EOF` (done). [[R2|IS_EOF - I am done]]
+- **Productivity** is the number of documents returned divided by the number of works. [[R2|count ADVANCED / (number of works) ratio]]
+- **A rate limiter** manages how many trials run at the same time. [[R1|manages access to a limited pool of concurrency]] It becomes active only when the number of candidate plans in trial passes a threshold. [[R1|exceeds a predefined system-wide]]
+# scene
+rows: ["w", "a", "b", "res"]
+nodes:
+  w: {t: "Turns given in total", k: gauge, v: 0, max: 10, m: {}}
+  a: {t: "Plan A: index on customer", k: strip, cells: ".|.|.|.|."}
+  b: {t: "Plan B: index on day", k: strip, cells: ".|.|.|.|."}
+  res: {t: "Productivity", s: "not known yet", k: actor}
+steps:
+- {t: "In this example two indexes fit the query. [[-]] The planner builds plans from the possible sets of usable indexes, here two plans. [[R3|generates a set of feasible execution plans]]", on: "a b"}
+- {t: "Each plan does one unit of work. [[R1|performing one unit of work for each]] A returns a document. [[R2|I have returned a document]] B did some work but has no document yet. [[R2|no document is returned, but I did some work]]", on: "a b", set: {w: {v: 2}, a: {cells: "doc+|.|.|.|."}, b: {cells: "–|.|.|.|."}}}
+- {t: "The turns go on in rotation. [[R1|evaluated by running each candidate]]", on: "a b w", set: {w: {v: 10}, a: {cells: "doc+|doc+|–|doc+|doc+"}, b: {cells: "–|–|doc+|–|–"}}}
+- {t: "A returned 4 documents in 5 works, B only 1. [[-]] That is a productivity of 0.8 against 0.2. [[R2|count ADVANCED / (number of works) ratio]] A wins. [[R1|the plan with the highest score is deemed as the winning plan]]", on: "res a", set: {res: {s: "A 0.8, B 0.2"}}}
+
+@ plan-cache | The plan cache | Query processing
+sum: **The winning plan is remembered, so that later queries can skip planning.** [[R1|stores the winning execution plan of a query]] [[R1|avoids expensive and redundant query planning on subsequent queries]] A new entry has to prove itself before it is used. [[R1|marked as inactive]] [[R1|exists but cannot be used (yet)]]
+src: R1=r:query/plan_cache M1=m:reference/glossary M2=m:core/query-plans R2=r:exec/runtime_planners/classic_runtime_planner_for_sbe R3=r:query/query_feature_flags.idl R4=r:exec/runtime_planners/classic_runtime_planner
+rel: planner, query-lifecycle, explain
+par: internalQueryCacheEvictionRatio, internalQueryCacheMaxEntriesPerCollection, planCacheSize
+# plain
+Queries that differ only in their values have the same **shape**. [[M1|The values in the query predicate aren't used.]] Two queries of one shape can still have different cache keys, if an index can support one but not the other. [[M2|the two queries have different planCacheKey]]
+A new entry starts as **inactive**. [[R1|marked as inactive]] This keeps an entry with an unreasonably high cost from getting stuck in the cache. [[R1|created with an unreasonably high works value]] If a later run does as well or better, the entry becomes **active** [[R1|promoted to active when a query of the same shape runs]] and is used from then on. [[M2|The active entry is used to generate query plans]]
+If an active plan needs far more work than its entry says, 10 times by default, the entry becomes inactive again and planning starts over. [[R1|this cache entry is deactivated and replanning is triggered]]
+# ops
+- **When entries go away.** On restart, [[M2|does not persist if a mongod restarts]] on index changes or when the collection is dropped, [[M2|Any DDL event clears the plan cache]] [[M2|dropping a collection, and creating, deleting, or hiding an index]] and by least recent use. [[M2|Least recently used (LRU)]]
+- **Look at the cache, then clear one shape.** `$planCacheStats` shows the entries. [[M2|you can use the $planCacheStats aggregation stage]] `PlanCache.clearPlansByQuery()` clears specific entries. [[M2|Manually clear specific plan cache entries]]
+```js
+db.orders.aggregate([{ $planCacheStats: {} }])
+db.orders.getPlanCache().clear()
+```
+# dev
+- **Two caches exist, one is used.** [[R1|currently supports two plan cache implementations]] The classic cache exists for each collection. [[R1|Each collection has its own instance of the Classic]] It is the default, even when SBE runs the plan. [[R2|the classic plan cache is always used]] The SBE cache, one per `mongod`, [[R1|exists as one instance for the entire mongod]] is used only with `featureFlagSbeFull`. [[R2|The SBE plan cache is used only when featureFlagSbeFull is enabled.]]
+- **What is stored.** Classic: a hint about which index serves which predicate, without bounds. [[R1|does not store index bounds]] SBE (off by default): [[R3|Feature flag for SBE behaviors, features, or extensions]] the whole executable tree. [[R1|wrapper for an entire sbe::PlanStage]]
+- **How the key looks.** `find({a: 1, b: 2}).sort({c: 1})` [[R1|For example, given this query:]] is encoded as `an[eqa,eqb]|ac|||fc`. [[R1|The classic encoding is]]
+- **`works`** is the yardstick. [[R1|promoted to active when a query of the same shape runs]] It counts calls to `work()` for classic and reads from storage cursors for SBE. [[R1|this is the number of calls to PlanStage::work()]]
+# scene
+rows: ["q", "ent", "pl"]
+nodes:
+  q: {t: "Query", s: "{ customer: \"ann\" }", k: actor}
+  ent: {t: "Cache entry for this shape", s: "missing", c: ghost}
+  pl: {t: "What happens", s: ""}
+steps:
+- {t: "The shape is new to the cache. [[M2|No entry for this shape exists in the cache]] All candidates race, and in this example the winner needs 40 works. [[M2|Candidate plans are evaluated and a winning plan is selected.]]", on: "q pl", set: {pl: {s: "full planning, winner needs 40 works", c: dirty}}}
+- {t: "The winner is stored as inactive. [[R1|marked as inactive]] It is not used yet. [[R1|exists but cannot be used (yet)]]", on: "ent", fl: "pl>ent", set: {ent: {s: "inactive, 40 works", c: idle}}}
+- {t: "The same shape comes again, now for bob. [[-]] The candidates race again, [[M2|Candidate plans are evaluated and a winning plan is selected.]] and this time the winner needs 35 works. [[-]] That is no more than 40, so the entry becomes active. [[R1|promoted to active when a query of the same shape runs]]", on: "ent pl", set: {q: {s: "{ customer: \"bob\" }"}, pl: {s: "full planning, 35 works"}, ent: {s: "active, 35 works", c: mem}}}
+- {t: "From now on the cached plan is used, and planning is skipped. [[R1|cached plan cache entry is utilized and query planning is skipped]]", on: "q ent", fl: "ent>pl", set: {q: {s: "{ customer: \"eve\" }"}, pl: {s: "no planning", c: disk}}}
+- {t: "In this example one customer has a million orders. [[-]] The plan needs far more work than its entry says, so the entry becomes inactive, and the query is planned again. [[R1|this cache entry is deactivated and replanning is triggered]] [[R4|we replan() by falling back to standard multiplanning]]", on: "q pl ent", set: {q: {s: "{ customer: \"acme\" }"}, pl: {s: "too much work: replan", c: dirty}, ent: {s: "inactive", c: idle}}}
+
+@ engines | Two execution engines and yielding | Query processing
+sum: **A plan runs in the classic engine or in the slot-based engine (SBE).** [[R1|one of two engines]] Both release their storage resources from time to time, so that a long query does not hold on to them. [[R2|not held for a prolonged period]] [[R2|may pin data (when MVCC is used)]]
+src: R1=r:exec/sbe R2=r:exec M1=m:reference/sbe R3=r:query/query_execution_knobs.idl M2=m:reference/explain-results R4=r:exec/runtime_planners/classic_runtime_planner M3=m:reference/command/currentOp M4=m:reference/log-messages R5=r:repl/README M5=m:core/read-isolation-consistency-recency R6=r:exec/runtime_planners/classic_runtime_planner_for_sbe M6=m:faq/concurrency M7=m:includes/extracts-concurrency-consistency-recency
+rel: query-lifecycle, planner, locks, snapshots
+par: internalQueryExecYieldIterations, internalQueryExecYieldPeriodMS, internalQueryFrameworkControl
+# plain
+The **classic** engine works with documents, the **slot-based** engine with single values. [[R1|value based execution engine (unlike the classic]] It keeps them in numbered slots. [[R1|process values using slots and expressions]] [[R1|Each slot is uniquely identified by a numeric SlotId.]] This avoids building intermediate results. [[M1|to avoid materialization of intermediate results during query runtime]]
+A query that runs for an hour must not hold its snapshot for an hour, because that would pin old data. [[R2|may pin data (when MVCC is used)]] So it regularly lets go, [[R3|many milliseconds since we last yielded]] saves where it was, [[M2|suspended processing and saved its current execution state]] and continues later. [[M2|restored a saved execution state, for example after recovering locks]] This is called **yielding**. [[R4|releasing locks on storage resources during execution to prevent long-running]]
+# ops
+- **Which engine ran?** Explain shows `slotBasedPlan` for SBE. [[M2|Document with information about the slot-based query execution plan]] [[M1|include the explain.queryPlanner.winningPlan.slotBasedPlan field]]
+- **`numYields` counts these pauses.** [[M3|number of times the operation has yielded to allow other operations]] You find it in the slow query log. [[M4|"hasSortStage": true, "cursorExhausted": true, "numYields":]]
+- **A long query is not one moment in time.** After a yield it may continue on a newer snapshot. [[R5|the read may continue on a newer snapshot]] Read concern `"snapshot"` returns data from one point in time. [[M5|returns data from a specific point in time]]
+# dev
+- **Classic yielding.** `work()` returns `NEED_YIELD`, the stack unwinds, [[R2|used to unwind the plan stage call stack]] and the executor releases the resources and takes them again. [[R2|will release and reaquire storage resources]]
+- **SBE yielding.** The stage yields in place, without unwinding. [[R2|performs the yield in place]]
+- **Values.** A one-byte type tag plus eight bytes. [[R1|1 byte TypeTag]] For larger values the eight bytes are a pointer. [[R1|store a pointer to a heap-allocated block]]
+- **Classic race, SBE run.** The race happens in the classic engine even when SBE executes the winner. [[R6|use Classic Runtime Planners and execute the best plan using SBE]] The reason is that a call to `getNext()` can take any amount of time, [[R6|may take an arbitrary large amount of time]] so SBE plans cannot take short turns. [[R6|any attempt to round-robin between SBE plans can take time]]
+# scene
+rows: ["ex", "st", "res snap"]
+nodes:
+  ex: {t: "Plan executor", k: actor}
+  st: {t: "Index entries to scan", k: strip, cells: "1|2|3|4|5|6"}
+  res: {t: "Global and collection lock", s: "not held", c: ghost}
+  snap: {t: "Storage snapshot", s: "not open", c: ghost}
+steps:
+- {t: "The query starts and takes its locks and a snapshot. [[R2|requires usage of lower level storage resources]]", on: "res snap", set: {res: {s: "held", c: mem}, snap: {s: "snapshot 1", c: mem}}}
+- {t: "It works through the first entries of the index while it holds the resources. [[R2|multiple calls to mongo::PlanExecutor:getNextDocument]]", on: "ex st", fl: "ex>st", set: {st: {cells: "1+|2+|3+|4|5|6"}}}
+- {t: "It is time for a pause, so the position is saved, [[M2|suspended processing and saved its current execution state]] and locks and snapshot are released. [[R2|acquiring and releasing the storage resources (snapshots, locks, etc.)]]", on: "res snap", set: {res: {s: "released", c: ghost}, snap: {s: "closed", c: ghost}, st: {cells: "1+|2+|3^|4|5|6"}}}
+- {t: "Others get their turn, for example someone who wants to drop an index. [[M6|to allow operations that require exclusive access to a collection]]", on: "res"}
+- {t: "The query takes its locks again [[M2|restored a saved execution state, for example after recovering locks]] and goes on with a newer snapshot. [[R5|the read may continue on a newer snapshot]] It may now see newer data. [[M7|does not see a point-in-time snapshot of the data]]", on: "ex res snap", fl: "ex>st", set: {res: {s: "held", c: mem}, snap: {s: "snapshot 2", c: mem}, st: {cells: "1+|2+|3+|4+|5+|6+"}}}
+
+@ scans | Scans, fetches and covered queries | Query processing
+sum: **A query is faster when it has to look at less data.** [[M1|reducing the amount of data that query operations need to process]] A full scan reads every document, [[M2|MongoDB must scan every document]] an index limits the number of documents to read, [[M2|limit the number of documents it must scan]] and a covered query does not read any. [[M1|entirely using an index and doesn't have to examine any documents]]
+src: M1=m:core/query-optimization M2=m:indexes R1=r:query/plan_enumerator M3=m:core/project-optimization M4=m:tutorial/equality-sort-range-guideline M5=m:reference/explain-results W1=w:arch-btree
+rel: explain, index-types, btree, planner
+par: internalQueryMaxBlockingSortMemoryUsageBytes, allowDiskUseByDefault
+# plain
+Without an index, MongoDB reads every document. [[M2|MongoDB must scan every document]] An index is kept in order, [[M2|supports efficient equality matches and range-based]] so a scan can read only the entries within certain bounds. [[R1|the specified index bounds, minimizing the amount of data scanned]]
+An index entry leads to a document. [[R1|full documents from the collection matching the RecordId]] If the index already contains every field that is needed, that second step is not needed. [[M3|MongoDB can skip reading the documents and return data directly]] This is a **covered query**. [[M1|A covered query is a query that can be satisfied entirely using]] The `_id` must be left out if it is not in the index. [[M1|must explicitly specify _id: 0]]
+# ops
+- **Order of fields in a compound index.** Equality first. [[M4|Ensure that equality fields always come first]] Then Sort before Range, if you must avoid sorting in memory. [[M4|place sort fields before range fields]] If the range is very selective, put it before the sort. [[M4|put it before sort fields (ERS)]]
+- **Avoid sorting in memory.** An index can return results already in order. [[M2|return sorted results using the ordering in the index]]
+- **Selectivity decides.** [[M1|Query selectivity determines whether queries can use indexes effectively.]] An index helps little if the query matches a large part of the documents. [[M1|Less selective queries match a larger percentage]]
+- **Every index makes writes dearer,** because an insert must also update the indexes. [[M2|each insert must also update any indexes]]
+# dev
+- **Stages.** `COLLSCAN` reads the collection, [[M5|COLLSCAN for a collection scan]] `IXSCAN` reads index keys, [[M5|IXSCAN for scanning index keys]] `FETCH` gets documents, [[M5|FETCH for retrieving documents]] `SORT` sorts in memory. [[M5|include a SORT stage indicating an in-memory sort operation]] A limited set of queries skips normal planning and uses stages whose names start with `EXPRESS`. [[M5|limited set of queries that can bypass regular query planning]]
+- **The fetch** uses the RecordId from the index entry to find the document in the collection. [[R1|full documents from the collection matching the RecordId]] WiredTiger stores a table as a {btree|B-tree}. [[W1|represents database tables using a B-Tree data structure]]
+# scene
+rows: ["q", "ix", "docs", "cnt"]
+nodes:
+  q: {t: "find({city: \"Graz\"})", s: "no index", k: actor}
+  ix: {t: "Index on city, name", k: strip, cells: ".|.|.|.|."}
+  docs: {t: "Documents", k: strip, cells: "Wien|Graz|Linz|Graz|Wien"}
+  cnt: {t: "Work done", s: ""}
+steps:
+- {t: "COLLSCAN: every document is read to find two. [[M2|MongoDB must scan every document]]", on: "docs", fl: "docs>cnt", set: {docs: {cells: "Wien~|Graz^|Linz~|Graz^|Wien~"}, cnt: {s: "0 keys, 5 documents", c: dirty}}}
+- {t: "IXSCAN: the index is sorted, so the two entries sit side by side. [[M2|ordered by the value of the field]]", on: "ix", set: {q: {s: "with an index"}, ix: {cells: "Graz^|Graz^|Linz|Wien|Wien"}, docs: {cells: "Wien|Graz|Linz|Graz|Wien"}, cnt: {s: "2 keys", c: mem}}}
+- {t: "FETCH: each entry leads to one document. [[R1|full documents from the collection matching the RecordId]]", on: "docs", fl: "ix>docs", set: {docs: {cells: "Wien|Graz^|Linz|Graz^|Wien"}, cnt: {s: "2 keys, 2 documents"}}}
+- {t: "Covered: only the name is asked for, and _id is switched off. [[M1|must explicitly specify _id: 0]] The index has all that is needed, so no document is read. [[M3|MongoDB can skip reading the documents and return data directly]]", on: "ix cnt", set: {q: {s: "project name: 1, _id: 0"}, docs: {cells: "Wien|Graz|Linz|Graz|Wien"}, cnt: {s: "2 keys, 0 documents", c: disk}}}
+
+@ explain | Reading explain output | Query processing
+sum: **Compare three numbers: keys examined, [[M1|Number of index keys examined]] documents examined, [[M1|Number of documents examined during query execution]] documents returned. [[M1|Number of documents returned by the winning query plan.]]** When they are equal or close, the query is efficient. [[M2|scans only as many index entries and documents as it returns]]
+src: M1=m:reference/explain-results M2=m:tutorial/analyze-query-plan R1=r:query/README_explain M3=m:includes/fact-explain-verbosity-queryPlanner M4=m:includes/fact-explain-verbosity-executionStats M5=m:includes/fact-explain-verbosity-allPlansExecution M6=m:core/query-plans R2=r:query/plan_cache R3=r:query/plan_enumerator M7=m:tutorial/equality-sort-range-guideline
+rel: scans, planner, plan-cache, profiler
+# plain
+`explain` tells you how MongoDB runs a query. [[R1|provides observability into query plans and their execution stats]] It prints the plan as a tree. [[M1|present the query plans as a tree of stages]] Read it from the inside out: the innermost stage reads the collection or the index. [[M1|will have an inputStage or inputStages]] [[M1|The leaf nodes access the collection or the indices.]]
+# ops
+- **`totalDocsExamined` much larger than `nReturned`.** Documents were read and then filtered out. [[M1|then it has been examined but will not be returned]] The query may need an index. [[M2|suggest that the query might benefit from the use of an index]]
+- **`totalKeysExamined` larger than `nReturned`.** The index is used, but another field order can need fewer keys. [[M2|compared to 246 when using the compound index]] See {scans|the ESR guideline}. [[-]]
+- **A `SORT` stage** means that the index could not deliver the order. [[M1|the results include a SORT stage indicating an in-memory sort]]
+- **Three levels of detail.** `queryPlanner` only chooses a plan. [[M3|choose the winning plan]] `executionStats` also runs the winner. [[M4|executes the winning plan]] `allPlansExecution` also shows the numbers of the other candidates from the race. [[M5|candidate plans]]
+```js
+const e = db.orders.find({ customer: "ann" }).explain("executionStats").executionStats
+print(e.totalKeysExamined, e.totalDocsExamined, e.nReturned, e.executionTimeMillis)
+```
+# dev
+- **`planCacheShapeHash` and `planCacheKey`** [[M6|The planCacheShapeHash and planCacheKey are available in:]] appear in explain, [[M6|queryPlanner.planCacheShapeHash]] in the output of `$planCacheStats` [[R2|planCacheShapeHash, planCacheKey, active/inactive status]] and in the log lines of slow queries. [[M6|when logging slow queries]] So you can match the three. [[-]]
+- **Two formats.** SBE plans show `queryPlan` next to `slotBasedPlan`. [[M1|slotBasedPlan: { ... }|Slot-based Execution Engine]]
+# scene
+rows: ["sort", "fetch", "ix", "num"]
+nodes:
+  sort: {t: "SORT", s: "in memory", c: idle}
+  fetch: {t: "FETCH", s: "reads documents", c: idle}
+  ix: {t: "IXSCAN", s: "index on city", c: idle}
+  num: {t: "keys, documents, returned", k: strip, cells: ".|.|."}
+steps:
+- {t: "Start with the innermost stage. [[M1|The leaf nodes access the collection or the indices.]] In this example the index scan looked at 900 keys. [[M1|Number of index keys examined]]", on: "ix", set: {ix: {c: mem}, num: {cells: "900^|.|."}}}
+- {t: "Each key led to a document, so 900 documents were fetched. [[M1|Number of documents examined during query execution]] [[R3|full documents from the collection matching the RecordIds returned]]", on: "fetch", fl: "ix>fetch", set: {fetch: {c: mem}, num: {cells: "900|900^|."}}}
+- {t: "A filter on the fetched documents kept only 12, so the other 888 were read for nothing. [[M1|then it has been examined but will not be returned]]", on: "fetch num", set: {num: {cells: "900|900*|12^"}}}
+- {t: "Then they were sorted in memory, because the index does not have that order. [[M1|the results include a SORT stage indicating an in-memory sort]]", on: "sort", fl: "fetch>sort", set: {sort: {c: dirty}}}
+- {t: "A compound index of filter field, sort field and range field is more efficient. [[M7|creates a more efficient]] The numbers come together, [[M2|scans only as many index entries and documents as it returns]] and the sort goes away. [[M1|the results include a SORT stage indicating an in-memory sort]]", on: "ix num", set: {ix: {s: "index on city, day, total"}, sort: {s: "gone", c: ghost}, num: {cells: "12+|12+|12+"}}}

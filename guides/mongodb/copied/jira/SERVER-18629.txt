@@ -1,0 +1,5 @@
+WiredTiger journal system syncs wrong directory
+
+the unnecessary fdatasync calls on /mnt/db can get stuck behind a lengthy call to fdatasync on a .wt file
+
+Affects version 3.0.3, fix versions 3.0.4 and 3.1.4, created May 22 2015

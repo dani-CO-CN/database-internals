@@ -1,0 +1,272 @@
+@ query-then-fetch | A search in two rounds | Search
+sum: **First every shard reports only its best hits as numbers. Then only the winners are loaded as full documents.** This keeps the traffic between the nodes small. [[Q|get back from each shard information about the matching documents (document ids and score or sort criteria)]] [[F|used to fetch the actual top matching documents to be returned to the client]]
+src: Q=j:search/query/QueryPhase F=j:search/fetch/FetchPhase R=d:deploy-manage/distributed-architecture/reading-and-writing-documents S=e:elasticsearch/rest-apis/search-shard-routing P=e:elasticsearch/rest-apis/paginate-search-results T=d:solutions/search/the-search-api O=j:action/search/SearchType X=d:deploy-manage/production-guidance/optimize-performance/search-speed Y=e:elasticsearch/rest-apis/retrieve-selected-fields
+rel: can-match, query-execution, sorting-pagination, scoring, life-of-a-search
+par: search.default_search_timeout, cluster.routing.use_adaptive_replica_selection, search.max_buckets
+# plain
+Imagine a talent show with three regions. Each region sends only the names and scores of its best ten. The jury puts the lists together and picks the ten best of all. Only these ten travel to the final. [[Q|so that matches can be reduced on the coordinating node]]
+The node that received your request is the jury. It is called the **coordinating node**. [[R|We call that node the coordinating node for that request]]
+# ops
+- **Each shard is one piece of work.** A search over many shards costs more CPU and memory. By default, one search uses at most 5 shards per node at the same time. [[S|hitting a large number of shards can significantly increase CPU and memory usage]] [[S|The parameter defaults to a maximum of 5]]
+- **Look at `_shards` and `timed_out`.** If some shards fail, you may get a partial result with status 200. [[R|Responses containing partial results still provide a 200 OK HTTP status code]]
+- **Set a time limit.** By default there is none. [[X|By default, search requests don't time out]] [[T|You can set a fallback cluster-wide default timeout for all search requests]]
+- **Ask only for the fields that you need.** That makes the answer smaller. Elasticsearch still reads the whole original document, unless you use doc values or stored fields. [[Y|the whole _source object must be loaded and parsed even if you’re only requesting part of it]] [[Y|To avoid this limitation, you can try other options for loading fields]]
+# dev
+- **Which copy?** The coordinating node picks one copy of each shard, by default the one that has answered fastest lately. [[S|Response time of prior requests between the coordinating node and the eligible node]] [[S|Queue size of the eligible node’s search threadpool]]
+- **`dfs_query_then_fetch`** adds a round before: it collects word statistics from all shards, so that scores are more accurate. [[O|an initial scatter phase which goes and computes the distributed term frequencies for more accurate scoring]]
+- **Failure of a copy.** The request goes to another copy of the same shard. [[R|the coordinating node sends the request to another shard copy in the same replication group]]
+# scene
+rows: ["c", "s0 s1 s2", "r"]
+nodes:
+  c: {t: "Coordinating node", s: "top 2 wanted", k: actor}
+  s0: {t: "Shard 0", k: strip, cells: "A 3.1|B 1.2|C 0.4"}
+  s1: {t: "Shard 1", k: strip, cells: "D 2.0|E 1.9|F 0.7"}
+  s2: {t: "Shard 2", k: strip, cells: "G 4.4|H 0.9|I 0.2"}
+  r: {t: "Result", k: strip, cells: ".|."}
+steps:
+- {t: "The query goes to one copy of each shard. [[R|Send shard level read requests to the selected copies]]", on: "c s0 s1 s2", fl: "c>s0 c>s1 c>s2"}
+- {t: "Each shard returns its best two: only document numbers and scores. [[Q|document ids and score or sort criteria]]", on: "s0 s1 s2 c", fl: "s0>c s1>c s2>c", set: {s0: {cells: "A 3.1^|B 1.2^|C 0.4"}, s1: {cells: "D 2.0^|E 1.9^|F 0.7"}, s2: {cells: "G 4.4^|H 0.9^|I 0.2"}}}
+- {t: "The coordinating node merges the lists. G and A win. [[Q|so that matches can be reduced on the coordinating node]]", on: "c", set: {c: {s: "G 4.4, A 3.1"}}}
+- {t: "Only G and A are loaded in full, from shard 2 and shard 0. [[F|identified after reducing all the matches returned by the query phase]]", on: "s0 s2 r", fl: "s0>r s2>r", set: {s0: {cells: "A 3.1^|B 1.2|C 0.4"}, s1: {cells: "D 2.0|E 1.9|F 0.7"}, s2: {cells: "G 4.4^|H 0.9|I 0.2"}, r: {cells: "G full|A full"}}}
+
+@ can-match | Skipping whole shards | Search
+sum: **Before the real search, Elasticsearch can ask each shard a cheap question: could you have a match at all?** Shards that answer no are left out. [[C|This search phase can be used as an initial search phase to pre-filter search shards based on query rewriting]]
+src: C=j:action/search/CanMatchPreFilterSearchPhase T=j:action/search/TransportSearchAction S=d:deploy-manage/production-guidance/optimize-performance/search-speed Q=e:query-languages/esql/esql-query-performance R=j:action/search/SearchRequest P=e:elasticsearch/configuration-reference/thread-pool-settings N=j:action/search/SearchTransportService
+rel: query-then-fetch, data-streams, tiers, points, searchable-snapshots
+par:
+# plain
+You look for a letter from last week. On the shelf are 200 folders, one per day. You read the dates on the backs of the folders and open only seven. [[C|shards might be able to be excluded from the search]]
+The question is cheap, because each shard knows the smallest and the largest date it holds. [[C|based on min/max values in each shard of the provided primary sort]]
+# ops
+- **Always give a time range** for logs and metrics. Then most old shards are never searched. [[Q|A tight time range is the single biggest performance lever in most workloads]] [[Q|skip entire shards and segments that fall outside the range]]
+- **`constant_keyword`** helps in the same way: if all documents of an index have the same value, a filter for another value skips the index. [[S|constant_keyword allows entire shards to skip before execution begins]]
+# dev
+- **When it runs.** Automatically for more than 128 shards. If the search touches read-only indices or sorts by a field, already for 2 shards. In both cases the search needs a condition that can rule out shards, or a sort by a field. [[R|DEFAULT_PRE_FILTER_SHARD_SIZE = 128]] [[T|if (hasReadOnlyIndices(indices, projectState)]] [[T|SearchService.canRewriteToMatchNone(source)]]
+- **Order.** For a search sorted by time, shards with the newest data are searched first. Later shards can then be skipped or stopped sooner. [[C|shards that contain recent data are executed first when sorting by descending timestamp]]
+- **A separate queue.** These questions do not wait in the search queue. They use the small `search_coordination` pool. If a question fails, the shard is searched as usual. [[N|QUERY_CAN_MATCH_NODE_NAME,]] [[N|transportService.getThreadPool().executor(ThreadPool.Names.SEARCH_COORDINATION)]] [[P|For lightweight search-related coordination operations]] [[C|consumeResult(idx, true, null)]]
+# scene
+rows: ["q", "a b c d", "r"]
+nodes:
+  q: {t: "Search: last 24 hours", k: actor}
+  a: {t: "Shard, Dec 26", s: "0:00 to 24:00", c: idle}
+  b: {t: "Shard, Dec 27", s: "0:00 to 24:00", c: idle}
+  c: {t: "Shard, Dec 28", s: "0:00 to 24:00", c: idle}
+  d: {t: "Shard, Dec 29", s: "0:00 to now", c: idle}
+  r: {t: "Shards to search", s: "4", k: actor}
+steps:
+- {t: "The coordinating node asks: can you have data from the last 24 hours? [[C|initial search phase to pre-filter search shards]]", on: "q a b c d", fl: "q>a q>b q>c q>d"}
+- {t: "Each shard compares its smallest and largest time with the range. The two old ones say no. [[C|extracts the min/max value in each shard]]", on: "a b", set: {a: {c: ghost}, b: {c: ghost}}}
+- {t: "Only two shards are searched, the newest first. [[C|executed first when sorting by descending timestamp]]", on: "c d r", fl: "d>r c>r", set: {c: {c: mem}, d: {c: mem}, r: {s: "2, newest first"}}}
+
+@ query-execution | How a query finds its matches | Search
+sum: **Each condition is a sorted list of document numbers. Elasticsearch walks along these lists and jumps ahead where it can.** With AND, the shortest list leads. [[C|This iterates over the doc ids that are present in each given DocIdSetIterator]] [[C|Sort the list first to allow the sparser iterator to lead the matching]]
+src: C=l:search/ConjunctionDISI B=l:search/BooleanScorer F=e:query-languages/query-dsl/query-filter-context X=j:search/internal/ContextIndexSearcher S=d:deploy-manage/production-guidance/optimize-performance/search-speed T=l:search/TwoPhaseIterator I=l:search/IndexOrDocValuesQuery M=e:elasticsearch/configuration-reference/search-settings U=l:search/UsageTrackingQueryCachingPolicy E=l:search/ExactPhraseMatcher P=l:search/PhraseScorer V=j:search/SearchService
+rel: postings, inverted-index, top-k, caches, scoring, points
+par: indices.query.bool.max_clause_count
+# plain
+You want people who live in Vienna and play the harp. You have two lists, both sorted by number. Nobody would go through all people in Vienna. You take the short harp list and look up each number in the other one. [[C|Put the least costly iterators first so that we exit as soon as possible]]
+# ops
+- **Use `filter` for yes or no conditions.** Filters compute no score, so they are faster, and some frequent ones are cached. Simple term filters are not, because they are fast already. [[F|filters execute faster than queries]] [[F|automatically caches frequently used filters]] [[U|We do not bother caching term queries since they are already plenty fast]]
+- **Search in few fields.** Copy several fields into one with `copy_to`, and search only that one. [[S|The more fields a query_string or multi_match query targets, the slower it is]]
+- **Avoid joins and scripts.** `nested` can make a query several times slower, parent and child even hundreds of times. [[S|nested can make queries several times slower and parent-child relations can make queries hundreds of times slower]] [[S|avoid using script-based sorting, scripts in aggregations, and the script_score query]]
+- **Find the slow part** with the profile API. It adds work itself, so compare parts and do not read the times as real times. [[S|provides detailed information about how each component of your queries and aggregations impacts the time]] [[S|It doesn't provide a reliable measure of actual processing time]]
+# dev
+- **OR in batches.** For OR, Lucene processes windows of 4,096 documents at once. [[B|This scorer scores documents by batches of 4,096 docs]]
+- **Two steps for costly checks.** For a phrase, the cheap part (both words occur) comes first, and the costly part (next to each other) only for what is left. [[T|to expose an approximation of a DocIdSetIterator]] [[E|ConjunctionUtils.intersectIterators]] [[P|return new TwoPhaseIterator(approximation)]]
+- **Ranges** can run on the point index or on doc values. Lucene picks the cheaper one, depending on who leads. [[I|A query that uses either an index structure (points or terms) or doc values in order to run a query, depending which one is more efficient]]
+- **Several threads per shard.** For large shards, Elasticsearch puts whole segments into groups and searches the groups in parallel. Each group has at least 10% of the documents and at least 50,000. [[X|make sure each slice has at least 10% of the documents]] [[X|we add the groups on a priority queue]] [[V|"search.minimum_docs_per_slice", 50_000,]]
+- **Limit on clauses.** It depends on memory and threads, and is at least 1,024. [[M|This limit has a minimum value of 1024]]
+# scene
+rows: ["h", "v", "r"]
+nodes:
+  h: {t: "harp (short list, leads)", k: strip, cells: "8|41|300"}
+  v: {t: "vienna (long list)", k: strip, cells: "1|3|8|9|..|41|..|299|301"}
+  r: {t: "Matches", k: strip, cells: ".|."}
+steps:
+- {t: "The shorter list leads. Its first number is 8. [[C|allow the sparser iterator to lead the matching]]", on: "h", set: {h: {cells: "8^|41|300"}}}
+- {t: "Jump to 8 in the long list. It is there: a match. [[C|success - all iterators are on the same doc]]", on: "h v r", fl: "h>v v>r", set: {v: {cells: "1|3|8^|9|..|41|..|299|301"}, r: {cells: "8*|."}}}
+- {t: "Next is 41. Jump over everything in between. Also a match. [[C|advance lead and continue to the new highest doc]]", on: "h v r", fl: "h>v v>r", set: {h: {cells: "8|41^|300"}, v: {cells: "1|3|8|9|..|41^|..|299|301"}, r: {cells: "8+|41*"}}}
+- {t: "300 is not in the long list. The next number there is 301. The short list has nothing left, so the search ends. [[C|must be on the same document all the time]]", on: "h v", set: {h: {cells: "8|41|300^"}, v: {cells: "1|3|8|9|..|41|..|299|301^"}, r: {cells: "8+|41+"}}}
+
+@ scoring | BM25: which hit is best? | Search
+sum: **A hit scores high if the word is rare, occurs often in the text, and the text is short.** The formula behind it is called BM25. [[S|BM25 similarity (default)]] [[B|log(1 + (N - n + 0.5) / (n + 0.5))]] [[B|Controls non-linear term frequency normalization (saturation)]] [[B|Controls to what degree document length normalizes tf values]]
+src: B=l:search/similarities/BM25Similarity S=e:elasticsearch/index-settings/similarity F=e:query-languages/query-dsl/query-filter-context C=e:elasticsearch/rest-apis/search-shard-routing R=d:solutions/search/ranking O=j:action/search/SearchType D=d:solutions/search/vector/knn/approximate-knn-query-examples K=j:lucene/similarity/LegacyBM25Similarity P=j:index/similarity/SimilarityProviders T=l:search/TermQuery
+rel: norms, postings, top-k, query-then-fetch, knn-search
+par:
+# plain
+You search for "harp repair". Almost every page of a workshop contains "repair", but only a few contain "harp". So "harp" says more about what you want. That is the first idea: **rare words count more**. [[B|log(1 + (N - n + 0.5) / (n + 0.5))]]
+Second idea: ten mentions are better than one, but not ten times better. The gain gets smaller with each one. Third idea: one mention in a short title counts more than one in a long book. [[B|Controls non-linear term frequency normalization (saturation)]] [[B|Controls to what degree document length normalizes tf values]]
+# ops
+- **Scores are not percentages.** They are positive numbers, and a higher one means a better match. [[F|The relevance score is a positive floating point number]] [[F|The higher the _score, the more relevant the document]]
+- **Do not add up BM25 and vector scores.** They use different scales. Combine the ranks instead, with reciprocal rank fusion. [[D|BM25 scores and vector similarity scores live on unrelated scales]] [[D|This is the recommended starting point for hybrid search]]
+- **Small differences between shards are normal,** because each shard counts its own words. With little data, `dfs_query_then_fetch` makes scores more accurate. [[O|computes the distributed term frequencies for more accurate scoring]]
+# dev
+- **Formula:** `idf · (k1 + 1) · tf / (tf + k1 · (1 − b + b · length / average))`, with k1 = 1.2 and b = 0.75. Lucene itself leaves out the factor `(k1 + 1)`. Elasticsearch still applies it. The order of the hits does not change. [[K|while also applying the k1+1 factor to the numerator of the scoring formula]] [[P|return new LegacyBM25Similarity(k1, b, discountOverlaps)]] [[B|tf, computed as freq / (freq + k1 * (1 - b + b * dl / avgdl)) from]] [[S|The default value is 1.2]] [[S|The default value is 0.75]]
+- **Table for lengths.** The length of a text is stored in one byte. So Lucene computes 256 values once for each search word and then only looks them up. [[B|float[] cache = new float[256]] [[B|cache[((byte) encodedNorm) & 0xFF]] [[T|this.simScorer = similarity.scorer(boost, collectionStats, termStats)]]
+# scene
+rows: ["q", "a", "b", "c"]
+nodes:
+  q: {t: "Search: harp repair", s: "harp is rare, repair is almost everywhere", k: actor}
+  a: {t: "Doc A: Harp repair (2 words)", k: gauge, max: 10, v: 0, tone: mem}
+  b: {t: "Doc B: long book, harp once", k: gauge, max: 10, v: 0, tone: mem}
+  c: {t: "Doc C: repair of bicycles, repair 9 times", k: gauge, max: 10, v: 0, tone: mem}
+steps:
+- {t: "Harp occurs in few documents, so it is worth many points. A and B have it. (The bar lengths are made up.) [[B|n, number of documents containing term]]", on: "q a b", fl: "q>a q>b", set: {a: {v: 4}, b: {v: 4}}}
+- {t: "Repair is on almost every page and brings very few points. C has it nine times, but that does not bring nine times as much. [[B|Controls non-linear term frequency normalization (saturation)]]", on: "a c", fl: "q>a q>c", set: {a: {v: 5}, c: {v: 1}}}
+- {t: "Now the length: A is very short and gains, B is very long and loses. [[B|Controls to what degree document length normalizes tf values]]", on: "a b", set: {a: {v: 8}, b: {v: 3}}}
+- {t: "Order of hits: A, B, C. [[F|The higher the _score, the more relevant the document]]", on: "a b c"}
+
+@ top-k | Finding the best ten without scoring all | Search
+sum: **When ten good hits are known, Lucene can skip every block that cannot contain a better one.** For this, the index has a small summary of each block. By default the skipping starts only after more than 10,000 hits have been counted. [[I|DocIdSetIterator that skips non-competitive docs thanks to the indexed impacts]] [[T|we just exceeded totalHitsThreshold, we can start setting the min competitive score now]] [[E|DEFAULT_TRACK_TOTAL_HITS_UP_TO = 10000]]
+src: I=l:search/ImpactsDISI W=l:search/WANDScorer T=l:search/TopScoreDocCollector M=l:search/MaxScoreBulkScorer P=l:index/Impacts A=d:solutions/search/the-search-api X=l:search/ScoreMode G=e:elasticsearch/index-settings/sorting B=l:search/BooleanScorerSupplier E=j:search/internal/SearchContext
+rel: postings, scoring, query-execution, sorting-pagination
+par:
+# plain
+You look for the ten tallest people in a city. Ten people of 1.95 m are already on your list. Now you come to a house with a sign: nobody here is taller than 1.80 m. You can walk past it. [[W|the minimum score that is required in order for a hit to be competitive]]
+In the index, the "house" is a block of documents, and the "sign" is a short note about it. From this note, Lucene works out the best possible score in the block. The longer the search goes on, the higher the bar and the more blocks are skipped. [[I|if the current block of documents is not competitive]] [[P|Information about upcoming impacts, ie. (freq, norm) pairs]]
+# ops
+- **Exact number of hits costs time.** By default Elasticsearch counts exactly only up to 10,000. After that it says "at least 10,000". [[A|will count the total hit accurately up to 10,000 hits]] [[A|visiting all matches, which is costly for queries that match lots of documents]]
+- **You do not need the number?** Set `track_total_hits: false`. Then the skipping can start as soon as ten good hits are known. [[A|you can improve query times by setting this option to false]] [[T|if (totalHits > totalHitsThreshold)]]
+- **Aggregations need all matches,** so nothing can be skipped. If you want only the hits, leave them out. [[X|Produced scorers will allow visiting all matches]]
+# dev
+- **Feedback.** The collector tells the scorer the lowest score that is still good enough. [[W|this scorer maintains a feedback loop with the collector]] [[T|we can start setting the min competitive score now]]
+- **Block-Max WAND** adds the best possible scores of all words. If the sum is too low, it jumps ahead. Lucene uses it, for example, when at least two of the words must match. [[B|Fall back to BS2/WANDScorer]] [[W|Faster Top-k Document Retrieval Using Block-Max Indexes]] [[W|∑ max_score >= minCompetitiveScore]]
+- **MAXSCORE** is used for a plain OR. It divides the words into essential and non-essential ones. A document with only non-essential words cannot win. [[B|return new MaxScoreBulkScorer(maxDoc, optionalScorers, null)]] [[M|required for a match to have a competitive score]]
+- **Impacts** are pairs of word frequency and text length, stored per block. [[P|Information about upcoming impacts, ie. (freq, norm) pairs]]
+# scene
+rows: ["bar", "b", "t"]
+nodes:
+  bar: {t: "Lowest score in the top list", k: gauge, max: 10, v: 0, tone: mem}
+  b: {t: "Blocks with their best possible score", k: strip, cells: "7.0|4.1|9.2|5.0|3.3|8.1"}
+  t: {t: "Top list", k: strip, cells: ".|.|."}
+steps:
+- {t: "In this example the hit count is switched off. Block 1 is scored, and its hits fill the top list. The lowest one has 5.2. [[A|you can improve query times by setting this option to false]] [[T|we can start setting the min competitive score now]]", on: "b bar t", fl: "b>t", set: {b: {cells: "7.0^|4.1|9.2|5.0|3.3|8.1"}, t: {cells: "6.8|6.0|5.2"}, bar: {v: 5.2}}}
+- {t: "Block 2 can reach 4.1 at most. That is below 5.2, so it is skipped unread. [[I|skip documents if the current block of documents is not competitive]]", on: "b", set: {b: {cells: "7.0|4.1~|9.2|5.0|3.3|8.1"}}}
+- {t: "Block 3 brings better hits. The bar rises to 6.8. [[I|only if the min competitive score actually increased]]", on: "b bar t", fl: "b>t", set: {b: {cells: "7.0|4.1~|9.2^|5.0|3.3|8.1"}, t: {cells: "9.0|7.5|6.8"}, bar: {v: 6.8}}}
+- {t: "Blocks 4 and 5 are skipped as well. Only three of six blocks were scored. [[W|to move to the next competitive hit]]", on: "b", fl: "b>t", set: {b: {cells: "7.0|4.1~|9.2|5.0~|3.3~|8.1^"}}}
+
+@ sorting-pagination | Sorting and paging | Search
+sum: **Page 1 is cheap, page 1,000 is expensive. For long lists, use `search_after` with a point in time.** By default Elasticsearch refuses to page beyond 10,000 hits. [[P|Avoid using from and size to page too deeply]] [[P|you cannot use from and size to page through more than 10,000 hits]]
+src: P=e:elasticsearch/rest-apis/paginate-search-results G=e:elasticsearch/index-settings/sorting Q=j:search/query/QueryPhase S=d:deploy-manage/production-guidance/optimize-performance/search-speed X=d:solutions/search/the-search-api V=e:elasticsearch/mapping-reference/doc-values
+rel: top-k, doc-values, query-then-fetch, data-streams, segments
+par: index.max_result_window, index.sort.field, index.sort.order
+# plain
+For hits 9,991 to 10,000, each shard must report its best 10,000, because nobody knows in advance which ones are needed. With 5 shards, 50,000 entries are sorted for ten results. [[P|Each shard must load its requested hits and the hits for any previous pages into memory]]
+`search_after` works like a bookmark. You say: continue after this entry. Then each shard needs only ten. [[P|using a set of sort values from the previous page]]
+# ops
+- **Take a point in time first.** Otherwise a refresh between two pages can change the order. Delete it when you are done. [[P|to preserve the current index state over your searches]] [[P|When you’re finished, you should delete your PIT]]
+- **Unique last sort key.** Without one, hits can be missing or appear twice. With a point in time, `_shard_doc` is added for you. [[P|your paged results could miss or duplicate hits]] [[P|All PIT search requests add an implicit sort tiebreaker field called _shard_doc]]
+- **Read everything?** Use a point in time with `search_after`. Sort only by `_shard_doc` and switch off the hit count. This is the fastest way. [[P|Search after requests have optimizations that make them faster when the sort order is _shard_doc and total hits are not tracked]] [[P|If you want to iterate over all documents regardless of the order, this is the most efficient option]]
+- **Open searches keep old segments alive.** They cost memory and disk space, so keep the lifetime short. [[P|Keeping older segments alive means that more disk space]] [[P|Ensure that your nodes have sufficient heap space]] [[S|Clear scrolls as soon as they're no longer needed]]
+# dev
+- **Sorting reads doc values** of the field, or the score. By default it is the score. [[V|in a columnar format that is more efficient for sorting and aggregation]] [[X|By default, search hits are sorted by _score]]
+- **Index sorting.** If the documents in each segment are already in the wanted order, the search of a segment can stop after the first ten. For that, switch off the hit count with `track_total_hits: false`. Writing gets slower. [[G|have no interest in the total number of documents]] [[G|limit the number of documents that should be visited per segment]] [[G|documents must be sorted at flush and merge time]]
+# scene
+rows: ["c", "s0 s1", "r"]
+nodes:
+  c: {t: "Page wanted", s: "from 9,990, size 10", k: actor}
+  s0: {t: "Shard 0: entries kept", k: gauge, max: 10000, v: 0, tone: dirty}
+  s1: {t: "Shard 1: entries kept", k: gauge, max: 10000, v: 0, tone: dirty}
+  r: {t: "Hits returned", s: "0", k: actor}
+steps:
+- {t: "With from and size, each shard collects its best 10,000 entries. [[P|the hits for any previous pages]]", on: "c s0 s1", fl: "c>s0 c>s1", set: {s0: {v: 10000}, s1: {v: 10000}}}
+- {t: "20,000 entries are merged, 10 are returned. [[P|significantly increase memory and CPU usage]]", on: "s0 s1 r", fl: "s0>r s1>r", set: {r: {s: "10"}}}
+- {t: "With search_after, each shard starts after the last seen entry and keeps only 10. [[P|to retrieve the next page of hits]]", on: "c s0 s1", fl: "c>s0 c>s1", set: {c: {s: "after entry 9,990, size 10"}, s0: {v: 10}, s1: {v: 10}, r: {s: "0"}}}
+- {t: "20 entries are merged for the same 10 hits. [[P|Using search_after requires multiple search requests with the same query and sort values]]", on: "s0 s1 r", fl: "s0>r s1>r", set: {r: {s: "10"}}}
+
+@ aggregations | Aggregations: counting and grouping | Search
+sum: **Each shard counts its own documents, and the coordinating node adds up the partial results.** For groups such as "top ten products", this can be slightly wrong. [[T|doc_count values for a terms aggregation may be approximate]]
+src: T=e:aggregations/search-aggregations-bucket-terms-aggregation A=d:explore-analyze/query-filter/aggregations G=e:elasticsearch/mapping-reference/eager-global-ordinals C=e:aggregations/search-aggregations-metrics-cardinality-aggregation M=e:elasticsearch/configuration-reference/search-settings O=j:search/aggregations/bucket/terms/GlobalOrdinalsStringTermsAggregator Q=j:action/search/QueryPhaseResultConsumer R=e:elasticsearch/configuration-reference/shard-request-cache-settings D=e:elasticsearch/rest-apis/shard-request-cache
+rel: doc-values, query-then-fetch, circuit-breakers, caches, esql
+par: search.max_buckets, indices.requests.cache.size
+# plain
+An aggregation answers questions about many documents: how many, how much, on average. There are three kinds: numbers, groups, and calculations with the results of others. [[A|An aggregation summarizes your data as metrics, statistics, or other analytics]] [[A|Elasticsearch organizes aggregations into three categories]]
+Why can a top ten be wrong? Each shard reports only its own best groups. A product in place 30 on every shard is never reported, even if it would be in the top ten overall. So each shard reports some more than you asked for. [[T|one term has many documents on one shard but is just below the size threshold on all other shards]]
+# ops
+- **Check the error.** The answer contains `doc_count_error_upper_bound`. If it is too high, raise `shard_size`, not `size`. [[T|an upper bound of the error on the document counts for each term]] [[T|It is much cheaper to increase the shard_size than to increase the size]]
+- **Only the numbers?** Set `size: 0`. Then no documents are loaded, and the result can be cached per shard. Most queries with `now` are not cached. [[A|To return only aggregation results, set size to 0]] [[D|the request cache will only cache the results of search requests where size=0]] [[D|Most queries that use now cannot be cached]]
+- **All groups, page by page:** use the `composite` aggregation. [[T|If you have more unique terms and you need them all, use the composite aggregation instead]]
+- **Rare values:** use `rare_terms`. Sorting `terms` by the smallest count gives wrong results. [[T|If you need to find rare terms, use the rare_terms aggregation instead]]
+- **Distinct values** are estimated. The `cardinality` aggregation is close to exact up to 3,000 values by default. [[C|calculates an approximate count of distinct values]] [[C|The default value is 3000]]
+# dev
+- **Global ordinals.** Words are counted as numbers. Each segment has its own numbers, so a shard-wide table is needed. It is rebuilt when a new segment appears. [[G|Elasticsearch creates a unified mapping called global ordinals]] [[G|they also need to be rebuilt entirely when a new segment becomes visible]]
+- **How many per shard:** `size · 1.5 + 10`. [[T|which defaults to size * 1.5 + 10]]
+- **HyperLogLog++** counts distinct values with a fixed amount of memory: about 8 bytes times the precision. [[C|based on the HyperLogLog++ algorithm]] [[C|requires about c * 8 bytes]]
+# scene
+rows: ["s0 s1", "c", "r"]
+nodes:
+  s0: {t: "Shard 0", k: strip, cells: "tea 90|milk 60|rice 55"}
+  s1: {t: "Shard 1", k: strip, cells: "tea 80|salt 58|rice 50"}
+  c: {t: "Coordinating node: top 2 wanted", k: strip, cells: ".|.|."}
+  r: {t: "Error bound", s: "?", k: actor}
+steps:
+- {t: "If each shard reports only its best two: tea and milk from one, tea and salt from the other. [[T|If each shard only returned size terms]]", on: "s0 s1 c", fl: "s0>c s1>c", set: {s0: {cells: "tea 90^|milk 60^|rice 55"}, s1: {cells: "tea 80^|salt 58^|rice 50"}, c: {cells: "tea 170|milk 60|salt 58"}}}
+- {t: "Rice has 105 in total and should be second. But nobody reported it. [[T|the aggregation would return an partial doc count for the term]]", on: "s0 s1", set: {s0: {cells: "tea 90|milk 60|rice 55*"}, s1: {cells: "tea 80|salt 58|rice 50*"}, r: {s: "118"}}}
+- {t: "With a larger shard_size, both shards report rice as well. [[T|terms returns more terms in an attempt to catch the missing terms]]", on: "s0 s1 c", fl: "s0>c s1>c", set: {s0: {cells: "tea 90^|milk 60^|rice 55^"}, s1: {cells: "tea 80^|salt 58^|rice 50^"}, c: {cells: "tea 170|rice 105|milk 60"}}}
+- {t: "Now the top two are right: tea and rice. [[T|improve the accuracy of the selection of top terms]]", on: "c r", set: {c: {cells: "tea 170+|rice 105+|milk 60"}, r: {s: "0"}}}
+
+@ knn-search | Searching by meaning | Search
+sum: **A vector search finds the documents whose numbers are closest to the numbers of the question.** To be fast, it looks at only a part of all vectors, so it can miss some. [[K|finds the *k* nearest vectors to a query vector]] [[O|Approximate kNN does not score every vector]]
+src: K=d:solutions/search/vector/knn O=d:solutions/search/vector/knn/optimize-performance-accuracy F=d:solutions/search/vector/knn/filtered-knn-search T=d:deploy-manage/production-guidance/optimize-performance/approximate-knn-search H=l:util/hnsw/HnswGraphSearcher D=d:solutions/search/vector/knn/approximate-knn-query-examples
+rel: vectors, quantization, page-cache, direct-io, scoring
+par: index.dense_vector.hnsw_filter_heuristic
+# plain
+A language model turns each text into a list of numbers. Texts with a similar meaning get similar numbers. So a search for "car won't start" also finds "vehicle has a dead battery", although no word is the same. [[K|Find documents that match the meaning of a query, even when the wording differs]]
+Comparing the question with every vector would be too slow. Elasticsearch therefore follows a graph from neighbour to neighbour, or looks only into the closest groups. [[T|Proximity graph that HNSW walks at search time]] [[T|Cluster centroids DiskBBQ uses to pick which clusters to visit]]
+# ops
+- **More accuracy or more speed.** Raise `num_candidates` for better results, or lower it for faster ones. For `bbq_disk`, the setting is `visit_percentage`. [[O|Increase num_candidates to improve recall, at the cost of higher latency]] [[O|visit_percentage controls the percentage of vectors explored during search]]
+- **Put the filter inside the `knn` part.** A filter beside it works after the search, and you may get fewer hits than you asked for, or none. [[F|post-filtering applies the filter after the approximate kNN step and can return fewer than k results]]
+- **Fewer segments are faster,** because each segment has its own graph. [[O|Elasticsearch searches each segment's HNSW graph separately, more segments means more candidate exploration]]
+- **Small data?** Then compare all vectors exactly. [[K|Exact, brute-force kNN is best for small datasets]]
+# dev
+- **Filters can make the graph search slower.** If few documents pass, Lucene stops using the graph and compares only those. [[F|filters can make a search slower rather than faster]] [[F|Lucene falls back to brute force per segment in two cases]]
+- **Cost** of a graph search grows roughly with the logarithm of the size. [[H|HNSW search is roughly logarithmic]]
+- **Rescoring.** By default, BBQ fetches three times as many candidates and compares them again with the full vectors. For int8 you have to switch this on with `rescore_vector`. [[O|Rescoring recovers recall for the top candidates by scoring them again with the original vectors]] [[O|fields already apply a mapping-level rescore_vector.oversample of 3.0 unless you override it. int8_hnsw does not]]
+# scene
+rows: ["q", "s0 s1", "c", "r"]
+nodes:
+  q: {t: "Question as vector", s: "k = 2", k: actor}
+  s0: {t: "Shard 0: graph", k: strip, cells: "a|b|c|d|e|f"}
+  s1: {t: "Shard 1: graph", k: strip, cells: "g|h|i|j|k|l"}
+  c: {t: "Best of each shard", k: strip, cells: ".|.|.|."}
+  r: {t: "Closest overall", k: strip, cells: ".|."}
+steps:
+- {t: "The question goes to all shards. [[O|Each query explores a candidate set]]", on: "q s0 s1", fl: "q>s0 q>s1"}
+- {t: "In each graph, the search moves to closer and closer neighbours. Most vectors are never looked at. [[O|Approximate kNN does not score every vector]]", on: "s0 s1", set: {s0: {cells: "a^|b|c^|d^|e|f"}, s1: {cells: "g|h^|i|j^|k^|l"}}}
+- {t: "Each shard reports its best two. [[O|keeps the best k hits on the shard]]", on: "s0 s1 c", fl: "s0>c s1>c", set: {c: {cells: "c 0.91|d 0.84|j 0.95|k 0.60"}}}
+- {t: "The two closest overall win. [[O|merges shard results into the global top k]]", on: "c r", fl: "c>r", set: {r: {cells: "j|c"}}}
+
+@ esql | ES|QL: a query as a pipeline | Search
+sum: **ES|QL is a second query language. You write steps one after the other, joined with a pipe sign.** It has its own engine, which works on blocks of columns. [[E|to manipulate and transform data in a step-by-step fashion]] [[P|The compute engine drives query execution]] [[P|Operations vectorize over blocks]]
+src: E=e:query-languages/esql F=e:query-languages/esql/esql-query-performance P=j:x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/package-info D=j:x-pack/plugin/esql/compute/src/main/java/org/elasticsearch/compute/operator/Driver S=d:deploy-manage/production-guidance/optimize-performance/search-speed X=j:x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/planner/LocalExecutionPlanner
+rel: aggregations, doc-values, query-execution, circuit-breakers, can-match
+par:
+# plain
+It reads like a recipe: take these logs, keep only the errors, count them per server, show the ten highest. Each line gets the result of the line before. [[E|the output of one operation becomes the input for the next]]
+```esql
+FROM logs-*
+| WHERE @timestamp > NOW() - 1 day AND log.level == "error"
+| STATS errors = COUNT(*) BY host.name
+| SORT errors DESC
+| LIMIT 10
+```
+# ops
+- **Filter early, and always by time.** Then whole shards and segments are skipped. [[F|to skip entire shards and segments that fall outside the range]] [[F|The fastest queries read the least data]] [[F|A WHERE clause earlier in the pipeline reduces the dataset before downstream commands process it]]
+- **Return only the columns you need** with `KEEP`. [[F|Every column returned has to be read from storage, serialized, and transmitted]]
+- **Careful with many groups.** Grouping by full time stamps or IDs can need too much memory, and the query is then stopped. [[F|Grouping by raw timestamps, full URLs, or document IDs / Produces millions of buckets]]
+# dev
+- **Filters go down to Lucene.** Conditions on indexed fields use the normal index. [[F|are pushed down to Lucene, which skips irrelevant documents entirely]]
+- **Pages, operators, drivers.** Data flows in pages, which are sets of column blocks. A driver is one thread that passes pages through a chain of operators. [[P|Data is broken up into pages (which are collections of blocks)]] [[D|A driver operates single-threadedly on a simple chain of Operators, passing Pages from one operator to the next]]
+- **Planned twice.** The coordinating node makes a plan, and each data node improves its part with knowledge about its own shards. [[P|"local" refers to operations happening on the data nodes]] [[P|applies index-specific optimizations]]
+# scene
+rows: ["src", "flt", "agg", "out"]
+nodes:
+  src: {t: "FROM + WHERE: read via Lucene", k: strip, cells: "p1|p2|p3"}
+  flt: {t: "Load column host.name", k: strip, cells: ".|.|."}
+  agg: {t: "STATS: count per host", k: strip, cells: "web 0|db 0"}
+  out: {t: "SORT, LIMIT", k: strip, cells: "."}
+steps:
+- {t: "The filter runs in Lucene. Only matching documents enter the pipeline. [[F|are pushed down to Lucene, which skips irrelevant documents entirely]]", on: "src", set: {src: {cells: "p1^|p2|p3"}}}
+- {t: "A page is a bundle of rows. Only the column that is needed is loaded. [[P|Data is broken up into pages]]", on: "src flt", fl: "src>flt", set: {flt: {cells: "p1*|.|."}}}
+- {t: "The page is passed on and counted. Then the next page follows. Several drivers can do this side by side. [[D|A driver operates single-threadedly on a simple chain of Operators, passing Pages from one operator to the next]] [[X|i < df.driverParallelism.instanceCount]]", on: "src flt agg", fl: "src>flt flt>agg", set: {src: {cells: "p1|p2^|p3^"}, flt: {cells: "p1|p2*|p3*"}, agg: {cells: "web 40*|db 7*"}}}
+- {t: "At the end, the partial counts of all nodes are combined, sorted and cut off. [[P|non-local operations generally happen on the coordinating node]]", on: "agg out", fl: "agg>out", set: {agg: {cells: "web 118|db 23"}, out: {cells: "web 118, db 23"}}}

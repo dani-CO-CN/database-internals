@@ -1,0 +1,5 @@
+__pycache__/
+.DS_Store
+.sources/
+_site/
+guides/*/topics.json

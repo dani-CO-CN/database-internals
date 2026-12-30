@@ -1,0 +1,202 @@
+@ routing | Routing in a sharded cluster | Sharding
+sum: **Applications talk to `mongos`,** [[M1|route queries and write operations to shards]] **and `mongos` knows which shard has what.** [[M1|caching the metadata from the config servers]] A query for one value of the shard key goes to one shard. [[M2|can target queries with equality matches to a single shard]] A range may touch several. [[M1|use the shard key value to locate the shard]] A query without the key goes everywhere. [[M1|mongos must query all shards]]
+src: M1=m:core/sharded-cluster-query-router M2=m:core/hashed-sharding M3=m:sharding M4=m:core/sharding-data-partitioning M5=m:core/sharded-cluster-shards M6=m:reference/explain-results R1=r:versioning_protocol/README_versioning_protocols.md R2=r:router_role/README_router_role_api
+rel: shard-keys, chunks, migrations, two-phase-commit
+# plain
+When data outgrows one server, [[M3|can challenge the capacity of a single server]] a collection is cut into ranges and spread over several **shards**. [[M4|partition the data into chunks owned by a specific shard]] Each shard is a replica set of its own. [[M5|Shards must be deployed as a replica set]]
+The router, `mongos`, stores nothing permanently. [[M1|consumes minimal system resources]] It keeps a map in its cache, which it gets from the **config servers**. [[M1|caching the metadata from the config servers]]
+# ops
+- **Targeted or broadcast?** The `shards` part of an explain result lists each shard that was asked. [[M6|server information for each accessed shard in the shards field]] A query without the shard key goes to all of them. [[M1|mongos performs a broadcast operation for queries that do not]]
+- **Never connect to a shard directly** from an application. [[M1|Applications never connect or communicate directly]] It can corrupt or lose data. [[M5|they might cause data corruption or data loss]] Direct connections are only for local maintenance. [[M5|only directly connect to a shard to perform local administrative]]
+- **`mongos` needs few resources.** [[M1|consumes minimal system resources]] It is usually placed on the application servers. [[M1|on the same systems as your application servers]]
+```js
+sh.status()
+db.orders.find({ customer: "ann" }).explain().queryPlanner.winningPlan.shards
+```
+# dev
+- **Sorting and limits.** Shards sort their part [[M1|performed on each shard before mongos retrieves]] and `mongos` merges. [[M1|merges the data from each of the targeted shards]] A limit is passed on and applied again, [[M1|re-applies the limit]] a skip is not passed on. [[M1|but rather retrieves unskipped results from the shards]]
+- **A stale map is found out.** `mongos` sends the version of its map with each request, [[R1|attach the shardVersion token that represents the routing table version]] and the shard refuses the request if the version does not match. [[R1|If the version does not match, the shard will throw an exception]] Then the map is refreshed and the request is sent again. [[R2|due to stale routing information on the router node]]
+- **Prefixes work.** With shard key `{a, b, c}`, queries on `a` or on `a, b` can be targeted. [[M1|the shard key or the prefix of a compound shard key]] [[M1|either of the following shard key prefixes]]
+# scene
+rows: ["app", "ms cs", "s1 s2 s3"]
+nodes:
+  app: {t: "Application", s: "", k: actor}
+  ms: {t: "mongos", s: "no map yet", k: actor}
+  cs: {t: "Config servers", s: "know all ranges", c: disk}
+  s1: {t: "Shard 1", s: "a to h", c: idle}
+  s2: {t: "Shard 2", s: "i to p", c: idle}
+  s3: {t: "Shard 3", s: "q to z", c: idle}
+steps:
+- {t: "mongos loads the map from the config servers and keeps it. [[M1|caching the metadata from the config servers]]", on: "ms cs", fl: "cs>ms", set: {ms: {s: "map loaded"}}}
+- {t: "A query for customer kim contains the shard key. [[-]] K belongs to shard 2, [[-]] so only this shard is asked. [[M1|use the shard key value to locate the shard]]", on: "ms s2", fl: "app>ms ms>s2", set: {app: {s: "customer: \"kim\""}, s2: {c: mem}}}
+- {t: "A query for the city does not. [[-]] All shards have to be asked. [[M1|mongos must query all shards]]", on: "s1 s2 s3", fl: "ms>s1 ms>s2 ms>s3", set: {app: {s: "city: \"Graz\""}, s1: {c: mem}, s2: {c: mem}, s3: {c: mem}}}
+- {t: "mongos waits for all answers [[M1|mongos must query all shards]] and merges them. [[M1|merges the data and returns the result]] So the slowest shard sets the pace. [[M1|depends on the overall load of the cluster]]", on: "ms app", fl: "ms>app", set: {s1: {c: idle}, s2: {c: idle}, s3: {c: idle}}}
+
+@ shard-keys | Shard keys | Sharding
+sum: **The shard key decides where each document lives.** [[M1|uses the shard key associated to the collection to partition the data]] A good one has many values, [[M2|choose a shard key with high cardinality]] none too common, [[M2|the chunks storing the documents with those values can become a bottleneck]] and does not only grow. [[M2|monotonically is more likely to distribute inserts to a single chunk]]
+src: M1=m:core/sharding-data-partitioning M2=m:core/sharding-choose-a-shard-key M3=m:core/ranged-sharding M4=m:core/hashed-sharding M5=m:core/zone-sharding M6=m:tutorial/sharding-segmenting-data-by-location M7=m:core/sharding-reshard-a-collection M8=m:core/sharding-balancer-administration
+rel: chunks, routing, index-types
+# plain
+If you sort letters by country, one pile becomes huge. [[-]] If you sort them by date, everyone works on today's pile. [[-]] The same goes for a shard key: with few values, more shards do not help. [[M2|adding more than seven shards]] One very common value makes one chunk a bottleneck. [[M2|the chunks storing the documents with those values can become a bottleneck]] Values that always grow send all inserts to one shard. [[M2|The shard containing that chunk becomes the bottleneck for write operations]]
+**Ranged** keeps neighbours together, [[M3|likely to be in the same chunk]] which is good for queries over a range. [[M3|efficient queries where reads target documents within a contiguous range]] **Hashed** scatters them, [[M4|to fulfill a given ranged query]] which is good for even writes. [[M4|inserts are efficiently distributed throughout the cluster]]
+# ops
+- **Match your most frequent query.** [[M2|consider your most common query patterns]] Queries that contain the key go only to the shards with the data. [[M2|routes queries to only the shards that contain the relevant data]] All others go to every shard. [[M2|the queries are broadcast to all shards for evaluation]]
+- **An `ObjectId` or a date as a ranged key** sends most inserts to the last chunk. [[M4|receives the majority incoming writes]] A hashed key is ideal for such fields. [[M4|fields that change monotonically like ObjectId values or timestamps]]
+- **You can change your mind.** `reshardCollection` changes the key and redistributes the data. [[M2|redistribute your data using the reshardCollection]] `refineCollectionShardKey` adds fields to the end of the old one. [[M2|adds a suffix field or fields to the existing key]]
+- **Zones** tie ranges of the key [[M5|Each zone covers one or more ranges]] to certain shards, [[M5|a specific subset of data on a specific set of shards]] for example European customers to shards in Europe. [[M6|Shards deployed on this data center are assigned to the EU zone]]
+```js
+sh.shardCollection("shop.orders", { customer: 1, _id: 1 })
+sh.shardCollection("shop.events", { _id: "hashed" })
+```
+# dev
+- **Cardinality is a hard limit.** One key value cannot be split over two chunks. [[M2|Each unique shard key value can exist on no more than a single chunk]] Seven continents give at most seven useful shards. [[M2|adding more than seven shards]]
+- **Resharding to the same key** is possible since 8.0 and can spread the data over new shards. [[M7|you can reshard a collection on the same shard key]] It needs no range clean-up afterwards. [[M8|Resharding operations don't require range cleanup]]
+# scene
+rows: ["in", "r1 r2 r3", "h1 h2 h3"]
+nodes:
+  in: {t: "New documents, _id always grows", k: strip, cells: "101*|102*|103*|104*|105*|106*"}
+  r1: {t: "Ranged 1", k: strip, cells: ".|."}
+  r2: {t: "Ranged 2", k: strip, cells: ".|."}
+  r3: {t: "Ranged 3", s: "100 and up", k: strip, cells: ".|."}
+  h1: {t: "Hashed 1", k: strip, cells: ".|."}
+  h2: {t: "Hashed 2", k: strip, cells: ".|."}
+  h3: {t: "Hashed 3", k: strip, cells: ".|."}
+steps:
+- {t: "Six documents arrive. [[-]] Their _id values only go up. [[-]]", on: "in"}
+- {t: "With a ranged key, all six belong to the last range. [[M2|all new inserts are routed to the chunk with maxKey]] One shard takes every insert. [[M4|restricts insert operations to the single shard containing this chunk]]", on: "r3", fl: "in>r3", set: {r3: {cells: "101-103*|104-106*"}}}
+- {t: "With a hashed key, neighbours are scattered, [[M4|to fulfill a given ranged query]] and each shard takes a share. [[M4|more even data distribution]]", on: "h1 h2 h3", set: {h1: {cells: "102*|105*"}, h2: {cells: "101*|106*"}, h3: {cells: "103*|104*"}}}
+- {t: "The price: a query for 101 to 103 must now ask all shards. [[M4|to fulfill a given ranged query]]", on: "h1 h2 h3", set: {h1: {cells: "102^|105"}, h2: {cells: "101^|106"}, h3: {cells: "103^|104"}}}
+
+@ chunks | Chunks and the balancer | Sharding
+sum: **A chunk is a range of shard key values that lives on one shard.** [[M1|A chunk consists of a range of sharded data]] [[M1|partition the data into chunks owned by a specific shard]] When one shard has much more data than another, the balancer moves ranges. [[M2|the balancer attempts to automatically migrate data between shards]]
+src: M1=m:core/sharding-data-partitioning M2=m:core/sharding-balancer-administration M3=m:core/sharded-cluster-config-servers R1=r:s/balancer/README R2=r:s/README_migrations R3=r:s/config/initial_split_policy.cpp
+rel: migrations, shard-keys, routing
+par: rangeDeleterBatchSize, rangeDeleterBatchDelayMS, orphanCleanupDelaySecs
+# plain
+Documents are not assigned to shards one by one, but in whole ranges, [[M1|partition the data into chunks owned by a specific shard]] such as "customers from a to h are on shard 1". [[-]] The map on the config servers is a list of these ranges. [[M3|chunks on every shard and the ranges that define the chunks]]
+The balancer compares how much data each shard has. [[M2|monitors the amount of data on each shard]] If the difference is large enough, [[M2|between the shard with the most data]] it moves a range from the fullest to the emptiest. [[R1|will select a range from the larger shard if the difference]] [[R1|the range will be moved to the least loaded shard]]
+# ops
+- **When it acts.** At a difference of three times the range size. [[M2|less than three times the configured range size for the collection]] With the default of 128 MB, that is 384 MB. [[M2|at least 384MB for a migration to occur]]
+- **It counts data, not traffic.** Its aim is an even amount of data per shard. [[R1|ranges to move in order to obtain an even amount of data]] Apart from that it moves ranges off a shard that is being removed [[R1|owned by a shard that is draining (being removed)]] and ranges that are in the wrong zone. [[R1|violating zones (on the wrong shard)]]
+- **Give it a time window** if migrations disturb your production traffic. [[M2|limit the window during which the balancer runs]]
+- **Jumbo chunks** are too large but cannot be split. [[M1|cannot be split are called jumbo chunks]] Most often they hold a single key value. [[M1|when a chunk represents a single shard key value]] Adding fields to the shard key can cure this. [[M1|can resolve jumbo chunks caused by insufficient shard key cardinality]]
+```js
+sh.getBalancerState()
+sh.balancerCollectionStatus("shop.orders")
+```
+# dev
+- **Where it runs.** On the primary of the config servers. [[M2|runs on the primary of the config server replica set]]
+- **One at a time per shard.** [[M2|Restricting a shard to at most one migration at any given time]] A shard is donor or recipient in one migration, never both. [[R2|A shard can only be a donor or a recipient]]
+- **At the start.** An empty collection without zones [[M1|zones and zone ranges defined for an empty or non-existing collection:]] that is sharded with a hashed key gets one chunk on every shard. [[R3|a single chunk is allocated to every shard]] [[R3|_splitPoints = calculateHashedSplitPoints(shardKeyPattern, BSONObj(), availableShardIds.size());]]
+# scene
+rows: ["bal", "a", "b", "dif"]
+nodes:
+  bal: {t: "Balancer", s: "on the config servers", k: actor}
+  a: {t: "Shard 1: ranges of 128 MB", k: strip, cells: "a-c|d-f|g-h|i-k|l-m"}
+  b: {t: "Shard 2", k: strip, cells: "n-z|.|.|.|."}
+  dif: {t: "Difference in MB", k: gauge, v: 512, max: 640, tone: dirty, m: {384: "384"}}
+steps:
+- {t: "Shard 1 has 640 MB and shard 2 has 128 MB. [[-]] The difference is 512 MB. [[-]] The threshold is 384 MB. [[M2|at least 384MB for a migration to occur]]", on: "a b dif"}
+- {t: "That is above the threshold, so the balancer moves a range. [[M2|data for a sharded collection has reached certain thresholds]]", on: "bal a", fl: "bal>a", set: {a: {cells: "a-c|d-f|g-h|i-k|l-m*"}}}
+- {t: "Range l-m now belongs to shard 2. [[-]] The difference is 256 MB. [[-]]", on: "a b dif", fl: "a>b", set: {a: {cells: "a-c|d-f|g-h|i-k|."}, b: {cells: "n-z|l-m+|.|.|."}, dif: {v: 256}}}
+- {t: "Below the threshold the balancer rests, although the shards are not equal. [[M2|less than three times the configured range size for the collection]] A small difference is better than frequent moves. [[M1|a slightly uneven data distribution is preferable]]", on: "bal dif"}
+
+@ migrations | Moving a range between shards | Sharding
+sum: **Copy, catch up, stop writes for a moment, switch, clean up later.** The new shard copies the range, [[M1|starts receiving copies of the data]] gets the changes made meanwhile, [[M1|starts a synchronization process to ensure]] and the old shard deletes its copy at the end. [[M1|the source shard deletes its copy of the documents]] The switch happens at one point: the config servers. [[M1|updates the cluster metadata with the new location]]
+src: M1=m:core/sharding-balancer-administration R1=r:s/README_migrations M2=m:core/sharded-cluster-config-servers R2=r:s/README_migrations.md R3=r:repl R4=r:sharding_environment/sharding_runtime_d_params.idl M3=m:reference/parameters R5=r:s/README_range_deleter R6=r:s/migration_source_manager.cpp
+rel: chunks, routing, read-concern
+par: orphanCleanupDelaySecs, rangeDeleterBatchSize, rangeDeleterBatchDelayMS, disableResumableRangeDeleter
+# plain
+The receiving shard copies the documents [[M1|starts receiving copies of the data]] while the old shard goes on working. [[M1|operations to the range are sent to the source shard]] Changes made in the meantime are sent after it. [[M1|starts a synchronization process to ensure]]
+When nearly everything is there, writes pause for a moment and the last changes go over. [[R1|Entering the critical section]] Then the config servers record the new place of the range, [[M1|updates the cluster metadata with the new location]] and work goes on there. [[M2|use it to route read and write operations to the correct shards]]
+The old copy is deleted later, [[R2|clean up the local documents later]] because queries that began earlier may still be reading it. [[R1|risk that the documents to be deleted are still being accessed]]
+# ops
+- **Orphans are normal.** For some time a shard has documents that it does not own. [[R2|documents exist on a shard that doesn't actually own them]] Shards filter them out of queries, [[R1|used to filter orphaned documents out of queries]] but a read with read concern `available` may return them. [[R3|available read concern could potentially return orphan]]
+- **Clean-up waits 1 hour** by default, [[R4|How long to wait before starting cleanup of an emigrated]] [[R4|default: 3600]] so that queries on secondaries can end. [[M3|additional delay allows any long-running secondary reads to finish]]
+- **Deleting costs I/O and cache.** [[M1|can result in significant cache and I/O stress]] The delay between batches limits the I/O load. [[R2|intended to reduce the I/O load from many deletions]] You can set the batch size [[M3|maximum number of documents in each batch to delete during the cleanup]] and the delay. [[R4|wait before the next batch of deletion]] To move a lot of data, consider resharding. [[M1|consider resharding the collection instead]]
+# dev
+- **Survives failover.** The migration is stored on both shards. [[R2|at the beginning of the migration persists a migration task document]] If the outcome is not stored yet, a new primary asks the config server how it ended. [[R2|primary will query the config server to see if the migration]]
+- **Deletion tasks** are in `config.rangeDeletions`. [[R5|is a shard-local internal collection containing a document for each range]] They are marked pending [[R5|a pending range deletion task is created both on donor]] until the outcome is known. [[R2|If the migration succeeds, the range is marked as ready to delete]]
+- **Critical section.** First writes are blocked. [[R1|Entering the critical section]] Reads are blocked too, just before the commit is sent to the config server. [[R6|Read operations must begin to wait on the critical section]] The manual calls this a brief pause of all reads and writes to the collection on the old shard. [[M1|briefly pauses all application reads and writes to the collection being migrated]]
+```flow
+donor                          recipient
+  register, note range           register, note range
+                                 clone documents
+  record new changes  ------->   transfer mods
+  critical section: no writes    fetch the last changes
+  critical section: no reads
+  commit on config server
+  release, delete range later    release
+```
+# scene
+rows: ["cs", "d", "r", "w"]
+nodes:
+  cs: {t: "Config servers", s: "range is on shard 1", c: disk}
+  d: {t: "Shard 1, donor", k: strip, cells: "x1|x2|x3"}
+  r: {t: "Shard 2, recipient", k: strip, cells: ".|.|."}
+  w: {t: "Writes to this range", s: "go to shard 1", k: actor}
+steps:
+- {t: "The config server asks shard 1 to give the range away. [[R1|forwarding the moveRange request to the donor]]", on: "cs d", fl: "cs>d"}
+- {t: "Shard 2 clones the documents. [[M1|starts receiving copies of the data]] Meanwhile x2 is changed on shard 1, [[-]] which still takes all writes to the range. [[M1|operations to the range are sent to the source shard]]", on: "d r w", fl: "d>r", set: {r: {cells: "x1+|x2~|x3+"}, d: {cells: "x1|x2 new*|x3"}}}
+- {t: "The change is sent after it. [[M1|starts a synchronization process to ensure]]", on: "r", fl: "d>r", set: {r: {cells: "x1+|x2 new+|x3+"}}}
+- {t: "Critical section: writes pause for a moment. [[R1|Entering the critical section]]", on: "w", set: {w: {s: "paused"}}}
+- {t: "The config server records shard 2 as the new owner of the range. [[M1|updates the cluster metadata with the new location]] From now on writes go there. [[M2|use it to route read and write operations to the correct shards]]", on: "cs w", set: {cs: {s: "range is on shard 2"}, w: {s: "go to shard 2"}}}
+- {t: "Shard 1 has orphans. [[R1|These documents are called orphan documents]] After 1 hour [[R4|How long to wait before starting cleanup of an emigrated]] [[R4|default: 3600]] they are deleted in batches. [[R1|deleted in batches with a delay]]", on: "d", set: {d: {cells: "x1~|x2~|x3~"}}}
+
+@ two-phase-commit | Transactions across shards | Sharding
+sum: **First every shard promises that it can commit, and only then does anyone commit.** [[R1|must first make sure that all participating shards successfully prepare]] The promise is called the prepared state. [[R1|guaranteed to be able to commit]] One of the shards, the coordinator, leads the vote. [[R2|coordinate between all participating shards to ultimately commit or abort the transaction]] This is needed only when two or more shards were written to. [[R3|if (writeShards.size() == 1]]
+src: R1=r:repl R2=r:repl/README R3=r:src/mongo/s/transaction_router.cpp R4=r:s/README_sessions_and_transactions.md M1=m:core/transactions-sharded-clusters R5=r:s/README_sessions_and_transactions M2=m:core/sharding-data-partitioning M3=m:reference/read-concern W1=w:arch-transaction
+rel: transactions, routing, snapshots, oplog
+par: coordinateCommitReturnImmediatelyAfterPersistingDecision
+# plain
+Two shards each hold half of a money transfer. [[-]] If one commits and the other crashes, money vanishes. [[R1|only commits on some of the shards and aborts on others]] So there are two rounds. [[R4|two-phase commit protocol consists of the prepare phase and the commit phase]] In the first, each shard makes its half safe [[R1|must majority commit the prepareTransaction command]] and promises to be able to commit. [[R1|must be able to commit the transaction if we decide to]] In the second, the decision is carried out. [[R4|the coordinator sends commitTransaction to the participant shards, and waits for responses]]
+# ops
+- **Costs more than on one shard.** [[M1|affect multiple shards incur a greater performance cost]] Before you get an answer, three things must reach a majority: the list of shards, [[R4|writes the participant list to the config.transaction_coordinators document]] the prepare on every shard, [[R1|must majority commit the prepareTransaction command]] and the decision. [[R5|waits for it to be majority committed]] [[R4|command returns immediately after waiting for client's write concern]] A transaction that stays on one shard avoids this. [[R4|the mongos forwards commitTransaction directly to that shard]] Which documents share a shard depends on the {shard-keys|shard key}. [[M2|uses the shard key associated to the collection to partition the data]]
+- **Reads can wait.** With read concern `snapshot` or `linearizable`, a read of a document in the prepared state waits for the result. [[R1|will block and wait until the transaction is committed or aborted]] Reads in a causally consistent session wait too, [[R1|will block and wait until the transaction is committed or aborted]] because drivers send `afterClusterTime` there. [[M3|drivers automatically set the afterClusterTime read concern option]] Other `local` and `majority` reads show the old value. [[R1|will not cause a prepare conflict]]
+# dev
+- **Coordinator.** The first shard that took part. [[R1|the first shard to receive an operation]] It stores its decision before it tells the others. [[R5|waits for it to be majority committed]] [[R4|the coordinator sends commitTransaction to the participant shards, and waits for responses]]
+- **In WiredTiger.** `prepare` gives up the snapshot and forbids further operations. [[W1|releases the transaction's snapshot and prohibits]] Readers get `WT_PREPARE_CONFLICT`, unless they are set to ignore prepared updates. [[W1|will return a WT_PREPARE_CONFLICT]]
+- **Prepared means durable.** It survives failover, [[R1|must survive state transitions and failovers]] it cannot time out, and its oplog entry may not be cut off. [[R1|they cannot be killed or time out]]
+# scene
+rows: ["co", "a b", "st"]
+nodes:
+  co: {t: "Coordinator", s: "on shard A", k: actor}
+  a: {t: "Shard A", s: "A: -10, open", c: dirty}
+  b: {t: "Shard B", s: "B: +10, open", c: dirty}
+  st: {t: "Decision", s: "none", c: ghost}
+steps:
+- {t: "The client says commit. [[R4|begins when a client sends a commitTransaction command to the mongos]] The coordinator asks each shard to prepare. [[R1|the coordinator will issue the prepareTransaction]]", on: "co a b", fl: "co>a co>b"}
+- {t: "Each shard writes its half to the oplog [[R2|create the prepareTransaction oplog entry and write it to the oplog]] and waits for its own majority. [[R1|must majority commit the prepareTransaction command]]", on: "a b", set: {a: {s: "prepared", c: mem}, b: {s: "prepared", c: mem}}}
+- {t: "Both have promised. [[-]] The coordinator stores the decision: commit. [[R5|waits for it to be majority committed]]", on: "co st", fl: "a>co b>co", set: {st: {s: "commit, stored", c: disk}}}
+- {t: "It tells both shards. [[R4|the coordinator sends commitTransaction to the participant shards, and waits for responses]] If shard B has a failover at this moment, its new primary still has the prepared transaction and can commit it. [[R1|must survive state transitions and failovers]] [[R2|recover the prepared transaction in the event of failover]]", on: "a b", fl: "co>a co>b", set: {a: {s: "committed", c: disk}, b: {s: "committed", c: disk}}}
+- {t: "Had one shard refused, all of them would have aborted. [[R1|will tell all participating shards to abort]]", on: "st"}
+
+@ retryable-writes | Retryable writes | Replication
+sum: **A driver may safely send a write twice.** [[R1|automatically retry non-idempotent write commands on network errors or failovers]] **The server does it once.** [[R1|the write operation is skipped and a response is constructed immediately]] Each write has a number that the server remembers. [[R2|enables a primary mongod to track and record its progress]]
+src: R1=r:s/README_sessions_and_transactions.md R2=r:s/README_sessions_and_transactions M1=m:core/retryable-writes R3=r:repl/README
+rel: elections, transactions, oplog
+par: localLogicalSessionTimeoutMinutes
+# plain
+You press "pay" and the connection breaks. [[-]] Did it work? [[-]] If you press again, will you pay twice? [[-]] For the database the driver solves this: it repeats the write [[M1|let drivers retry specific write operations once]] with the same number, [[R1|it is sent from the driver with lsid and txnNumber attached]] and the server recognises it. [[R1|checks to see if it has the commit opTime for the]]
+# ops
+- **On by default** in the official drivers. [[M1|enable retryable writes by default]]
+- **One retry by default.** [[M1|By default, MongoDB retries writes once]] It covers a short network error or a failover, not a long outage. [[M1|One retry attempts to address transient]] With `timeoutMS` set, there may be several. [[M1|may retry writes multiple times]]
+- **`updateMany` is not covered.** A retryable write cannot include operations that may change several documents. [[M1|cannot include any multi-document write operations, such as updateMany]]
+# dev
+- **Identity.** Session id (`lsid`), transaction number (`txnNumber`) and the number of the statement (`stmtId`). [[R2|constitute a unique identifier for a retryable write operation]]
+- **Memory.** `config.transactions` keeps this state on disk. [[R2|made durable in the node's config.transactions]] It has one entry per session, which each new retryable write replaces. [[R1|document is replaced every time there is a new retryable write]] Secondaries update the table when they apply the oplog, so a new primary knows it too. [[R3|secondary oplog application of retryable writes, updates to the same session entry]]
+- **Forgotten after 30 minutes** without use, by default. [[R2|the default is 30 minutes]] If a client hangs for longer, its retry may apply the write again. [[M1|the write might retry and apply again when the client recovers]]
+# scene
+rows: ["dr", "p s", "tab", "bal"]
+nodes:
+  dr: {t: "Driver", s: "write no. 8: -10", k: actor}
+  p: {t: "Member A", s: "primary", c: mem}
+  s: {t: "Member B", s: "secondary", c: idle}
+  tab: {t: "config.transactions", k: strip, cells: "session 1: no. 7"}
+  bal: {t: "Balance", s: "100"}
+steps:
+- {t: "The driver sends write number 8. [[R1|it is sent from the driver with lsid and txnNumber attached]]", on: "dr p", fl: "dr>p"}
+- {t: "A executes it and notes number 8 in config.transactions. [[R1|a primary mongod performs an upsert into config.transactions]] Both are replicated. [[R3|secondary oplog application of retryable writes, updates to the same session entry]]", on: "p s tab bal", fl: "p>s", set: {tab: {cells: "session 1: no. 8^"}, bal: {s: "90"}}}
+- {t: "A fails before its answer arrives. [[-]] The driver does not know what happened. [[-]] B becomes primary. [[-]]", on: "p dr", set: {p: {s: "down", c: ghost}, dr: {s: "no answer"}, s: {s: "primary", c: mem}}}
+- {t: "The driver repeats number 8, now to B. [[M1|let drivers retry specific write operations once]] [[M1|to find a new primary before retrying]]", on: "dr s", fl: "dr>s", set: {dr: {s: "write no. 8 again"}}}
+- {t: "B knows number 8 already. [[R1|checks to see if it has the commit opTime for the]] It returns the old result and changes nothing. [[R1|the write operation is skipped and a response is constructed immediately]]", on: "tab bal", fl: "s>dr", set: {dr: {s: "done"}}}

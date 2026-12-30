@@ -1,0 +1,127 @@
+@ authentication | Authentication | Security
+sum: **With SCRAM, the password never travels over the network.** It is not sent to the server, and client and server prove themselves to each other. [[R1|avoids transmitting the password to the server]]
+src: R1=r:auth R2=r:auth/README.md M1=m:core/security-scram M2=m:administration/security-checklist M3=m:core/security-internal-authentication M4=m:core/security-x.509 M5=m:core/kerberos M6=m:includes/LDAP-deprecated-introduction M7=m:reference/parameters R3=r:auth/sasl_scram_server_conversation.cpp
+rel: authorization, tls, connections
+par: authenticationMechanisms, scramSHA256IterationCount, scramIterationCount
+# plain
+The server does not keep your password, [[R2|so that the password is not stored in plaintext]] only values derived from it. [[R2|hash the client password that is stored by the server]] When you log in, the server sends a challenge, [[M1|challenge-response authentication]] and the client answers with a proof that it computes. [[R1|most notably the client proof]] The password itself is not sent. [[R1|avoids transmitting the password to the server]]
+# ops
+- **SCRAM-SHA-256 is preferred** over SCRAM-SHA-1. [[R1|SCRAM-SHA-256 is the preferred mechanism]]
+- **Let members authenticate to each other too,** [[M2|also enable internal membership authentication so that cluster members authenticate]] with a shared keyfile or with X.509 certificates. [[M3|MongoDB can use either keyfiles or X.509 certificates]]
+- **Certificates for clients.** X.509 needs no user name and password. [[M4|clients can use X.509 certificates instead of usernames and passwords]] MongoDB Enterprise also supports Kerberos. [[M5|MongoDB Enterprise provides support for Kerberos]] LDAP is deprecated since 8.0 [[M6|LDAP authentication and authorization for database users is deprecated]] and will be removed in a future release. [[M6|LDAP will be removed in a future release]]
+```js
+db.getSiblingDB("admin").createUser({
+  user: "app", pwd: passwordPrompt(), roles: [{ role: "readWrite", db: "shop" }]
+})
+```
+# dev
+- **Commands.** `saslStart`, [[R1|performs a saslStart command]] then `saslContinue` until it is accepted or rejected. [[R1|iterates until the authentication is either accepted]]
+- **Four messages.** Client first, server first, client final, server final. [[R1|SCRAM involves four steps]]
+- **Speculative start.** The first message travels inside `hello`, [[R1|embedded into the hello command]] which saves a round trip. [[R2|cutting down one network roundtrip]]
+- **Work factor.** The number of hash rounds can be raised. [[M1|A tunable work factor (the iteration count)]] That makes passwords harder to guess by brute force, but logging in takes longer. [[M7|but makes passwords less susceptible to brute-force attempts]] It applies only to new passwords. [[M7|number of hashing iterations used for all new SCRAM-SHA-256 passwords]]
+# scene
+rows: ["c", "m", "s", "db"]
+nodes:
+  c: {t: "Client", s: "knows the password", k: actor}
+  m: {t: "On the wire", s: ""}
+  s: {t: "Server", s: "", k: actor}
+  db: {t: "Stored for this user", k: strip, c: disk, cells: "salt|StoredKey|ServerKey"}
+steps:
+- {t: "The client sends its first message, with the user name and a random value of its own. [[R1|the client sends the username for lookup]] [[R3|n,a=authzid,n=encoded-username,r=client-nonce]]", on: "c m", fl: "c>m m>s", set: {m: {s: "user, random value"}}}
+- {t: "The server looks up what it has stored for this user. [[R2|uses the username to retrieve the relevant authentication information for the client]] It answers with its own random value, the salt and the iteration count. [[R3|r=client-nonce¦server-nonce,s=user-salt,i=iteration-count]]", on: "s db m", fl: "s>m m>c", set: {m: {s: "salt, iterations"}}}
+- {t: "The client computes its proof [[R1|most notably the client proof]] and sends it to the server. [[R2|sends the client proof (used to authenticate the client) to the server]]", on: "c m", fl: "c>m m>s", set: {m: {s: "client proof"}}}
+- {t: "The server answers with a proof of its own. [[R2|the server then responds by sending the server proof]] So both sides have authenticated each other. [[R1|avoids transmitting the password to the server]]", on: "s m", fl: "s>m m>c", set: {m: {s: "server proof"}, s: {s: "accepted"}}}
+
+@ authorization | Roles and privileges | Security
+sum: **With access control on, you can do nothing except what a role allows.** [[M1|can only perform actions permitted by their assigned roles]] Roles only add rights and never take any away. [[M2|Roles never limit privileges]]
+src: M1=m:tutorial/enable-authentication M2=m:core/authorization M3=m:reference/log-messages M4=m:administration/security-checklist M5=m:reference/built-in-roles M6=m:reference/method/db.createUser R1=r:auth
+rel: authentication, tls
+# plain
+A **privilege** is an action on a resource, [[M2|consists of a specified resource and the actions permitted on the resource]] such as "find in shop.orders". [[-]] A **role** is a bundle of privileges. [[M2|grants privileges to perform the specified actions]] Roles can contain other roles. [[M2|A role can include one or more existing roles in its definition]]
+# ops
+- **Turn it on.** Access control is off by default. [[M2|MongoDB does not enable access control by default]] Without it, anyone who can connect can read and write everything. [[M3|Read and write access to data and configuration is unrestricted]]
+- **Give each application its own user** [[M4|Create a unique MongoDB user for each person/application that accesses the system]] with only the rights it needs, [[M4|Follow the principle of least privilege]] for example `readWrite` on its own database. [[M5|db: 'test', role: 'readWrite', roles: [], privileges: [ { resource: { db: 'test',]]
+- **An extra role cannot restrict.** If a user has two roles, the one with more access counts. [[M2|the role with the greater access takes precedence]] To reduce rights, revoke the larger role. [[M2|To revoke a role from a user]]
+- **Limit by address.** You can tie roles [[M2|connect from specified source and destination IP]] and users to IP ranges. [[M6|from which the user is allowed to connect to the server]]
+```js
+db.runCommand({ connectionStatus: 1, showPrivileges: true })
+```
+# dev
+- **`AuthorizationSession`** belongs to the client connection and holds the user and the roles. [[R1|populated with the user credentials and roles]] Each command is checked against it. [[R1|used to check permissions when the Client issues]]
+# scene
+rows: ["u", "r1 r2", "p", "res"]
+nodes:
+  u: {t: "User \"report\"", k: actor}
+  r1: {t: "Role read", s: "on shop", c: idle}
+  r2: {t: "Role readWrite", s: "on reports", c: idle}
+  p: {t: "Privileges", k: strip, cells: "find shop|find reports|insert reports"}
+  res: {t: "Command", s: ""}
+steps:
+- {t: "The user has two roles. [[M2|A user is granted one or more roles]] Their privileges add up. [[M2|Roles never limit privileges]]", on: "r1 r2 p", fl: "u>r1 u>r2 r1>p r2>p"}
+- {t: "A find in shop is covered. [[-]] The server checks this for each command. [[R1|used to check permissions when the Client issues]]", on: "p res", set: {res: {s: "find in shop: allowed", c: disk}, p: {cells: "find shop^|find reports|insert reports"}}}
+- {t: "An insert in shop is not covered by any privilege, [[-]] so it is refused. [[M2|Outside of role assignments, the user has no access]]", on: "res", set: {res: {s: "insert in shop: refused", c: dirty}, p: {cells: "find shop|find reports|insert reports"}}}
+
+@ tls | TLS and encryption at rest | Security
+sum: **TLS protects data on the network.** [[M1|To encrypt all of MongoDB's network traffic, you can use TLS/SSL]] **Encryption at rest protects the files.** [[M1|only parties with the decryption key can decode]] One does not replace the other: encryption at rest does not cover data in transit. [[M1|Data is not natively encrypted over the wire]]
+src: M1=m:core/security-encryption-at-rest M2=m:core/queryable-encryption/features M3=m:core/security-transport-encryption M4=m:reference/configuration-options T1=t:src/block_cache/block_io.c W1=w:arch-cache
+rel: authentication, connections, page-format, journal
+par: tlsMode, sslMode, opensslCipherConfig
+# plain
+Someone with access to the network cable can read traffic. [[-]] Someone with access to the disk can read files. [[-]] TLS stops the first, [[M1|To encrypt all of MongoDB's network traffic, you can use TLS/SSL]] encrypted files stop the second. [[M1|only parties with the decryption key can decode]]
+With these two alone, the data is readable in the memory of the server. [[M1|data only exists in an unencrypted state in memory and during transmission]] Queryable Encryption closes that gap: chosen fields stay encrypted on the server too. [[M2|remain encrypted at all times on the server]]
+# ops
+- **Strong ciphers only.** Ciphers with keys below 128 bits are refused. [[M3|only allows use of strong TLS/SSL ciphers]]
+- **Encryption at rest needs MongoDB Enterprise** if you run the servers yourself. [[M1|self-managed deployments using MongoDB Enterprise]]
+- **Look after the master key.** It is kept outside the server and you must manage it. [[M1|Only the master key is external to the server]] A key management system over KMIP is recommended. [[M1|Integration with a third party key management appliance]]
+- **Log files may contain sensitive data.** [[M1|may output potentially sensitive information to log files]] In MongoDB Enterprise, [[M4|Available in MongoDB Enterprise only]] the setting `security.redactClientLogData` keeps it out of the process log. [[M1|setting to prevent potentially sensitive information from entering the mongod process log]] The audit log is not encrypted with the data files. [[M1|The audit log file is not encrypted as a part of]]
+# dev
+- **Two layers of keys.** One key for each database [[M1|Generating keys for each database]] encrypts the data. [[M1|Encrypting data with the database keys]] The master key encrypts those keys. [[M1|Encrypting the database keys with the master key]]
+- **AES256-CBC** by default, [[M1|the default encryption mode that MongoDB Enterprise uses]] GCM as an option on Linux. [[M1|MongoDB Enterprise for Linux also supports authenticated encryption AES256-GCM]]
+- **Where it happens.** When a page is written, it is compressed [[T1|Optionally compress the data]] and then encrypted. [[T1|Optionally encrypt the data]] When it is read, it is decrypted and then decompressed. [[W1|decrypts and decompresses]]
+- **Keys are not replicated.** [[M1|Master keys and database keys are not replicated]] Each member should have its own. [[M1|MongoDB recommends the use of individual keys for each node]]
+# scene
+rows: ["app", "wire", "mem", "disk", "km"]
+nodes:
+  app: {t: "Application", s: "readable", k: actor}
+  wire: {t: "Network", s: "TLS: encrypted", c: mem}
+  mem: {t: "Server memory", s: "readable", c: dirty}
+  disk: {t: "Data files", s: "AES-256: encrypted", c: disk}
+  km: {t: "Master key", s: "kept outside", k: actor}
+steps:
+- {t: "The document leaves the application through an encrypted connection. [[M1|To encrypt all of MongoDB's network traffic, you can use TLS/SSL]]", on: "app wire", fl: "app>wire"}
+- {t: "Once it is in the memory of the server, the document is plain. [[M1|data only exists in an unencrypted state in memory and during transmission]]", on: "mem", fl: "wire>mem"}
+- {t: "On its way to disk the page is compressed [[T1|Optionally compress the data]] and then encrypted [[T1|Optionally encrypt the data]] with the key of its database. [[M1|Encrypting data with the database keys]]", on: "mem disk", fl: "mem>disk"}
+- {t: "That key is itself encrypted with the master key, [[M1|Encrypting the database keys with the master key]] which the server never writes to disk. [[M1|MongoDB never pages the master key to disk]]", on: "km disk", fl: "km>disk"}
+
+@ profiler | Watching a running server | Architecture
+sum: **Three places to look: `serverStatus`, the slow query log and the profiler.** [[M1|provides an overview of the database's state]] [[M2|records slow operations to the diagnostic log]] [[M3|Database profiling can help you understand]]
+src: M1=m:reference/command/serverStatus M2=m:includes/fact-log-slow-queries M3=m:administration/analyzing-mongodb-performance M4=m:tutorial/manage-the-database-profiler M5=m:reference/database-profiler M6=m:release-notes/8.0 M7=m:includes/slowms-log-levels M8=m:reference/command/profile M9=m:reference/log-messages M10=m:core/query-plans R1=r:ftdc M11=m:administration/full-time-diagnostic-data-capture
+rel: explain, cache, locks, background-threads
+par: diagnosticDataCollectionEnabled, diagnosticDataCollectionPeriodMillis
+# plain
+`serverStatus` gives an overview of the whole server. [[M1|provides an overview of the database's state]] The slow query log tells you which operations are slow. [[M2|records slow operations to the diagnostic log]] The profiler keeps details of single operations [[M4|The database profiler collects detailed information about]] in a collection [[M5|writes data in the system.profile collection]] that you can query. [[M5|use normal MongoDB queries on the system.profile collection]]
+# ops
+- **Slow means over 100 ms** unless you change the threshold. [[M4|the slow operation threshold is 100 milliseconds]] What counts is the time that MongoDB works on the operation. [[M6|based on the time that MongoDB spends working on that operation]] Time spent waiting for locks does not count. [[M7|factors such as waiting for locks and flow control do not affect]]
+- **Look for a queue.** If `globalLock.currentQueue.total` stays high, many operations may be waiting for a lock. [[M3|is consistently high]]
+- **Profiler level 1** records slow operations, [[M4|A profiling level of 1 causes the profiler to record]] level 2 records all of them. [[M8|full logging is enabled on the profiler and the diagnostic log]] Profiling can lower performance. [[M4|The database profiler can degrade]]
+- **The log shows the query shape.** Slow query entries contain `queryShapeHash` when it is available, [[M9|field for a query shape is also included in the slow query log]] and `planCacheShapeHash`. [[M10|The planCacheShapeHash and planCacheKey are available in]] [[M10|when logging slow queries]]
+```js
+db.setProfilingLevel(1, { slowms: 50 })
+db.system.profile.find().sort({ ts: -1 }).limit(5)
+```
+# dev
+- **FTDC** calls `serverStatus` and other commands [[R1|has a very specific query that it needs to run]] [[R1|most collectors run existing commands]] at fixed intervals [[R1|collects data at a specified time interval]] and stores the results in compressed files. [[M11|FTDC data files are compressed]] MongoDB engineers use them to analyze how the server behaved. [[M11|To help MongoDB engineers analyze]]
+- **`system.profile`** is a capped collection in each profiled database. [[M4|a capped collection in each profiled database]]
+# scene
+rows: ["ops", "log prof", "ss", "q"]
+nodes:
+  ops: {t: "Operations, time in ms", k: strip, cells: "3|250*|12|900*|8"}
+  log: {t: "Slow query log", s: "", c: idle}
+  prof: {t: "system.profile", s: "off", c: ghost}
+  ss: {t: "serverStatus", s: "totals for the whole server", c: mem}
+  q: {t: "You", s: "", k: actor}
+steps:
+- {t: "Five operations run. [[-]] Two take longer than 100 ms, the default threshold. [[M4|the slow operation threshold is 100 milliseconds]]", on: "ops"}
+- {t: "Those two appear in the log. [[M9|appear in the log if their duration exceeds the slow]]", on: "log", fl: "ops>log", set: {log: {s: "250 ms, 900 ms", c: mem}}}
+- {t: "At profiling level 1 they are also stored as documents, [[M4|A profiling level of 1 causes the profiler to record]] [[M5|writes data in the system.profile collection]] and you can query them. [[M5|use normal MongoDB queries on the system.profile collection]]", on: "prof q", fl: "ops>prof", set: {prof: {s: "2 documents", c: mem}, q: {s: "which index was used?"}}}
+- {t: "serverStatus shows the state of the server as a whole. [[M1|provides an overview of the database's state]]", on: "ss q", fl: "ss>q", set: {q: {s: "cache, queues, locks"}}}

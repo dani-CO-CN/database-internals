@@ -1,0 +1,3 @@
+Recommend use of XFS
+
+we strongly recommend using XFS to avoid performance issues that we have traced to using EXT4 with WiredTiger

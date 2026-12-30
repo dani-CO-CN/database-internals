@@ -1,0 +1,82 @@
+@ authentication | Who are you? | Security
+sum: **Each request must say who it comes from. For a name and password, Elasticsearch asks one user directory after the other until one accepts the login.** Such a directory is called a realm. Tokens, such as API keys, are checked before. [[C|consults and tries to authenticate the request one realm at a time]] [[T|it consults the token-based authentication services first, and then the realm chain]] [[R|A realm is used to resolve and authenticate users based on authentication tokens]]
+src: C=d:deploy-manage/users-roles/cluster-or-deployment-auth/realm-chains R=d:deploy-manage/users-roles/cluster-or-deployment-auth/authentication-realms K=d:deploy-manage/api-keys/elasticsearch-api-keys H=d:deploy-manage/users-roles/cluster-or-deployment-auth/controlling-user-cache A=d:deploy-manage/security/self-auto-setup T=d:deploy-manage/users-roles/cluster-or-deployment-auth/token-based-authentication-services
+rel: authorization, tls, startup
+par: xpack.security.enabled
+# plain
+It is like a reception with several guest lists. The first list is checked, then the second. If your name is on none of them, you do not get in. The answer is then error 401. [[C|an authentication error is returned (as HTTP status code 401)]]
+# ops
+- **Programs should use API keys,** not the password of a person. A key can be deleted at any time. If each program has its own key, that stops only this program. [[K|designed to authenticate applications and services accessing Elasticsearch]] [[K|You can delete API keys individually or in bulk]]
+- **Security is set up at the first start.** This is skipped if there is already data or if you redirect the output to a file. [[A|the node startup process tries to automatically configure security for you]] [[A|If you redirect Elasticsearch output to a file, security autoconfiguration is skipped]]
+- **Locked accounts.** If the same name exists in several realms, wrong attempts can lock the account in Active Directory. [[C|unintentional account lockouts are possible]]
+# dev
+- **Internal realms:** `native` (users in an index) and `file` (users in files on each node). **External:** LDAP, Active Directory, PKI, SAML, Kerberos, OpenID Connect, JWT. [[R|Elasticsearch provides two internal realm types: native and file]] [[R|typically with enterprise grade identity management systems]]
+- **Order matters.** The realm with the lowest `order` is asked first. Two realms with the same value stop the node from starting. [[C|the realm with the lowest order value is consulted first]] [[C|the node will fail to start]]
+- **Cache.** Successful logins are kept in memory for a while, as a hash. [[H|User credentials are cached in memory on each node]] [[H|The cached user credentials are hashed in memory]]
+# scene
+rows: ["u", "a b c", "r"]
+nodes:
+  u: {t: "Request from anna", k: actor}
+  a: {t: "file realm", s: "order 0", c: idle}
+  b: {t: "native realm", s: "order 1", c: idle}
+  c: {t: "LDAP realm", s: "order 2", c: idle}
+  r: {t: "Result", s: "unknown", k: actor}
+steps:
+- {t: "The realm with the lowest order is asked first. It does not know Anna. [[C|the realm with the lowest order value is consulted first]]", on: "u a", fl: "u>a", set: {a: {c: ghost}}}
+- {t: "The next one is asked. It has no Anna either. [[C|the next realm in the chain is consulted]]", on: "u b", fl: "u>b", set: {b: {c: ghost}}}
+- {t: "LDAP knows her and the password fits. [[C|Once one of the realms successfully authenticates the request]]", on: "u c r", fl: "u>c c>r", set: {c: {c: disk}, r: {s: "this is Anna"}}}
+- {t: "Now Elasticsearch checks what Anna may do. [[C|which then proceeds to the authorization phase]]", on: "r"}
+
+@ authorization | What may you do? | Security
+sum: **Rights belong to roles, and roles belong to users.** A role can go down to single documents and fields. [[U|assigning privileges to roles and assigning roles to users or groups]] [[F|adding field and document level security permissions to a role]]
+src: U=d:deploy-manage/users-roles/cluster-or-deployment-auth/user-roles F=d:deploy-manage/users-roles/cluster-or-deployment-auth/controlling-access-at-document-field-level L=d:deploy-manage/security/limitations D=j:x-pack/plugin/core/src/main/java/org/elasticsearch/xpack/core/security/authz/accesscontrol/DocumentSubsetReader S=j:x-pack/plugin/core/src/main/java/org/elasticsearch/xpack/core/security/authz/accesscontrol/FieldSubsetReader M=d:deploy-manage/_snippets/field-doc-sec-limitations
+rel: authentication, tls, caches, segments
+par: xpack.security.dls_fls.enabled
+# plain
+Anna is in sales. The role "sales" may read the index "orders", but only the orders of Austria, and not the field "margin". She does not see that something is missing. [[F|Document level security restricts the documents that users have read access to]] [[F|Field level security restricts the fields that users have read access to]]
+# ops
+- **Rights add up.** With two roles, a user has the rights of both. An open role can therefore cancel a strict one. [[U|defined by the union of the permissions in all its roles]] [[F|a role that doesn’t specify document level permissions grants access to ALL documents in the index]]
+- **An alias with a filter is no protection.** Use document level security instead. [[L|Aliases containing filters are not a secure way to restrict access to individual documents]]
+- **Some traces remain.** Hidden documents are never returned, but scores are still computed from all documents. With clever requests, a user can also learn which words exist in hidden documents and count them. [[M|Documents that don’t match the role query are never returned]] [[M|scores are computed without taking the role query into account]] [[M|count how many inaccessible documents contain a given term]]
+- **Only for reading.** Users with document or field limits should not write to these indices. [[F|should not perform write operations]]
+- **No secrets in names.** Names of indices and fields can leak. [[L|avoid index and field names that contain confidential or sensitive information]]
+# dev
+- **Documents:** the query of the role becomes a bit set. The Lucene reader is wrapped so that all other documents look deleted. [[D|A reader that only exposes documents via getLiveDocs() that matches with the provided role query]]
+- **Fields:** a second wrapper hides fields that are not allowed, so that a search cannot use them either. [[S|A FilterLeafReader that exposes only a subset of fields from the underlying wrapped reader]]
+# scene
+rows: ["u", "seg", "r"]
+nodes:
+  u: {t: "Anna, role sales", s: "country = AT", k: actor}
+  seg: {t: "Segment", k: strip, cells: "1 AT|2 DE|3 AT|4 FR"}
+  r: {t: "What Anna sees", k: strip, cells: ".|."}
+steps:
+- {t: "The role brings its own query: only orders from Austria. [[F|You can use a query to specify the documents that each role can access]]", on: "u"}
+- {t: "All other documents are treated as if they were deleted. [[D|only exposes documents via getLiveDocs()]]", on: "u seg", fl: "u>seg", set: {seg: {cells: "1 AT|2 DE~|3 AT|4 FR~"}}}
+- {t: "A search by Anna returns only 1 and 3. [[F|which documents can be accessed from document-based read APIs]] [[M|Documents that don’t match the role query are never returned]]", on: "seg r", fl: "seg>r", set: {seg: {cells: "1 AT^|2 DE~|3 AT^|4 FR~"}, r: {cells: "1 AT|3 AT"}}}
+
+@ tls | Encryption on the wire and on disk | Security
+sum: **Nodes must prove to each other who they are, and their traffic is encrypted.** With security switched on, a production cluster does not start without it. [[C|It relies on mutual TLS for both encryption and authentication of nodes]] [[B|Production mode clusters will not start if you do not enable TLS]] [[K|if we are starting up with security enabled, transport TLS is enabled]]
+src: C=d:deploy-manage/security/secure-cluster-communications B=d:deploy-manage/security/set-up-basic-security D=d:deploy-manage/security/data-security R=d:deploy-manage/production-guidance/optimize-performance/search-speed K=j:x-pack/plugin/core/src/main/java/org/elasticsearch/xpack/core/ssl/TransportTLSBootstrapCheck
+rel: transport, authentication, authorization, readahead
+par: xpack.security.transport.ssl.enabled, xpack.security.http.ssl.enabled
+# plain
+There are two doors. Port 9200 is for clients, port 9300 is for the nodes among themselves. If a stranger got in at 9300, they could read and change everything. That is why each node must show a certificate there. [[C|The transport layer (defaults to port 9300), used for internal communication between nodes in the cluster]] [[B|can read or modify cluster data]]
+# ops
+- **Own certificate authority for the cluster.** Whoever has a certificate from it can join. So do not use the one of the whole company. [[B|we recommend using a separate, dedicated CA]]
+- **Encrypt port 9200 as well.** It is optional, but recommended. [[C|TLS/SSL optional (but recommended)]]
+- **Files on the disk are not encrypted** if you run Elasticsearch yourself. Encrypt the disk below, for example with `dm-crypt`. [[D|There is no encryption at rest out of the box]] [[D|You must instead configure disk-level encryption on your hosts]]
+- **Watch {readahead} with `dm-crypt`.** The device can get a very large value, which slows searches. [[R|when using software raid, Logical Volume Manager (LVM), or dm-crypt]]
+# dev
+- **Mutual TLS.** Both sides show a certificate, and both check it against the same authority. [[B|they must use a certificate signed by the same CA]]
+- **Tool:** `elasticsearch-certutil` creates the authority and the certificates. [[B|You can use the elasticsearch-certutil tool to generate a CA for your cluster]]
+# scene
+rows: ["x", "a b", "n"]
+nodes:
+  x: {t: "Certificate authority of the cluster", c: disk}
+  a: {t: "Node A", s: "certificate: valid", c: mem}
+  b: {t: "Node B", s: "certificate: valid", c: mem}
+  n: {t: "Stranger", s: "no valid certificate", k: actor}
+steps:
+- {t: "The authority has signed one certificate for each node. [[B|generate a certificate and private key for the nodes in your cluster]]", on: "x a b", fl: "x>a x>b"}
+- {t: "Node A and node B show their certificates and check each other. Then they talk in secret. [[B|Elasticsearch nodes use certificates to identify themselves when communicating with other nodes]]", on: "a b", fl: "a>b b>a"}
+- {t: "A stranger without a valid certificate is turned away. [[C|prevents unauthorized nodes from joining your cluster]]", on: "n b", fl: "n>b", set: {n: {s: "refused", c: ghost}}}

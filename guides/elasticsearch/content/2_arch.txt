@@ -1,0 +1,198 @@
+@ nodes-roles | Nodes and their roles | Cluster architecture
+sum: **A cluster is a set of nodes that all know each other, and roles decide what each one does.** Any node can take a request, because every node can pass it on to the right place. [[N|A collection of connected nodes is called a cluster]] [[N|All nodes know about all the other nodes in the cluster and can forward client requests to the appropriate node]]
+src: N=d:deploy-manage/distributed-architecture/clusters-nodes-shards/node-roles G=g:DistributedArchitectureGuide
+rel: big-picture, elections, tiers, thread-pools
+par: node.attr.<attribute-name>
+# plain
+One running Elasticsearch process is a **node**. Its roles say which work it may do: hold data, run for master, prepare documents, or run machine learning. [[N|you are starting a node]] [[N|Roles control the behavior of the node in the cluster]]
+The node that receives your request is the **coordinating node** for it. It sends the work to the nodes with the data and puts the answers together. This is not a role you can switch off. [[N|The node that receives each request is the coordinating node for that request]] [[N|Coordination cannot be disabled]]
+One node is the **elected master**. It does light work for the whole cluster, such as creating indices and deciding where shards go. [[N|responsible for lightweight cluster-wide actions]]
+# ops
+- **Set roles on purpose.** Without `node.roles`, a node gets the default roles. If you set the list, the node has only what you list, and the cluster still needs `master` and data roles somewhere. [[N|If you don’t set node.roles, the node is assigned the following roles]] [[N|the node is only assigned the roles you specify]] [[N|Every cluster requires the following node roles]]
+- **Give the master a quiet place.** Once a cluster has more than a handful of nodes, use dedicated master-eligible nodes. [[N|more than a handful of nodes it usually makes sense to use dedicated master-eligible nodes]]
+- **Do not send client traffic to dedicated masters.** They can route requests, but should not be used for it. [[N|you should not use dedicated master nodes for this purpose]]
+- **Coordinating-only nodes** can take load off a large cluster. Too many are a burden, because the master waits for every node to confirm a new {cluster-state|cluster state}. [[N|can benefit large clusters by offloading request coordination]] [[N|can increase the burden on the entire cluster]]
+- **Master-eligible nodes need a disk that persists.** Without the cluster metadata, the data on the data nodes cannot be read. [[N|the data stored on the data nodes cannot be read]]
+# dev
+- **Roles in code** are `DiscoveryNodeRole` instances. Beyond the well-known ones there are `voting_only`, `transform`, and for stateless deployments `index` and `search`. [[G|Roles are represented internally by the DiscoveryNodeRole class]] [[G|ingest, voting_only, remote_cluster_client, ml, transform, index and search]]
+- **`voting_only`** nodes vote in elections but never become master. They serve as a tiebreaker. [[G|can never be elected as master itself]] [[N|can serve as a tiebreaker in elections]]
+- **A changed role is checked at startup.** A node without the data role refuses to start when it finds shard data on its disk. [[N|will refuse to start if they find any shard data on disk at startup]]
+- **Stateless** keeps durability in an object store and treats nodes as short-lived workers. This page describes the stateful design. [[G|keeps durability in an object store, and treats nodes as ephemeral workers]]
+# scene
+rows: ["c", "co", "d1 d2 d3", "m"]
+nodes:
+  c: {t: "Client", k: actor}
+  co: {t: "Coordinating node", s: "whichever node you called"}
+  d1: {t: "Data node 1", s: "shards 0, 1", c: disk}
+  d2: {t: "Data node 2", s: "shards 1, 2", c: disk}
+  d3: {t: "Data node 3", s: "shards 2, 0", c: disk}
+  m: {t: "Elected master", s: "cluster state", c: mem}
+steps:
+- {t: "The client may call any node. That node coordinates this request. [[N|Every node can receive requests from clients]]", on: "c co", fl: "c>co"}
+- {t: "It knows which nodes hold the data and sends them the work. [[N|forwards the request to the data nodes that hold the data]]", on: "co d1 d2 d3", fl: "co>d1 co>d2 co>d3"}
+- {t: "It reduces the partial results into one answer. [[N|reduces each data node's results into a single global result set]]", on: "co c", fl: "d1>co d2>co d3>co co>c"}
+- {t: "The master took no part. It only keeps the shared picture of the cluster up to date. [[N|deciding which shards to allocate to which nodes]]", on: "m", fl: "m>d1 m>d2 m>d3"}
+
+@ transport | HTTP outside, transport inside | Cluster architecture
+sum: **Clients speak HTTP. Nodes speak their own binary protocol over long-lived TCP connections.** A few network threads serve all of it, so they must never wait. [[G|utilizing a TCP-based custom binary protocol]] [[G|Never block a transport or event-loop thread]]
+src: G=g:DistributedArchitectureGuide N=e:elasticsearch/configuration-reference/networking-settings
+rel: thread-pools, nodes-roles, tls, indexing-pressure
+par: http.port, transport.port, http.max_content_length, network.host, transport.compress
+# plain
+There are two doors. The **HTTP** door is for clients, on port 9200 by default. The **transport** door is for other nodes, on port 9300 by default. [[G|The HTTP Server is a single entry point for all external clients]] [[N|9200-9300]] [[N|9300-9400]]
+Each node keeps a set of connections open to every other node. So a request between nodes does not have to open a new connection first. [[G|a Connection (pool of Channels) is opened to every other node]]
+# ops
+- **Only listening locally.** By default a node binds to the local machine only. Set `network.host` to form a cluster across machines. [[N|binds only to localhost which means it cannot be accessed remotely]]
+- **Large requests.** The HTTP payload limit is 100 MB. The developers call that very large and almost never a good target. [[G|The default maximum payload is 100MB]] [[G|almost never a good target that the client should approach]]
+- **Idle connections.** Firewalls that silently drop idle connections break the long-lived links between nodes. [[N|It disrupts the operation of Elasticsearch if any inter-node connections are closed]]
+- **Stable networks matter.** On a bad network, Elasticsearch may become unavailable, but it should not behave incorrectly. [[G|may become unavailable unless the network is stable]]
+# dev
+- **One connection is a pool** of about 13 TCP channels, split by purpose such as bulk, ping and state. [[G|default pool is around 13 Channels]]
+- **Two connections per pair.** A node sends requests only over the connection it opened itself. [[G|This results in two Connections between any two nodes]]
+- **Event loops.** Each channel belongs to exactly one event-loop thread. A watchdog logs a warning when one task blocks it for more than 5 seconds. [[G|Every Channel has exactly one, unchanging event-loop]] [[G|if a single task runs longer than 5 seconds]]
+- **Message size.** A transport message cannot exceed 30% of the heap or 2 GB. [[G|cannot be larger than 30% of heap]]
+- **No retries here.** The layer above decides whether to try again. [[G|There are no retries on the Transport layer itself]]
+# scene
+rows: ["c", "h", "a", "b1 b2"]
+nodes:
+  c: {t: "Client", k: actor}
+  h: {t: "HTTP server of node A", s: "port 9200"}
+  a: {t: "Event-loop thread", s: "serves many connections"}
+  b1: {t: "Worker pool on A", s: "write, search, ..."}
+  b2: {t: "Node B", s: "port 9300"}
+steps:
+- {t: "A client sends a request over HTTP. [[G|single entry point for all external clients]]", on: "c h", fl: "c>h"}
+- {t: "One event-loop thread reads it, along with traffic of many other connections. [[G|Event-loop threads serve many connections each]]", on: "h a", fl: "h>a"}
+- {t: "Work that takes time or touches the disk is handed to a worker pool. [[G|Fork any blocking operation or heavy computation to another thread pool]]", on: "a b1", fl: "a>b1"}
+- {t: "Work for another node goes over an open transport connection. [[G|Node-to-node communication almost never uses HTTP transport]]", on: "a b2", fl: "a>b2"}
+
+@ thread-pools | Thread pools and queues | Cluster architecture
+sum: **Each kind of work has its own team of threads and its own waiting line.** When a line is full, new work is refused at once instead of slowing down everything. [[G|A saturated pool for one workload cannot starve another]] [[G|When the queue fills up, new tasks are rejected immediately]]
+src: G=g:DistributedArchitectureGuide T=e:elasticsearch/configuration-reference/thread-pool-settings I=d:deploy-manage/production-guidance/optimize-performance/indexing-speed R=d:troubleshoot/elasticsearch/rejected-requests P=e:elasticsearch/configuration-reference/indexing-pressure-settings
+rel: transport, indexing-pressure, life-of-an-index, life-of-a-search
+par: node.processors
+# plain
+Think of a restaurant with separate cooks for starters and main courses. A rush of starters does not take the cooks away from the main courses, but all of them share one kitchen. Elasticsearch splits its threads in the same way: search, write, merge, snapshot and more. [[G|each workload needs its own resource isolation]]
+Two shapes exist. A **fixed** pool always has the same number of threads and a line for waiting work. A **scaling** pool grows and shrinks. [[G|A FIXED pool has a static number of threads]] [[G|grows on demand between a min and a max]]
+# ops
+- **Sizes for 8 processors.** `search` gets 8 × 3 / 2 + 1 = 13 threads. `write` gets 8. [[T|int((# of allocated processors * 3) / 2) + 1, and queue_size of 1000 * size]] [[T|Thread pool type is fixed with a size of # of allocated processors, queue_size of max(10000]]
+- **Watch rejections, not only CPU.** `GET /_cat/thread_pool` shows active, queued and rejected tasks. [[R|_cat/thread_pool]]
+- **A rejected write returns 429.** Clients should wait and try again, with a randomized exponential backoff. [[I|TOO_MANY_REQUESTS (429)]] [[I|randomized exponential backoff]]
+- **Search queues grew in 9.0.** The search queue was fixed at 1,000 before and now scales with the pool size. [[T|Since 9.0 it scales with the pool size]]
+```sh
+curl "localhost:9200/_cat/thread_pool?v&h=node_name,name,active,queue,rejected&s=rejected:desc"
+```
+# dev
+- **`ThreadPool`** is the registry. Code asks for a named executor and does not create its own threads. [[G|central registry for the node's shared named executors]] [[G|does not spin up ad-hoc threads or executors]]
+- **`CLUSTER_COORDINATION`** has exactly one thread, which avoids contention on the coordinator's lock. [[G|sized to a single thread to avoid contention]]
+- **`GENERIC`** scales to between 128 and 512 threads. [[G|somewhere between 128 and 512 threads]]
+- **Context travels along.** Each task carries a `ThreadContext`, so user and trace IDs survive the hop between pools. [[G|Every thread managed by ES carries a ThreadContext]]
+- **`flush`** also does translog `fsync` work, and merges have their own `merge` pool. [[T|For flush and translog fsync operations]] [[T|For merge operations of all the shards on the node]]
+# scene
+rows: ["r", "sq wq", "st wt", "rej"]
+nodes:
+  r: {t: "Incoming tasks", k: actor}
+  sq: {t: "Search queue", k: strip, cells: ".|.|.|."}
+  wq: {t: "Write queue", k: strip, cells: ".|.|.|."}
+  st: {t: "Search threads", k: strip, cells: ".|.|."}
+  wt: {t: "Write threads", k: strip, cells: ".|."}
+  rej: {t: "HTTP 429", s: "rejected", c: dirty, hide: true}
+steps:
+- {t: "A few writes arrive. Free threads take them at once. [[T|fewer than size busy threads in the pool then the task will execute immediately]]", on: "r wt", fl: "r>wt", set: {wt: {cells: "w1*|w2*"}}}
+- {t: "More writes arrive than there are threads. They wait in the write queue. [[T|enable pending requests to be held instead of discarded]]", on: "r wq", fl: "r>wq", set: {wq: {cells: "w3|w4|w5|w6"}}}
+- {t: "Searches have their own threads and queue. They still share CPU, memory and disk with the writes, so they can get slower. [[G|cannot starve another]] [[P|This can adversely impact other operations, such as search]]", on: "st", fl: "r>st", set: {st: {cells: "s1^|s2^|."}}}
+- {t: "The write queue is full. The next write is rejected, and the client should try again later. [[G|surfacing as an EsRejectedExecutionException]] [[I|TOO_MANY_REQUESTS (429)]]", on: "r rej", show: "rej", fl: "r>rej"}
+
+@ cluster-state | The cluster state | Cluster architecture
+sum: **Every node holds the same description of the cluster in memory.** It lists nodes, indices, mappings and where each shard is. Only the elected master may change it. [[C|keeps track of a variety of information needed by every node]] [[C|only node in a cluster that can make changes to the cluster state]]
+src: C=d:deploy-manage/distributed-architecture/discovery-cluster-formation/cluster-state-overview G=g:DistributedArchitectureGuide Z=d:deploy-manage/production-guidance/optimize-performance/size-shards N=j:env/NodeEnvironment W=j:gateway/GatewayMetaState
+rel: publication, elections, mappings, shard-sizing, allocation
+par: cluster.publish.timeout, cluster.follower_lag.timeout
+# plain
+To send a request to the right place, a node must know where things are. The **cluster state** is that shared map. [[C|The location and status of every shard copy in the cluster]]
+Reading and writing documents does not normally involve the master, because every node already has the map. The master comes in when the map must change, for example when you create an index or when a node leaves. [[C|do not normally interact with the elected master node]] [[C|reassigning shards when nodes join or leave the cluster]]
+# ops
+- **Keep it small.** Each index and field adds to it, and every node holds a copy. Many indices and very large mappings make it big, and updating it is expensive. [[Z|Each node in the cluster has a copy of the cluster state]] [[Z|The cluster state includes information about the field mappings]] [[G|The index documents (one document per index, keyed by index_uuid) store all the IndexMetadata]] [[Z|Every mapped field also carries some overhead]] [[G|ClusterState updates are expensive]]
+- **Slow master disks slow the whole cluster.** The speed of updates depends on the storage of master-eligible nodes and on the network. [[C|a function of the speed of the storage on each master-eligible node]]
+- **Look at it** with `GET /_cluster/state`, for debugging only. [[C|for debugging or diagnostic purposes]]
+- **Slow nodes get removed.** A node that has not applied an update after 30 plus 90 seconds is considered failed. [[C|cluster.publish.timeout setting, which defaults to 30s]] [[C|cluster.follower_lag.timeout, which defaults to 90s]]
+# dev
+- **Immutable.** Each update creates a new `ClusterState` instance. No locks are needed to read it. [[G|every update produces a new instance of the ClusterState class]]
+- **Only the metadata is saved.** The rest, such as the routing table, is rebuilt after a full restart. [[G|only the Metadata portion of the ClusterState is persisted to disk]]
+- **Saved in Lucene.** `PersistedClusterStateService` keeps it in a small Lucene index in the `_state` directory of each master-eligible node and data node, with one document per index and per distinct mapping. [[G|storing the cluster metadata in a simple Lucene index]] [[W|DiscoveryNode.isMasterNode(settings)]] [[W|DiscoveryNode.canContainData(settings)]] [[G|one document per index, keyed by index_uuid]] [[G|one document per mapping, keyed by mapping_hash]]
+- **One batch at a time.** The master computes one batch of updates, publishes it, and then starts the next. [[C|processes one batch of cluster state updates at a time]]
+- **Applying it** happens on one dedicated thread per node. Appliers run before the new state is visible, listeners after. [[G|runs on a single dedicated thread]] [[G|listeners run after the state is visible]]
+# scene
+rows: ["m", "st", "a b c"]
+nodes:
+  m: {t: "Elected master", k: actor}
+  st: {t: "Cluster state, version 41", k: strip, cells: "nodes|settings|index A|routing"}
+  a: {t: "Node 1", s: "version 41", c: mem}
+  b: {t: "Node 2", s: "version 41", c: mem}
+  c: {t: "Node 3", s: "version 41", c: mem}
+steps:
+- {t: "All nodes hold the same version. [[C|ensures that every node in the cluster has a copy of the same cluster state]]", on: "st a b c"}
+- {t: "Someone creates index B. The master computes a new state. The old one is not changed. [[G|every update produces a new instance]]", on: "m st", fl: "m>st", set: {st: {t: "Cluster state, version 42", cells: "nodes|settings|index A|index B*|routing*"}}}
+- {t: "Only the difference goes to the nodes. [[C|typically published as diffs to the previous cluster state]]", on: "a b c", fl: "st>a st>b st>c", set: {a: {s: "version 42"}, b: {s: "version 42"}, c: {s: "version 42"}}}
+
+@ startup | Starting a node: bootstrap checks | Cluster architecture
+sum: **When a node could join a real cluster, Elasticsearch turns warnings into hard errors.** It checks the settings of the machine first and refuses to start if they are unsafe. [[B|will cause Elasticsearch to refuse to start]]
+src: B=d:deploy-manage/deploy/self-managed/bootstrap-checks S=d:deploy-manage/distributed-architecture/discovery-cluster-formation/modules-discovery-bootstrap-cluster G=g:DistributedArchitectureGuide N=j:env/NodeEnvironment Y=d:deploy-manage/deploy/self-managed/tutorial-self-managed-install
+rel: os-limits, heap, elections, cluster-state
+par: bootstrap.memory_lock, cluster.initial_master_nodes, discovery.seed_hosts, discovery.type
+# plain
+On your laptop, other nodes cannot reach a new Elasticsearch. That is **development mode**, and problems are only logged. The HTTP port can still be open to your network, protected by a password and TLS. As soon as it can form a cluster with other machines, it is in **production mode**. The setting `discovery.type: single-node` is the exception. [[B|any bootstrap checks that fail appear as warnings]] [[Y|preventing other nodes from joining the cluster, while the HTTP interface listens on all network interfaces]] [[Y|Authentication and authorization, including the built-in elastic superuser account]] [[Y|TLS certificates and keys for the transport and HTTP layers]] [[B|development mode if it can not form a cluster with another machine]] [[B|we provide the discovery type single-node]]
+A brand-new cluster also needs a list of the first voters. The list must be the same everywhere, because different lists can create two clusters. [[S|requires the initial set of master-eligible nodes to be explicitly defined]] [[S|you may bootstrap multiple clusters]]
+# ops
+- **The usual suspects:** file descriptors, memory maps, number of threads (at least 4,096), unlimited file size and address space, and equal minimum and maximum heap. [[B|at least 4096 threads]] [[B|write files of unlimited size]] [[B|initial heap size equal to the maximum heap size]]
+- **One node in production** can escape these checks. Force them with the system property `es.enforce.bootstrap.checks`. [[B|es.enforce.bootstrap.checks to true]]
+- **Remove `cluster.initial_master_nodes` afterwards.** Leaving it in place risks a second cluster next to your first one after a later mistake. [[S|remove the cluster.initial_master_nodes setting from each node’s configuration]] [[S|bootstrapping a new cluster alongside your existing cluster]]
+- **Clusters cannot be merged** once they exist separately. [[S|will not merge separate clusters together after they have formed]]
+# dev
+- **Order.** The node takes `node.lock` on its data path, reads the saved metadata from the `_state` Lucene index and picks the state with the highest accepted term. [[N|NODE_LOCK_FILENAME = "node.lock"]] [[G|selects the persisted state with the highest accepted term]]
+- **Then discovery** finds other master-eligible nodes from the last known state and the seed hosts. [[G|nodes from the last accepted cluster state and a set of resolved seed addresses]]
+- **The data path layout** since 8.0 is `indices/{index.uuid}/{shard.id}` directly below the data path. The older `nodes/0` folder is gone. [[N|${data.paths}/indices/{index.uuid}/{shard.id}]] [[N|7.x]]
+# scene
+rows: ["n", "chk", "disc", "cl"]
+nodes:
+  n: {t: "Node process starts", k: actor}
+  chk: {t: "Bootstrap checks", k: strip, cells: "heap|files|maps|threads"}
+  disc: {t: "Discovery", s: "looks for other nodes"}
+  cl: {t: "Cluster", s: "not joined", c: ghost}
+steps:
+- {t: "The node binds to a real network address. It is now in production mode. [[B|can join a cluster via non-loopback addresses]]", on: "n"}
+- {t: "One check fails: too few memory maps. The check asks for at least 262,144, and the documentation recommends 1,048,576. The node stops here. [[B|at least 262,144 memory-mapped areas]] [[B|The recommended value is 1048576]] [[B|refuse to start]]", on: "chk", set: {chk: {cells: "heap+|files+|maps*|threads"}}}
+- {t: "After the limit is raised, all checks pass. [[B|you must configure vm.max_map_count via sysctl]]", on: "chk disc", fl: "chk>disc", set: {chk: {cells: "heap+|files+|maps+|threads+"}}}
+- {t: "The node finds the others and joins them. [[G|will update its local term and try to join the master]]", on: "disc cl", fl: "disc>cl", set: {cl: {s: "joined", c: disk}}}
+
+@ mappings | Mappings: the schema | Cluster architecture
+sum: **A mapping decides, for each field, which data structures Lucene builds.** Elasticsearch can guess it, but most choices cannot be changed later. [[M|defining how a document and the fields it contains are stored and indexed]] [[M|can’t change mappings for fields that are already mapped]]
+src: M=d:manage-data/data-store/mapping X=d:manage-data/data-store/mapping/explicit-mapping L=e:elasticsearch/index-settings/mapping-limit D=d:deploy-manage/production-guidance/optimize-performance/disk-usage Y=d:manage-data/data-store/mapping/dynamic-field-mapping Z=d:deploy-manage/production-guidance/optimize-performance/size-shards
+rel: analysis, inverted-index, doc-values, points, cluster-state
+par: index.mapping.total_fields.limit, index.mapping.depth.limit, index.mapping.total_fields.ignore_dynamic_beyond_limit
+# plain
+The same text can be stored for reading, for full-text search, or for exact comparison. The **mapping** says which. A `text` field is split into words. A `keyword` field is kept as one value. [[M|index a string field as both a text field for full-text search and as a keyword field for sorting or aggregating your data]]
+If you send a field that is not in the mapping, Elasticsearch adds it and picks a type. That is handy at the start and costly later. [[M|automatically detects the data types of fields]] [[M|might yield suboptimal results]]
+# ops
+- **Define mappings yourself in production.** [[M|This is recommended for production use cases]]
+- **By default a string is indexed twice,** as `text` and as `keyword`. If you need only one, say so and save disk space. [[D|text and keyword]]
+- **Changing a type means reindexing.** Create a new index and copy the data. [[X|create a new index with the correct mapping and reindex your data into that index]]
+- **Limit the number of fields.** The default maximum is 1,000 per index. Too many fields can cause out of memory errors. [[L|default value is 1000]] [[M|mapping explosion, which can cause out of memory errors]]
+# dev
+- **Mappings live in the cluster state.** So each new field is an update that the master publishes to all nodes. See {cluster-state}. [[Z|The cluster state includes information about the field mappings]] [[M|Each new field is added to the index mapping]]
+- **Runtime fields** are computed at search time. The index gets smaller and searches get slower. [[M|Your index will be smaller, but with slower search performance]]
+- **Beyond the limit.** With `index.mapping.total_fields.ignore_dynamic_beyond_limit`, extra dynamic fields are ignored instead of failing the document. [[L|When set to true, the index request will not fail]]
+# scene
+rows: ["doc", "mp", "inv kw pt src"]
+nodes:
+  doc: {t: "Document", k: strip, cells: "title|status|age"}
+  mp: {t: "Mapping", k: strip, cells: "title: text|status: keyword|age: integer"}
+  inv: {t: "Inverted index", c: disk}
+  kw: {t: "Doc values", c: disk}
+  pt: {t: "BKD tree", c: disk}
+  src: {t: "_source", c: disk}
+steps:
+- {t: "A document comes in. The mapping tells what to do with each field. [[M|contains a list of fields that are pertinent to the document]]", on: "doc mp", fl: "doc>mp"}
+- {t: "The title is a text field. It is split into words for full-text search. [[M|which string fields should be treated as full-text fields]]", on: "mp inv", fl: "mp>inv", set: {mp: {cells: "title: text^|status: keyword|age: integer"}}}
+- {t: "The status is a keyword. It can be found exactly, sorted and counted. [[M|as a keyword field for sorting or aggregating your data]]", on: "mp inv kw", fl: "mp>inv mp>kw", set: {mp: {cells: "title: text|status: keyword^|age: integer"}}}
+- {t: "The age is a number and gets structures for ranges and sorting. [[X|Creates age, an integer field]]", on: "mp pt kw", fl: "mp>pt mp>kw", set: {mp: {cells: "title: text|status: keyword|age: integer^"}}}

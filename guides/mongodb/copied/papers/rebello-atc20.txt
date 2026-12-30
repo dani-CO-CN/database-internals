@@ -1,0 +1,13 @@
+Can Applications Recover from fsync Failures?
+
+All the file systems mark the page clean even after fsync fails (Q4).
+
+the page contains the latest write while Btrfs reverts the in-memory state
+
+While ext4 and Btrfs remount in read-only mode, XFS shuts down the file system (Q9).
+
+We use an Ubuntu OS with Linux kernel version 5.2.11.
+
+XFS remains available for reads and writes after data-block faults.
+
+ext4 aborts the journal transaction and remounts the file system in read-only mode.

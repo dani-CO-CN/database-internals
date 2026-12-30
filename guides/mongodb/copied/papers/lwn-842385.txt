@@ -1,0 +1,5 @@
+Fast commits for ext4
+
+This creates a lot of I/O traffic that is unneeded to satisfy any given fsync() or fdatasync() call.
+
+JBD2 operates on blocks, so when it commits a transaction, this transaction includes all changed blocks.

@@ -1,0 +1,319 @@
+@ fs-path | From WiredTiger to the file system | File system
+sum: **WiredTiger writes ordinary files, and the operating system decides when they reach the disk.** [[T1|if ((nw = pwrite(pfh->fd, addr, chunk, offset)) < 0)]] [[X1|will start writing out dirty data]] A sync call makes the writer wait until they have. [[X2|The call blocks until the device reports]]
+src: T1=t:src/os_posix/os_fs.c X1=x:linux/Documentation/admin-guide/sysctl/vm.rst X2=x:man-pages/man2/fsync.2 W1=w:arch-fs-os T2=t:src/include/wiredtiger.h.in X3=x:linux/Documentation/admin-guide/ext4.rst M1=m:includes/extracts-wired-tiger T3=t:dist/api_data.py W2=w:tune-file-alloc W3=w:arch-logging W4=w:custom-file-systems T4=t:src/os_posix/os_fallocate.c W5=w:arch-block W6=w:arch-checkpoint
+rel: fsync, xfs-ext4, ext4, xfs, fs-cache, files
+par: wiredTigerFileHandleCloseIdleTime
+# plain
+For its files, WiredTiger does not talk to the disk itself, but asks the file system to create, delete, read, write and sync files. [[W1|handles system calls on the file system namespace]] [[W1|function pointers that represent I/O operations for a file]] [[T2|Make outstanding file writes durable and do not return until writes]] The file system decides where on the disk the bytes go. ext4, for example, picks the place just before it writes them out. [[X3|Defer block allocation until just before ext4 writes out]]
+A write first lands in the memory of the operating system. [[X3|copied from userspace to the page cache, either via the write(2) system call]] The kernel writes it to the disk later, in the background. [[X1|will start writing out dirty data]] [[X1|will be written out next time a flusher thread wakes up]]
+If too much unwritten data piles up, the kernel makes the writing program do that work itself. [[X1|a process which is generating disk writes will itself start writing out]]
+# ops
+- **Reads have three possible sources.** The WiredTiger cache, the file system cache, [[M1|utilizes both the WiredTiger internal cache and the filesystem cache]] or the disk. [[M1|used by the operating system to reduce disk I/O]] See {fs-cache}. [[-]]
+- **There is no setting for direct I/O.** The old `direct_io` option [[T3|Config('direct_io', '']] is no longer supported. [[T3|L1414:this option is no longer supported, retained]]
+- **A data file grows one block at a time** unless `file_extend` is set. [[T3|instead of a block at a time as each new block is written]] [[T3|file size extension configuration. If set, extend files of the given type in allocations]] Growing in chunks is faster on some file systems, [[W2|faster on some filesystems to grow a file in chunks]] but on some systems it needs a lock. [[W2|require locking across the system call]]
+- **Journal files are made in advance,** so that a writer does not have to wait for a new file to be created. [[W3|do not incur the penalties of file creation]]
+# dev
+- **Two interfaces.** `WT_FILE_SYSTEM` covers names: [[W1|handles system calls on the file system namespace]] open, [[T2|int (*fs_open_file)(WT_FILE_SYSTEM *file_system]] rename, [[T2|Rename a named file system object]] remove. [[T2|Remove a named file system object]] `WT_FILE_HANDLE` covers one open file: [[W1|function pointers that represent I/O operations for a file]] read, [[T2|Read from a file, based on the POSIX 1003.1 standard pread]] write, [[T2|Write to a file, based on the POSIX 1003.1 standard pwrite]] sync, [[T2|int (*fh_sync)(WT_FILE_HANDLE *file_handle]] truncate. [[T2|desired file size after truncate]] An application can supply its own versions. [[W4|can provide a custom file system implementation]]
+- **One handle per file.** A hash table makes sure of that. [[W1|maintain an single file handle for each opened file]]
+- **System calls on POSIX systems.** By default, reads use `pread` [[T1|pread(pfh->fd, addr, chunk, offset)]] and writes use `pwrite`. [[T1|if ((nw = pwrite(pfh->fd, addr, chunk, offset)) < 0)]]
+- **Memory mapping.** By default it is used only for files opened read-only. [[T3|Config('mmap', 'true']] [[T3|Use memory mapping when accessing files in a read-only mode]] `mmap_all`, which covers all data files, is off. [[T3|'mmap_all', 'false']] [[T3|Use memory mapping to read and write all data files.]]
+- **Growing a file.** WiredTiger tries `fallocate` first, to avoid a lock on Linux. [[T4|Check for fallocate (and the system call version]] Next it tries `posix_fallocate`, [[T4|if (__posix_posix_fallocate(file_handle, wt_session, offset) == 0)]] and `ftruncate` comes last. [[T4|Use the POSIX ftruncate call if there's nothing else]] The comment warns that `posix_fallocate` has corrupted data on some Linux systems. [[T4|posix_fallocate has corrupted existing file data]]
+- **Access times.** Data files are opened with `O_NOATIME` where the system has it. [[T1|#ifdef O_NOATIME]] [[T1|f ¦= O_NOATIME;]] That avoids metadata updates when files are only read. [[T1|Avoid updating metadata for read-only workloads]]
+# scene
+rows: ["wt", "os", "disk", "st"]
+nodes:
+  wt: {t: "WiredTiger cache", k: strip, cells: "A|B*|.|."}
+  os: {t: "File system cache (operating system)", k: strip, cells: "a+|b+|g+|."}
+  disk: {t: "Data file on disk", k: strip, c: disk, cells: "a+|b+|g+|h+"}
+  st: {t: "If the power fails now", s: "the change to B is not in the data file", c: ghost}
+steps:
+- {t: "The query needs page G. [[-]] The file system has it in memory, so no disk read is needed. [[M1|used by the operating system to reduce disk I/O]]", on: "os wt", fl: "os>wt", set: {wt: {cells: "A|B*|G^|."}}}
+- {t: "Page B was changed. [[-]] Eviction writes it to a new place in the file, [[W5|written to new locations in the file]] but does not ask for a sync. [[W5|does not instruct the block manager to sync]]", on: "wt os", fl: "wt>os", set: {wt: {cells: "A|.|G|."}, os: {cells: "a+|b+|g+|b2*"}}}
+- {t: "The block is now only in the memory of the operating system. [[W5|doesn't guarantee that calling bm->write will result in the data being flushed]] The kernel writes it in the background, at a time that WiredTiger does not choose. [[X1|will start writing out dirty data]] [[X1|will be written out next time a flusher thread wakes up]]", on: "os st", set: {st: {s: "the new block B may be missing"}}}
+- {t: "The next checkpoint asks for a sync [[W5|call the file system dependent flush function]] and waits. [[W6|WiredTiger will wait until that process has completed]] After that the block is on the disk. [[X2|The call blocks until the device reports]]", on: "os disk", fl: "os>disk", set: {os: {cells: "a+|b+|g+|b2+"}, disk: {cells: "a+|b~|g+|h+|b2+"}, st: {s: "the new block B is safe", c: disk}}}
+
+@ fsync | When is a write really safe? | File system
+sum: **A write is safe after a sync, not after a write call.** [[X1|so that all changed information can be retrieved even if the system crashes]] [[W1|but likely not across system failure]] WiredTiger syncs {journal} regularly and on request, [[R1|specifically flush only journaled writes to disk]] and the data files at each {checkpoints|checkpoint}. [[W2|All the btrees checkpointed and the history are flushed to disk]]
+src: X1=x:man-pages/man2/fsync.2 W1=w:tune-durability R1=r:storage W2=w:arch-checkpoint M1=m:includes/extracts-wired-tiger M2=m:reference/write-concern T1=t:dist/stat_data.py T2=t:src/log/log.c T3=t:src/checkpoint/checkpoint_txn.c T4=t:src/os_posix/os_fs.c R2=r:storage/wiredtiger/wiredtiger_error_util.cpp X2=x:linux/Documentation/admin-guide/ext4.rst T5=t:src/os_win/os_fs.c T6=t:src/meta/meta_turtle.c T7=t:src/include/os_fstream_inline.h X3=x:man-pages/man2/rename.2
+rel: fs-path, journal, checkpoints, checkpoint-info, xfs-ext4, write-concern
+par: journalCommitInterval, syncdelay?
+# plain
+Think of a letter. [[-]] A write call puts it in the letter box. [[-]] A sync waits until it has been delivered. [[-]] `fsync` returns only when the disk says that it has the data. [[X1|The call blocks until the device reports that the transfer has completed]]
+A safe write has to wait for this, so stricter durability costs performance. [[W1|The durability guarantees can be stricter but this will impact performance]] MongoDB syncs the journal, which is cheaper than syncing all the data. [[R1|cheaper than syncing all data writes]] Writers that commit at the same time share one sync. [[W1|groups the flush operations for threads that commit concurrently]]
+# ops
+- **Your application waits for the sync** when it asks for `j: true`, [[M1|WiredTiger forces a sync on commit]] because the server answers only after the write is in the journal on disk. [[M2|requests acknowledgment from MongoDB that the write operation has been written]]
+- **Two numbers show the sync time.** One is the total time of journal syncs. [[T1|'log sync time duration (usecs)']] [[T2|WT_STAT_CONN_INCRV(session, log_sync_duration, fsync_duration_usecs);]] The other is the sync time of the last checkpoint. [[T1|fsync duration after allocating the transaction ID (usecs)]] [[T3|WT_STAT_CONN_SET(session, checkpoint_fsync_post_duration,]]
+- **A failed sync stops the server.** [[T4|not retried on failure, and failure halts the system]] [[R2|fassert(28559, retCode != WT_PANIC]] WiredTiger does not try again, [[T4|we don't retry fsync-style calls and panic if a flush operation fails]] because the kernel may have thrown the data away and marked it as clean. [[T4|discarding the data in the affected pages and marking them as being clean]]
+- **Write barriers in ext4** make volatile disk caches safe to use. [[X2|making volatile disk write caches safe to use]] The kernel documentation calls turning them off safe only for disks that are battery-backed. [[X2|battery-backed in one way or another]]
+```js
+const w = db.serverStatus().wiredTiger
+w.log["log sync time duration (usecs)"] / w.log["log sync operations"]
+w.checkpoint["fsync duration after allocating the transaction ID (usecs)"]
+```
+# dev
+- **`fdatasync` where it exists,** [[T4|WT_SYSCALL(fdatasync(fd), ret)]] [[T4|#if defined(HAVE_FDATASYNC) && !defined(BSD)]] otherwise `fsync`. [[T4|WT_SYSCALL(fsync(fd), ret);]] `fdatasync` skips metadata such as access times, [[X1|do not require flushing because they are not necessary]] but not a change of the file size. [[X1|would require a metadata flush]]
+- **Names need a sync too.** On Linux, after it creates, renames or removes a file that must survive a crash, WiredTiger also syncs the directory. [[T4|Flush a directory to ensure file creation, remove or rename is durable]] [[T4|some filesystems require a directory sync to be confident the file will appear]] A sync of the file alone may not cover its name. [[X1|does not necessarily ensure that the entry in the directory]]
+- **macOS.** `fsync` there does not force the drive to empty its own cache, [[T4|the drive itself may not physically write the data]] so WiredTiger tries `F_FULLFSYNC` first. [[T4|The F_FULLFSYNC fcntl asks the drive to flush all buffered data to permanent storage]] [[T4|If the first F_FULLFSYNC fails, assume the file system doesn't support it]]
+- **Windows.** It calls `FlushFileBuffers`. [[T5|if (FlushFileBuffers(win_fh->filehandle) == FALSE)]] A directory cannot be synced there. [[T5|to flush a directory on Windows]] A rename is not guaranteed to be atomic. [[T6|Renames on Windows aren't guaranteed to be atomic]] So if only the new turtle file is found at the next start, WiredTiger renames it into place. [[T6|file and no turtle file, rename the set file into place]]
+- **The checkpoint sync** is a step of its own, after the trees have been written. [[T3|Visit all handles after the checkpoint writes are complete and before syncing]] The checkpoint waits until it is done. [[W2|All the btrees checkpointed and the history are flushed to disk]]
+# scene
+rows: ["set turtle", "dir", "st"]
+nodes:
+  set: {t: "WiredTiger.turtle.set", s: "", c: ghost}
+  turtle: {t: "WiredTiger.turtle", s: "points to checkpoint 7", c: disk}
+  dir: {t: "Directory entry on disk", s: "turtle = old file", c: disk}
+  st: {t: "After a power failure you get", s: "checkpoint 7", k: actor}
+steps:
+- {t: "Checkpoint 8 has been written. [[-]] The turtle file must now point to it. [[W2|the location of the most recent checkpoint is written to the turtle file]]", on: "turtle"}
+- {t: "WiredTiger writes a second file with the new content. [[T6|first creating the]] The old one stays untouched. [[T6|Create the turtle setup file: we currently re-write it from scratch every time]]", on: "set", set: {set: {s: "points to checkpoint 8", c: dirty}}}
+- {t: "The second file is synced. [[T7|Flush to disk and close the handle]] [[T7|WT_TRET(__wt_fsync(session, fstr->fh, true));]] Its content is now safe. [[X1|so that all changed information can be retrieved even if the system crashes]]", on: "set", set: {set: {c: disk}}}
+- {t: "It is renamed over the old one. [[T7|return (__wt_fs_rename(session, from, to, true));]] On Linux, the name always leads to a file, the old one or the new one. [[X3|atomically replaced|it will be atomically replaced]] After a crash it can still be either. [[X1|does not necessarily ensure that the entry in the directory]]", on: "set turtle", fl: "set>turtle", set: {set: {s: "", c: ghost}, turtle: {s: "points to checkpoint 8", c: dirty}, st: {s: "checkpoint 7 or 8"}}}
+- {t: "The directory is synced as well. [[T4|Flush the backing directory to guarantee the rename]] Only now is the new name safe. [[X1|For that an explicit fsync() on a file descriptor for the directory]] [[X1|does not necessarily ensure that the entry in the directory]]", on: "dir turtle", fl: "turtle>dir", set: {dir: {s: "turtle = new file"}, turtle: {c: disk}, st: {s: "checkpoint 8"}}}
+
+@ xfs-ext4 | Why ext4 can stall MongoDB | File system
+sum: **On ext4, MongoDB can stop answering while a checkpoint is synced to disk.** [[J1|throughput falls to exactly 0 for the duration of the fdatasync]] MongoDB accepts ext4 in production, [[M1|use either the XFS or EXT4 filesystem]] but strongly recommends XFS to avoid performance problems. [[M1|performance issues that may occur when using EXT4 with WiredTiger]]
+src: J1=j:SERVER-18314 J2=j:SERVER-22606 J3=j:SERVER-18629 J4=j:SERVER-18674 J5=j:DOCS-5506 M1=m:administration/production-notes M2=m:core/wiredtiger M3=m:includes/extracts-wired-tiger F1=x:linux/fs/ext4/fsync.c F2=x:linux/fs/ext4/file.c F3=x:linux/fs/inode.c F4=x:linux/fs/ext4/inode.c T1=x:linux/fs/jbd2/transaction.c T2=x:linux/fs/jbd2/commit.c X1=x:linux/fs/xfs/xfs_file.c D1=x:linux/Documentation/admin-guide/ext4.rst D2=x:linux/Documentation/filesystems/xfs/xfs-delayed-logging-design.rst D3=x:linux/Documentation/filesystems/ext4/journal.rst M4=m:tutorial/resync-replica-set-member P1=p:park-atc17 P2=p:matsunobu P3=p:lwn-842385 W1=w:arch-eviction W2=w:arch-checkpoint W3=w:arch-block W4=w:arch-cache R1=r:storage/wiredtiger/wiredtiger_init.cpp T3=t:dist/stat_data.py K1=t:src/checkpoint/checkpoint_txn.c
+rel: ext4, xfs, fsync, checkpoints, eviction, fs-path
+par: syncdelay
+# plain
+**What was measured.** In May 2015 somebody reported a stall in the MongoDB issue tracker, seen with version 3.0.2. [[J1|Created May 04 2015, affects version 3.0.2]] [[J1|Stall during fdatasync phase of checkpoints]] The test had 30 million documents of about 1 kB, half reads and half updates, [[J1|YCSB 30M documents]] [[J1|50/50 read/update workload]] a 40 GB cache [[J1|40 GB cache, 128 GB memory]] and a slow SSD that managed 80 to 100 MB per second. [[J1|slow SSD disk]] Each checkpoint made two sync calls, [[J1|two calls to fdatasync are made]] and during both of them throughput fell to exactly zero. [[J1|throughput falls to exactly 0 for the duration of the fdatasync]] The journal of MongoDB was turned off to keep the test simple. [[J1|no journal (to simplify the situation)]]
+**Why a sync of one file can hold up everyone.** Think of a shared delivery van. [[-]] You only want your own parcel to leave now, but the van must first be loaded with what everyone else has put on the ramp. [[-]] ext4 collects the changes of many files in one shared package, called a transaction. [[P1|Because a compound transaction includes irrelevant data and metadata]] A sync sends off the package and waits for it. [[F1|What we do is just kick off a commit and wait on it]] So the sync of one file can include work for other files, [[P1|Because a compound transaction includes irrelevant data and metadata]] and take unexpectedly long. [[P1|latency of an fsync call can be unexpectedly long]]
+**Why your requests wait although they did not ask for a sync.** In the test the cache was full, and 80% of it was changed data that had not been written yet. [[J1|cache is at 100% utilization, 80% dirty]] When the cache is that dirty, the threads that serve your requests must help to write pages out before they go on. [[W1|threads will be throttled if the percentage of dirty data]] If their writes get stuck behind the sync, the requests are stuck as well. [[P2|write() waits for journal block allocation]] [[J1|throughput falls to exactly 0 for the duration of the fdatasync]]
+**How sure is this?** The stop itself was measured. [[J1|throughput falls to exactly 0 for the duration of the fdatasync]] The ticket does not explain what ext4 did inside. [[-]] That part is put together here from the code of the Linux kernel, two articles and a research paper. [[-]]
+# ops
+- **What it looks like.** Short, complete stops that return with the checkpoint. [[J1|throughput falls to exactly 0 for the duration of the fdatasync]] By default there is one about every minute. [[M3|at intervals of 60 seconds]] In many of the cases a counter for eviction went up as well. [[J1|In many, but not all, such cases]] Today it is called `eviction server unable to reach eviction goal`. [[T3|eviction server unable to reach eviction goal]]
+- **When it is likely.** The test had a slow disk, [[J1|slow SSD disk]] many updates [[J1|50/50 read/update workload]] and a cache that was full of changed data. [[J1|cache is at 100% utilization, 80% dirty]] A similar run with a cache of 64 GB did not show the stall. [[J1|Similar test with a larger cache]] So ext4 does not always stall, but it leaves you less room when the disk is busy. [[J1|Similar test with a larger cache]]
+- **What MongoDB did about it.** The manual got its advice for XFS because of problems that MongoDB had traced to ext4. [[J5|performance issues that we have traced to using EXT4 with WiredTiger]] A second ticket calls the combination "known-bad" [[J2|This is a known-bad configuration]] and asked for the warning that `mongod` logs at start-up. [[J2|Startup warning if ext4 is used with WiredTiger]] [[R1|Using the XFS filesystem is strongly recommended with the]]
+- **The warning has a limit.** It looks for the number that marks ext4, [[R1|fs_stats.f_type == EXT4_SUPER_MAGIC]] which ext2 and ext3 share. [[R1|the magic number for ext4 is the same as ext2 and ext3]] Any other file system gets no warning, so silence does not prove that you are on XFS. [[R1|fs_stats.f_type == EXT4_SUPER_MAGIC]]
+- **New servers.** Format the data volume with XFS. [[M1|XFS is strongly recommended for data bearing nodes]]
+- **Servers that run on ext4 today.** Check first whether you have the problem: compare your slow moments with the sync time of the checkpoints. [[T3|fsync duration after allocating the transaction ID (usecs)]] If they match, give one replica set member at a time an empty XFS volume and let it copy the data again. [[M4|The member then restores its data from another member]] See {initial-sync}. [[-]]
+```sh
+findmnt -T /var/lib/mongodb -o FSTYPE,OPTIONS
+```
+```js
+const s = db.serverStatus().wiredTiger
+s.checkpoint["fsync duration after allocating the transaction ID (usecs)"] / 1e6
+s.cache["eviction server unable to reach eviction goal"]
+100 * s.cache["tracked dirty bytes in the cache"] / s.cache["maximum bytes configured"]
+```
+# dev
+- **Step 1, the data of the file.** `ext4_sync_file` first writes all changed pages of the file and waits for them. [[F1|ret = file_write_and_wait_range(file, start, end);]] A checkpoint has just produced many of them. [[W2|all the dirty pages are reconciled]] XFS does the same, [[X1|error = file_write_and_wait_range(file, start, end);]] so this part of the wait depends on your disk and not on the file system. [[-]]
+- **Step 2, the shared journal.** ext4 starts a commit and waits for it. [[F1|What we do is just kick off a commit and wait on it]] A commit covers all blocks that changed, [[P3|this transaction includes all changed blocks]] not only those of your file. [[P1|Because a compound transaction includes irrelevant data and metadata]] In the default mode, data that belongs to the transaction must be on disk before the commit record. [[D1|All data are forced directly out to the main file system prior to its]] The journal thread waits for that data. [[P1|must wait for the completion of the data block write operations]]
+- **Step 3, other writers run into the commit.** A normal write can change the time stamp of the file. [[F3|special file privileges are removed and time settings are updated]] ext4 needs a place in a transaction for that. [[F4|handle = ext4_journal_start(inode, EXT4_HT_INODE, 2);]] If the current transaction is locked for a commit, the writer must wait. [[T1|If the current transaction is locked down for commit, wait]] In kernel 6.12 this lock ends before the data blocks are written, so on its own it should be short. [[T1|Wait until running transaction passes to T_FLUSH state and new transaction]] [[T2|Now start flushing things to disk, in the order they appear]] The writer must also wait if the commit is just writing out the metadata block that it wants to change. [[T1|then we cannot modify the buffer contents at all right now]]
+- **Step 4, the waiting writer blocks the file.** ext4 holds a lock on the file during a write. [[F2|inode_lock(inode);]] While that write waits, other writes to the same file wait too. [[P2|It blocks all writes and disk reads to/from the same file]]
+- **Step 5, the cache cannot drain.** A changed page has to be written before it can leave the cache. [[W4|To remove a dirty page, WiredTiger must first]] Above the trigger for dirty data, application threads are throttled. [[W1|threads will be throttled if the percentage of dirty data]] A stuck write then becomes a stuck request. [[-]] Which of these waits was the longest in the test of 2015 is not known. [[-]]
+- **Why XFS copes better.** An XFS sync flushes the log up to the last change of that file. [[X1|we just have to flush the log up to the latest LSN that touched the inode]] Other changes in the same batch go along, so this is shared work too. [[D2|we need to write the entire CIL in a single log transaction]] But transactions do not wait for the disk by default. [[D2|all high level transactions are asynchronous by default]] XFS also locks the file during a normal write, so writers of one file can hold each other up there too. [[X1|iolock = XFS_IOLOCK_EXCL;]] One article names XFS as the easy way out of the stalls. [[P2|Easier workaround is using xfs]] See {xfs|the topic on XFS}. [[-]]
+- **A related ticket shows one sync blocking another.** In MongoDB 3.0.3, WiredTiger synced the wrong directory for its journal. [[J3|WiredTiger journal system syncs wrong directory]] Those extra calls could get stuck behind a long sync of a data file. [[J3|can get stuck behind a lengthy call to fdatasync on a .wt file]] This was fixed in 3.0.4. [[J3|fix versions 3.0.4 and 3.1.4]]
+- **Not every checkpoint stall is ext4's fault.** Another slowdown in 3.1.3 [[J4|appears to be a regression in 3.1.3]] gave the same result on XFS. [[J4|same result with xfs and ext4]]
+- **Has ext4 improved?** The kernel has gained "fast commits", which can cut the time of a commit significantly. [[D3|help reduce commit latency significantly]] They must be switched on when the file system is created. [[D3|This feature needs to be enabled at mkfs time]] The tests above are old, and no newer public comparison by MongoDB was found for this page. [[-]] The recommendation in the manual still stands. [[M1|XFS is strongly recommended for data bearing nodes]]
+# scene
+rows: ["app cache", "ck", "txn", "disk"]
+nodes:
+  app: {t: "Your requests", s: "answered quickly", k: actor}
+  cache: {t: "Changed data in the WiredTiger cache", k: gauge, v: 60, max: 100, m: {}}
+  ck: {t: "Checkpoint", s: "not running", c: ghost}
+  txn: {t: "Memory of the operating system", k: strip, c: mem, cells: ".|.|."}
+  disk: {t: "Disk", k: strip, c: disk, cells: "A+|B+|.|."}
+steps:
+- {t: "Many updates arrive, and the cache fills up with changed pages. [[J1|cache is at 100% utilization, 80% dirty]] Requests are still fast, because a change is first made in memory. [[W4|Updates modify data in the cache and are flushed to storage asynchronously]]", on: "app cache", fl: "app>cache", set: {cache: {v: 80}}}
+- {t: "The checkpoint writes the changed pages of files A and B. [[W2|all the dirty pages are reconciled]] The bytes land in the memory of the operating system, not on the disk yet. [[W3|doesn't guarantee that calling bm->write will result in the data being flushed]]", on: "ck txn", fl: "ck>txn", set: {ck: {s: "writing", c: mem}, txn: {cells: "A data*|B data*|changes to A and B*"}}}
+- {t: "Now it syncs file A. ext4 starts a commit and waits for it. [[F1|What we do is just kick off a commit and wait on it]] The commit takes along changes to other files that are in the same transaction. [[P1|Because a compound transaction includes irrelevant data and metadata]]", on: "ck txn disk", fl: "ck>txn txn>disk", set: {ck: {s: "fdatasync on A, waiting", c: dirty}, txn: {cells: "A data^|B data*|changes to A and B^"}}}
+- {t: "Meanwhile the dirty limit is passed, so the threads of your requests must write pages themselves. [[W1|threads will be throttled if the percentage of dirty data]] Their writes wait for the commit. [[T1|If the current transaction is locked down for commit, wait]]", on: "app cache txn", fl: "app>cache", set: {app: {s: "waiting to write a page"}, cache: {v: 95}}}
+- {t: "In the test, throughput was exactly zero until the sync returned. [[J1|throughput falls to exactly 0 for the duration of the fdatasync]]", on: "app disk", set: {app: {s: "0 operations per second"}, disk: {cells: "A+|B+|A new*|journal*"}}}
+- {t: "The disk is done and the sync returns. [[F1|What we do is just kick off a commit and wait on it]] The requests continue. [[J1|throughput falls to exactly 0 for the duration of the fdatasync]] The sync of file B comes next, and it can bring the next stop. [[J1|During each checkpoint two calls]]", on: "app cache ck disk", set: {ck: {s: "done", c: disk}, txn: {cells: ".|B data*|."}, disk: {cells: "A~|B+|A new+|journal+"}, cache: {v: 40}, app: {s: "answered quickly"}}}
+
+@ ext4 | How ext4 works | File system
+sum: **ext4 writes data in place, protects its own structure with one shared journal, and chooses disk blocks late.** [[D2|employs a journal to protect the filesystem against metadata inconsistencies]] [[A1|A second related trick that ext4 uses is delayed allocation]] [[Z1|an in place filesystem such as ext4]] That works well for many programs, but the shared journal makes frequent syncs expensive. [[P1|latency of an fsync call can be unexpectedly long]]
+src: D1=x:linux/Documentation/admin-guide/ext4.rst D2=x:linux/Documentation/filesystems/ext4/journal.rst A1=x:linux/Documentation/filesystems/ext4/allocators.rst I1=x:linux/Documentation/filesystems/ext4/ifork.rst C1=x:linux/fs/jbd2/commit.c T1=x:linux/fs/jbd2/transaction.c F1=x:linux/fs/ext4/fsync.c P1=p:park-atc17 P2=p:rebello-atc20 P3=p:lwn-842385 Z1=x:openzfs-docs/docs/Performance%20and%20Tuning/Workload%20Tuning.rst M1=m:reference/limits M2=m:administration/production-checklist-operations W1=w:arch-block R1=r:storage T2=t:src/os_posix/os_fs.c M3=m:administration/production-notes
+rel: xfs-ext4, xfs, fsync, fs-path, block-manager
+par:
+# plain
+**Where the data goes.** ext4 cuts the disk into groups of 128 MB. [[A1|cut up into 128MB block groups]] It tries to keep the data of a file in the same group as the record that describes the file. [[A1|file's data blocks in the same block group as its inode]] It decides on the exact place only when the data has to go to the disk. [[A1|defers deciding the exact placement on the disk]] By then it knows more about the file and can choose a better place. [[A1|the filesystem can make better location decisions]]
+**How it survives a crash.** Adding a block to a file changes several places on the disk. [[-]] If the power fails in between, the file system could be left half changed. [[D2|does not become stuck midway through a metadata update]] So ext4 first notes such changes in a journal and copies them to their real places later. [[D2|the journal code writes the transactions to their final locations]] After a crash it replays the journal. [[D2|the journal can be replayed all the way to the latest commit record]]
+**What it does not protect.** By default only the structure of the file system goes through the journal, not your data. [[D2|ext4 by default only writes filesystem metadata through the journal]] After a crash a data block that was being overwritten can be half old and half new. [[Z1|can have half of a 8KB record be old while]] WiredTiger is prepared for that: it writes to new places [[W1|is a no-overwrite storage engine]] and checks every block with a checksum. [[W1|In both cases the checksum has to match]]
+# ops
+- **What your application notices.** The weak spot is performance together with WiredTiger. [[M3|performance issues that may occur when using EXT4 with WiredTiger]] What can happen during a checkpoint is shown in {xfs-ext4|the topic on the ext4 stall}. [[-]]
+- **Largest file: 16 TiB.** [[M1|Maximum file size of 16 tebibytes]] One collection is one file, [[R1|In WiredTiger, idents are implemented as tables]] so this also limits the size of a collection. [[M1|The maximum size of a collection or database depends on the file system]]
+- **`noatime`.** Use it for the data directory. [[M2|Use noatime for the storage.dbPath mount point]] Without it, reading a file can cause extra writes, because its access time is updated. [[T2|Avoid updating metadata for read-only workloads]]
+- **Leave the write barriers on.** They make sure that the journal reaches the disk in the right order. [[D1|enforce proper on-disk ordering of journal commits]] Turning them off is only an option if the disks have a battery. [[D1|battery-backed in one way or another]]
+- **`commit=5` is not a limit on lost MongoDB data.** ext4 commits its journal every 5 seconds by default. [[D1|The default value is 5 seconds]] For what MongoDB can lose, see {journal}. [[-]]
+# dev
+- **Three modes for data.** `data=ordered` is the default: data is forced to the disk before the metadata that points to it is committed. [[D1|All data are forced directly out to the main file system prior to its]] `data=writeback` drops this order. [[D1|Data ordering is not preserved]] `data=journal` writes all data twice, first to the journal and then to its place. [[D1|written to the journal first, and then to its final location]]
+- **How a commit runs.** The transaction is locked, [[C1|commit_transaction->t_state = T_LOCKED;]] and changes that are under way may finish. [[C1|waits for any t_updates to finish]] Until then no new change can start. [[T1|Wait until running transaction passes to T_FLUSH state and new transaction]] Then the data blocks are sent to the disk, [[C1|Data blocks go first]] and after them the metadata goes to the journal. [[C1|Now comes the tricky part: we need to write out|we need to write out metadata]] The commit is complete only when the data has arrived too. [[P1|must wait for the completion of the data block write operations]]
+- **Changes are kept as whole blocks.** [[P3|JBD2 operates on blocks]] Fast commits store only the small difference instead. [[D2|Ext4 only stores the minimal delta needed]] If that is not possible, ext4 makes a normal commit. [[D2|Ext4 performs a traditional full commit]]
+- **Extents.** A file is described by runs of blocks that lie next to each other, in a small tree. [[I1|instances point to the file's data blocks|struct ext4_extent]] The tree has at most 5 levels. [[I1|The extent tree can be at most 5 levels deep]]
+- **If a sync fails.** A study of kernel 5.2.11 [[P2|Linux kernel version 5.2.11]] found that ext4, XFS and Btrfs all mark the page as clean, although it is not on the disk. [[P2|All the file systems mark the page clean even after fsync fails]] So WiredTiger does not try again and stops at once. [[T2|we don't retry fsync-style calls and panic if a flush operation fails]] If ext4 cannot write its journal, it switches to read-only. [[P2|ext4 aborts the journal transaction and remounts]] If only file data fails, by default it just reports the error. [[D1|Just print an error message if an error occurs in a file data buffer]]
+# scene
+rows: ["app", "mem", "jr", "disk"]
+nodes:
+  app: {t: "WiredTiger", s: "", k: actor}
+  mem: {t: "Memory of the operating system", k: strip, cells: ".|.|."}
+  jr: {t: "ext4 journal on disk", k: strip, c: disk, cells: ".|.|."}
+  disk: {t: "Final places on disk", k: strip, c: disk, cells: "old map+|data 1+|.|."}
+steps:
+- {t: "WiredTiger adds a block to its file, but the data is only in memory, and ext4 has not chosen a place on the disk yet. [[A1|defers deciding the exact placement on the disk]]", on: "app mem", fl: "app>mem", set: {app: {s: "writes data 2"}, mem: {cells: "data 2*|.|."}}}
+- {t: "A sync is requested, so now ext4 picks the place, [[A1|the commit timeout is hit, or sync() is called|not committing to a particular placement until]] and the map of the file must change too. [[-]]", on: "app mem", set: {app: {s: "asks for a sync"}, mem: {cells: "data 2*|new map*|."}}}
+- {t: "The data goes first, straight to its final place. [[C1|Data blocks go first]] The map on the disk is still the old one. [[-]]", on: "mem disk", fl: "mem>disk", set: {mem: {cells: "data 2+|new map*|."}, disk: {cells: "old map+|data 1+|data 2+|."}}}
+- {t: "Then the new map is written to the journal, closed by a commit record. [[D2|A finished transaction always ends with a commit]] Now the sync can return. [[P1|must wait until the journal commit operation is completed]]", on: "mem jr app", fl: "mem>jr", set: {jr: {cells: "new map+|commit+|."}, app: {s: "sync done"}}}
+- {t: "Later the map is copied to its real place. [[D2|the journal code writes the transactions to their final locations]] If the power had failed before, ext4 would have used the copy in the journal. [[D2|the journal can be replayed all the way to the latest commit record]]", on: "jr disk", fl: "jr>disk", set: {disk: {cells: "new map+|data 1+|data 2+|."}, mem: {cells: "data 2|new map|."}, jr: {cells: ".|.|."}}}
+
+@ xfs | How XFS works | File system
+sum: **XFS is built for many things happening at the same time, which suits a database.** [[D1|completely multi-threaded, can support large files]] A sync writes the log only as far as needed for that file. [[F1|we just have to flush the log up to the latest LSN that touched the inode]] MongoDB strongly recommends XFS. [[M1|XFS is strongly recommended for data bearing nodes]]
+src: D1=x:linux/Documentation/admin-guide/xfs.rst D2=x:linux/Documentation/filesystems/xfs/xfs-delayed-logging-design.rst D3=x:linux/Documentation/filesystems/xfs/xfs-online-fsck-design.rst F1=x:linux/fs/xfs/xfs_file.c F2=x:linux/fs/xfs/xfs_iomap.c F3=x:linux/fs/xfs/xfs_log_cil.c M1=m:administration/production-notes M2=m:reference/limits M3=m:administration/production-checklist-operations P1=p:rebello-atc20 P2=p:park-atc17 T1=t:src/os_posix/os_fallocate.c W1=w:tune-file-alloc
+rel: xfs-ext4, ext4, fsync, fs-path, checkpoints
+par:
+# plain
+**Split into independent regions.** XFS divides the disk into pieces called allocation groups. [[D3|the physical space is split into pieces known as allocation groups]] This helps when many threads work at once. [[D3|Sharding enables better performance on highly parallel systems]] Picture a supermarket with several checkouts instead of one. [[-]]
+**A log that is written in batches.** Like ext4, XFS keeps a journal for its own structure. [[D1|high performance journaling filesystem]] A change is finished as soon as it is noted in memory, and does not wait for the disk. [[D2|does not guarantee that the modification has been committed to stable storage]] Many changes are collected and written together. [[D2|XFS is doing aggregation of transactions in memory]] XFS waits for the disk only when somebody asks for it, for example with a sync. [[D2|a user operation requires a synchronisation point to occur]]
+**What that means for a checkpoint.** The checkpoint still has to wait until its data is on the disk. [[F1|error = file_write_and_wait_range(file, start, end);]] The gain is that other changes can go on in memory while the sync waits. [[D2|all high level transactions are asynchronous by default]]
+# ops
+- **What your application notices.** The manual promises only that XFS generally performs better. [[M1|use XFS as it generally performs better with MongoDB]]
+- **Largest file: 8 EiB.** [[M2|Maximum file size of 8 exbibytes]] 
+- **Set it up.** Add `noatime` for the data directory. [[M3|Use noatime for the storage.dbPath mount point]]
+- **With RAID,** the layout of the disks may have to be given to XFS. [[M3|If using RAID, you may need to configure XFS with your RAID]] MongoDB recommends RAID 10. [[M1|use disks backed by RAID-10]]
+- **Readahead: 8 to 32.** [[M1|Set the readahead setting between 8 and 32]] MongoDB mostly reads at random places, so reading further ahead brings little. [[M1|MongoDB disk access patterns are generally random]]
+- **It is not a cure for a slow disk.** The sync still waits until the data is on the disk. [[F1|error = file_write_and_wait_range(file, start, end);]] See also {eviction}. [[-]]
+```sh
+mkfs.xfs /dev/nvme1n1
+mount -o noatime /dev/nvme1n1 /var/lib/mongodb
+blockdev --setra 32 /dev/nvme1n1
+```
+# dev
+- **What a sync does.** It writes the data of the file and waits. [[F1|error = file_write_and_wait_range(file, start, end);]] If the file still has changes in the log that are not on disk, it flushes the log up to the batch with the last of them. [[F1|we just have to flush the log up to the latest LSN that touched the inode]] [[D2|we need to write the entire CIL in a single log transaction]] With `fdatasync`, a change of only the time stamps needs no log flush. [[F1|if (datasync && !(ip->i_itemp->ili_fsync_fields & ~XFS_ILOG_TIMESTAMP))]]
+- **It is not free of shared work.** The log is shared, and it keeps a global order, [[D2|the logging subsystem does provide global ordering guarantees]] so earlier changes to other files, and those in the same batch, are flushed along. [[D2|ensure that all the previous checkpoints are also committed to disk]] [[D2|we need to write the entire CIL in a single log transaction]] A paper points out that XFS logs operations instead of whole changed blocks. [[P2|log the file operations rather]]
+- **The limit of the log.** XFS collects changes in memory first, so far more of them can wait there than fit into its log buffers. [[D2|disassociates the amount of outstanding metadata changes from the size and number of log buffers]] If too much piles up, new changes must wait. [[F3|if (space_used >= XLOG_CIL_BLOCKING_SPACE_LIMIT(log))]]
+- **One writer per file.** A normal write locks the file for itself. [[F1|iolock = XFS_IOLOCK_EXCL;]] Two threads that write to the same file must take turns. [[F1|iolock = XFS_IOLOCK_EXCL;]]
+- **Growing files.** XFS reserves space behind the end of a growing file, so that its blocks lie next to each other. [[F1|XFS aggressively preallocates post-EOF space to generate contiguous]] The larger the file, the more it reserves. [[F2|dynamically increase the preallocation size as the size of the file grows]] A file can therefore use more space on the disk than its size suggests. [[F1|preallocations usually persist after a close]]
+- **Btrees everywhere.** XFS finds free space, file blocks and directory entries through its own Btrees. [[D1|makes extensive use of Btrees (directories, extents, free space)]]
+- **If a disk write fails.** When only file data is hit, XFS stays available. [[P1|XFS remains available for reads and writes after data-block faults]] After more serious errors, for example in its log, it shuts the file system down. [[P1|XFS shuts down the file system]] For what WiredTiger does, see {fsync|the topic on syncs}. [[-]]
+# scene
+rows: ["ck app", "log", "g1 g2 g3"]
+nodes:
+  ck: {t: "Checkpoint", s: "", k: actor}
+  app: {t: "Eviction for your requests", s: "", k: actor}
+  log: {t: "XFS log in memory", k: strip, c: mem, cells: ".|.|.|."}
+  g1: {t: "Allocation group 1", s: "file A", c: disk}
+  g2: {t: "Allocation group 2", s: "file B", c: disk}
+  g3: {t: "Allocation group 3", s: "file C", c: disk}
+steps:
+- {t: "The disk is divided into regions that can be used side by side. [[D3|Sharding enables better performance on highly parallel systems]] In this example, three files are in three of them. [[-]]", on: "g1 g2 g3"}
+- {t: "The checkpoint has written file A, and the change to its structure is noted in the log in memory. [[D2|XFS is doing aggregation of transactions in memory]]", on: "ck log", fl: "ck>log", set: {ck: {s: "wrote file A"}, log: {cells: "A*|.|.|."}}}
+- {t: "It asks for a sync of A, so the data is written first, [[F1|error = file_write_and_wait_range(file, start, end);]] then the log batch with the last change of A. [[F1|we just have to flush the log up to the latest LSN that touched the inode]]", on: "ck log g1", fl: "ck>g1 log>g1", set: {ck: {s: "waits for A"}, log: {cells: "A^|.|.|."}}}
+- {t: "At the same time a thread writes to file B, and its change goes into the next batch in memory and does not wait for the disk. [[D2|all high level transactions are asynchronous by default]]", on: "app log g2", fl: "app>log", set: {app: {s: "writes to file B"}, log: {cells: "A^|B*|.|."}}}
+- {t: "The sync of A is done, while the change to B is still only in memory and will be written with a later batch. [[D2|a log buffer can hold multiple transactions]] The other thread did not have to stop. [[D2|all high level transactions are asynchronous by default]]", on: "ck app log", set: {ck: {s: "A is safe"}, app: {s: "goes on"}, log: {cells: "A+|B*|.|."}}}
+
+@ zfs | How ZFS works | File system
+sum: **ZFS never overwrites data in place and can return the old version of a block after a crash.** [[X1|copy on write design would cause it to return the old correct data]] That is safe, but small writes can become large ones. [[X1|Partial record writes require that data be read]] MongoDB does not name it among the file systems for production on Linux. [[M1|use either the XFS or EXT4 filesystem]]
+src: X1=x:openzfs-docs/docs/Performance%20and%20Tuning/Workload%20Tuning.rst Z1=x:zfs/man/man7/zfsprops.7 Z2=x:zfs/man/man7/zfsconcepts.7 Z3=x:zfs/man/man7/zpoolconcepts.7 Z4=x:zfs/man/man4/zfs.4 Z5=x:zfs/module/zfs/zil.c M1=m:administration/production-notes W1=w:arch-block T1=t:dist/api_data.py R1=r:storage/wiredtiger/wiredtiger_init.cpp M2=m:includes/extracts-wired-tiger
+rel: xfs-ext4, btrfs, cow-remote, block-manager, fs-cache, compression
+par:
+# plain
+**Copy on write.** When a part of a file changes, ZFS writes a new copy of that part somewhere else. [[X1|is the basic unit of data used for internal copy-on-write on files]] The old copy stays intact until the new one counts. [[X1|return the old correct data following a power failure]] WiredTiger follows the same idea inside its own files, [[W1|is a no-overwrite storage engine]] so with ZFS two layers do it. [[-]]
+**Large units.** The unit that ZFS copies is called a record and is 128 KB by default. [[X1|ZFS datasets use an internal recordsize of 128KB by default]] WiredTiger often writes less at a time: a leaf page has at most 32 KB before compression, unless you change it. [[T1|'leaf_page_max', '32KB']] To change a part of a record, ZFS needs the rest of it too, from memory or from the disk. [[X1|Partial record writes require that data be read]] It is like rewriting a whole page of a notebook to correct one word. [[-]]
+**Its own cache.** ZFS keeps recently used data in a cache of its own, the ARC. [[X1|Adaptive Replacement Cache (ARC) algorithm was implemented in ZFS]] WiredTiger has a cache as well, so the same data can be in memory twice. [[M2|utilizes both the WiredTiger internal cache and the filesystem cache]]
+# ops
+- **What your application notices.** Possibly slower writes when documents change at random places, because of the extra reading. [[X1|Partial record writes require that data be read]] If too much changed data piles up in memory, ZFS halts new writes until there is room. [[Z4|new writes are halted until space frees up]]
+- **`recordsize`.** ZFS recommends a value that is at least the size that the database uses. [[Z1|greater than or equal to the record size of the database]] For MongoDB no official value was found, so test it with your own data. [[-]] A change applies only to files that are created afterwards. [[Z1|affects only files created afterward]]
+- **`primarycache=metadata`** can help a database that has its own cache. [[X1|does its own caching by caching only metadata]] Note that MongoDB also uses the cache of the file system, [[M2|utilizes both the WiredTiger internal cache and the filesystem cache]] so test it before you use it. [[-]]
+- **A separate log device** can make syncs faster. [[Z3|might be possible to get better performance using separate intent]] That matters for writes with `j: true`, see {fsync|the topic on syncs}. [[-]]
+- **Never set `sync=disabled`.** ZFS then ignores the sync calls of the database. [[Z1|it is very dangerous as ZFS would be ignoring the synchronous]]
+- **Compression twice.** WiredTiger compresses collections already, see {compression}. [[-]] ZFS can compress too. [[X1|a smaller number of sectors can be allocated for each block]]
+- **Snapshots** are very fast. [[Z2|Snapshots can be created extremely quickly]] For the rules, see {cow-remote|the topic on snapshots}. [[-]]
+```sh
+zfs get recordsize,primarycache,logbias,sync,compression tank/mongodb
+```
+# dev
+- **How a sync works.** ZFS writes normal changes in groups, at least every 5 seconds. [[Z4|Flush dirty data to disk at least every this many seconds]] A sync does not wait for the next group, but writes the changes to the intent log (ZIL). [[Z5|they are committed to the on-disk ZIL for the dataset being modified]] After a crash ZFS replays that log. [[Z5|dataset's on-disk ZIL will be replayed when that dataset is first]]
+- **One log per dataset.** [[Z5|there is one ZIL per dataset]] So the data of MongoDB and that of other programs can have separate logs if they are in separate datasets. [[Z5|there is one ZIL per dataset]]
+- **`logbias`.** The default is `latency`. [[Z1|ZFS will use pool log devices]] With `throughput`, log devices are not used. [[Z1|ZFS will not use configured pool log devices]] The tuning guide sets it for some databases to avoid writing twice, [[X1|on the data to stop ZIL from writing twice]] but warns of fragmentation. [[X1|setting smaller updates can cause severe fragmentation]]
+- **No half-written records.** [[X1|ZFS will never commit a partial write]] Some databases can switch off a protection of their own because of this. [[X1|The double write feature is therefore unnecessary on ZFS]] WiredTiger has no such switch to turn, because it does not overwrite blocks. [[W1|As such once a block is written it cannot be modified]]
+- **No warning at start-up.** The check in `mongod` looks only for ext4. [[R1|fs_stats.f_type == EXT4_SUPER_MAGIC]]
+# scene
+rows: ["wt", "rec", "disk", "st"]
+nodes:
+  wt: {t: "WiredTiger writes one small block", s: "", k: actor}
+  rec: {t: "One ZFS record of 128 KB in memory", k: strip, cells: ".|.|.|."}
+  disk: {t: "Disk", k: strip, c: disk, cells: "a1|a2|a3|a4|.|.|.|."}
+  st: {t: "Work for one small block", s: "none yet"}
+steps:
+- {t: "WiredTiger writes a block into space that was free in its file. [[W1|considered free space and can be reused]] For ZFS, that space is part of an existing record of 128 KB. [[X1|ZFS datasets use an internal recordsize of 128KB by default]]", on: "wt", set: {wt: {s: "new data for a2"}}}
+- {t: "The record is larger than the block, so ZFS needs the rest of it, if necessary from the disk. [[X1|Partial record writes require that data be read]]", on: "disk rec", fl: "disk>rec", set: {rec: {cells: "a1|a2|a3|a4"}, st: {s: "1 read"}}}
+- {t: "Now the record is complete in memory, with the new block in its place. [[X1|Partial record writes require that data be read]]", on: "wt rec", fl: "wt>rec", set: {rec: {cells: "a1|a2 new*|a3|a4"}}}
+- {t: "ZFS copies on write in whole records, so all of the record goes to a new place, not only the changed block. [[X1|is the basic unit of data used for internal copy-on-write on files]]", on: "rec disk", fl: "rec>disk", set: {rec: {cells: "a1|a2 new+|a3|a4"}, disk: {cells: "a1~|a2~|a3~|a4~|a1+|a2 new+|a3+|a4+"}, st: {s: "1 read, 1 write of a whole record", c: dirty}}}
+- {t: "If the power fails during the write, the old record is still there and correct. [[X1|return the old correct data following a power failure]]", on: "disk st", set: {st: {s: "safe, but more work than needed", c: disk}}}
+
+@ btrfs | How Btrfs works | File system
+sum: **Btrfs also writes changes to a new place, and files that are often changed get scattered.** [[D1|has to be handled by creating a new copy that may lie on a distant location]] A database does exactly that to its files. [[W1|considered free space and can be reused]] MongoDB does not name Btrfs among the file systems for production on Linux. [[M1|use either the XFS or EXT4 filesystem]]
+src: D1=x:btrfs-progs/Documentation/Defragmentation.rst D2=x:btrfs-progs/Documentation/ch-mount-options.rst D3=x:btrfs-progs/Documentation/ch-checksumming.rst D4=x:btrfs-progs/Documentation/Reflink.rst D5=x:linux/Documentation/filesystems/btrfs.rst F1=x:linux/fs/btrfs/file.c W1=w:arch-block M1=m:administration/production-notes M2=m:core/wiredtiger P1=p:rebello-atc20 T1=t:src/os_posix/os_fs.c R1=r:storage/wiredtiger/wiredtiger_init.cpp
+rel: zfs, xfs-ext4, cow-remote, fsync, block-manager
+par:
+# plain
+**Copy on write.** Btrfs is a copy-on-write file system for Linux. [[D5|Btrfs is a copy on write filesystem for Linux]] When a program writes to a part of a file that has data already, Btrfs stores the new data elsewhere. [[D1|has to be handled by creating a new copy that may lie on a distant location]] For a photo that is written once this never matters. [[-]] A database file is changed all the time, so its pieces end up all over the disk. [[D1|Fragmentation is caused by rewrites of the same file data|The fragmentation is caused by rewrites of the same file data]]
+**What scattering costs.** On a spinning disk the arm must move for every piece, which is slow. [[D1|due to the delay caused by moving the drive heads]] On an SSD that is not a problem, but the list of pieces grows and must be read and kept up to date. [[D1|reduced size of the metadata that's needed to track the scattered extents]]
+**Checksums.** Btrfs calculates a checksum for all data and checks it at each read. [[D3|The checksum is calculated before writing and verified after reading]] WiredTiger does that for its own blocks too. [[W1|WiredTiger also uses checksums to defend against file corruption]]
+# ops
+- **What your application notices.** With time, reads and checkpoints can become slower on spinning disks. [[D1|Fragmentation is the worst problem on rotational hard disks]] No official measurements with MongoDB were found for this page. [[-]]
+- **`nodatacow`** makes Btrfs write new files in place. [[D2|Updates in-place improve performance for workloads that do frequent overwrites]] The price is that checksums and compression are off for them, [[D2|Nodatacow implies nodatasum, and disables compression]] and that a block can be half written after a crash. [[D2|at the cost of potential partial writes]] WiredTiger can live with the second point, because it never overwrites the last valid checkpoint. [[M2|the previous checkpoint is still valid]]
+- **It works only for new files.** [[D2|Enable data copy-on-write for newly created files]] For one directory you can use `chattr +C`, and new files in it inherit the setting. [[D4|attribute is inherited from the parent directory]]
+- **`autodefrag`** is off by default [[D2|3.0, default: off]] and may not suit large databases. [[D2|May not be well suited for large database workloads]]
+- **Defragmenting can use up space.** Files that share data with a snapshot are separated again. [[D1|Defragmentation does not preserve extent sharing]]
+```sh
+mkdir /data/mongodb && chattr +C /data/mongodb
+lsattr -d /data/mongodb
+filefrag /data/mongodb/collection-*.wt
+```
+# dev
+- **How a sync works.** Btrfs commits all changes every 30 seconds by default. [[D2|Set the interval of periodic transaction commit]] [[D2|3.12, default: 30]] A sync does not wait for that: it writes the changes of the file to a separate log, the tree log. [[F1|This logs the inode into the tree log instead of forcing full commits]] After a crash that log is replayed when the file system is mounted. [[D2|the pending tree log operations are replayed during mount]]
+- **Sometimes a sync is much more expensive.** The code avoids a full commit only where it can. [[F1|instead of forcing full commits whenever possible]]
+- **The lock is released before the log is written.** Btrfs holds the lock on the file while it waits for the data, [[F1|ret = filemap_fdatawait_range(inode->vfs_inode.i_mapping, start, end);]] but gives it up before it writes the log to the disk. [[F1|It drops the inode mutex before doing the tree log commit]]
+- **If a sync fails,** Btrfs behaves differently from ext4 and XFS: it puts the old content back into memory. [[P1|the page contains the latest write while Btrfs reverts the in-memory state]] WiredTiger does not rely on either and stops. [[T1|we don't retry fsync-style calls and panic if a flush operation fails]]
+- **No warning at start-up.** The check in `mongod` looks only for ext4. [[R1|fs_stats.f_type == EXT4_SUPER_MAGIC]]
+# scene
+rows: ["wt", "map", "disk", "st"]
+nodes:
+  wt: {t: "WiredTiger", s: "", k: actor}
+  map: {t: "The file as WiredTiger sees it", k: strip, c: mem, cells: "b1|b2|b3|b4"}
+  disk: {t: "Where Btrfs keeps it on the disk", k: strip, c: disk, cells: "b1+|b2+|b3+|b4+|.|.|.|."}
+  st: {t: "Pieces of the file", s: "1"}
+steps:
+- {t: "In this example the four parts of a new file lie next to each other on the disk. [[-]]", on: "map disk"}
+- {t: "WiredTiger reuses the space of part 2, which was free inside the file. [[W1|considered free space and can be reused]] Btrfs writes the new data to another place. [[D1|has to be handled by creating a new copy that may lie on a distant location]]", on: "wt disk", fl: "wt>map map>disk", set: {wt: {s: "writes part 2"}, map: {cells: "b1|b2*|b3|b4"}, disk: {cells: "b1+|b2~|b3+|b4+|.|b2+|.|."}, st: {s: "3"}}}
+- {t: "The same happens with part 4. [[D1|has to be handled by creating a new copy that may lie on a distant location]] For WiredTiger the file looks unchanged. [[-]] On the disk it is now in four pieces. [[-]]", on: "wt disk st", fl: "map>disk", set: {wt: {s: "writes part 4"}, map: {cells: "b1|b2|b3|b4*"}, disk: {cells: "b1+|b2~|b3+|b4~|.|b2+|.|b4+"}, st: {s: "4", c: dirty}}}
+- {t: "Reading the file from start to end now needs four separate reads. [[-]] With nodatacow, parts 2 and 4 would have been changed in place. [[D2|Updates in-place improve performance for workloads that do frequent overwrites]]", on: "disk st", set: {map: {cells: "b1|b2|b3|b4"}, wt: {s: "reads the file"}}}
+
+@ cow-remote | Network drives, Windows and snapshots | File system
+sum: **Keep the data files on a local or block device, and take snapshots of everything at one moment.** [[M2|Avoid using NFS drives]] [[M4|including the journal files if enabled, must be on a single volume]] MongoDB allows network drives for the data files, [[M1|may be stored on remote file systems]] but warns that they can be slow and unstable. [[M2|can result in degraded and unstable performance]]
+src: M1=m:administration/production-notes M2=m:administration/production-checklist-operations W1=w:arch-block W2=w:filesystems M3=m:tutorial/backup-with-filesystem-snapshots M4=m:includes/extracts-wired-tiger X4=x:man-pages/man2/fsync.2 T1=t:src/os_win/os_fs.c T2=t:src/meta/meta_turtle.c Z1=x:zfs/man/man7/zfsconcepts.7 J9=m:core/journaling D4=x:btrfs-progs/Documentation/Reflink.rst R1=r:storage/wiredtiger/wiredtiger_init.cpp
+rel: xfs-ext4, zfs, btrfs, fsync, backup, checkpoint-info
+par:
+# plain
+**Network drives.** With NFS the files are on another machine, and every write and sync goes through the network. [[-]] That is often slower than a local disk and can slow the database down. [[M1|Because remote file systems are often slower than local file systems]]
+**Windows.** MongoDB wants NTFS. [[M2|use the NTFS file system]] It works in the same way, with a few differences in how files are renamed and synced. [[T1|to flush a directory on Windows]] [[T2|Renames on Windows aren't guaranteed to be atomic]]
+**Snapshots.** A snapshot keeps the state of a whole volume at one moment. [[Z1|A snapshot is a read-only copy of a file system or volume]] For MongoDB that looks like a power failure at that moment. [[-]] It can recover from that, as long as the snapshot has the data files and the journal together. [[M4|sufficient for the purpose of volume-level backup of WiredTiger]] [[M4|including the journal files if enabled, must be on a single volume]]
+# ops
+- **NFS mount options.** The manual lists `bg`, `hard`, `nolock`, `noatime` and `nointr`. [[M1|add the following NFS options]]
+- **NFS must behave like a local file system.** WiredTiger needs the rules of POSIX. [[W2|if the remote file system conforms to]] Files that are written may be used by one system only. [[W2|objects which are written cannot be accessed by more than a single system]]
+- **Shared folders of virtual machines** may not be able to sync a directory, [[M1|HGFS and Virtual Box's shared]] which MongoDB needs. [[M1|MongoDB requires a filesystem that supports fsync()]]
+- **NTFS.** Use the default unit of 4096 bytes [[M2|Format NTFS disks using the default Allocation unit size of 4096 bytes]] and consider turning off the last access time. [[M2|Consider disabling NTFS]] WiredTiger's own unit is 4 KB by default too. [[W1|The allocation_size is set to 4KB by default]]
+- **Snapshots are a quick and reliable backup.** [[M3|These methods complete quickly and work reliably]] If the journal is on another volume, lock the database first. [[M3|flush all writes to disk and lock the database]] See {backup}. [[-]]
+- **Restore a snapshot now and then.** Only that shows that the backup works. [[-]]
+# dev
+- **Why the journal must be in the snapshot.** The data files hold the last checkpoint, and the journal brings back the oplog entries that came after it. [[J9|most journal records contain inserts into the oplog]] [[J9|required to recover information that occurred after]] See {checkpoint-info|the topic on checkpoint information}. [[-]]
+- **Snapshots with copy on write.** ZFS and Btrfs only have to keep the old blocks. [[Z1|Snapshots can be created extremely quickly]] [[D4|This builds on the underlying COW mechanism]] The snapshot grows as the database changes its files. [[Z1|the snapshot consumes more data than]]
+- **Error reports differ.** NFS keeps track of which data came through which file descriptor. [[X4|Some filesystems (e.g., NFS) keep close track]] Most local file systems report a failed write to everyone who had the file open. [[X4|will report errors to all file descriptors that were open]]
+- **A rename on Windows** can leave only the new turtle file after a power failure. [[T2|could leave us with only the set file]] WiredTiger then renames it into place at the next start. [[T2|file and no turtle file, rename the set file into place]]
+# scene
+rows: ["db", "data jr", "s1 s2", "st"]
+nodes:
+  db: {t: "mongod", s: "running", k: actor}
+  data: {t: "Volume 1: data files", s: "checkpoint 41", c: disk}
+  jr: {t: "Volume 2: journal", s: "oplog entries after 41", c: disk}
+  s1: {t: "Snapshot of volume 1", s: "", c: ghost}
+  s2: {t: "Snapshot of volume 2", s: "", c: ghost}
+  st: {t: "Restored backup", s: ""}
+steps:
+- {t: "In this example the data files and the journal are on two volumes. [[-]] They only make sense together. [[M4|including the journal files if enabled, must be on a single volume]]", on: "data jr"}
+- {t: "The snapshot of volume 1 is taken first and holds checkpoint 41. [[-]]", on: "data s1", fl: "data>s1", set: {s1: {s: "checkpoint 41", c: disk}}}
+- {t: "Before volume 2 is copied, the server finishes checkpoint 42 and drops journal files that it no longer needs. [[-]]", on: "db data jr", fl: "db>data db>jr", set: {data: {s: "checkpoint 42"}, jr: {s: "oplog entries after 42"}}}
+- {t: "The second snapshot holds oplog entries after 42, but the first one ends at 41. [[-]] The changes in between are in neither. [[-]]", on: "jr s2 st", fl: "jr>s2", set: {s2: {s: "oplog entries after 42", c: disk}, st: {s: "a gap between 41 and 42", c: dirty}}}
+- {t: "With both on one volume, one snapshot takes them at the same moment. [[M4|including the journal files if enabled, must be on a single volume]] With two volumes, stop the writes first. [[M3|flush all writes to disk and lock the database]]", on: "s1 s2 st", set: {s1: {s: "checkpoint 42"}, st: {s: "complete", c: disk}}}

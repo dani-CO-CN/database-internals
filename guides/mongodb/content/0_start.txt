@@ -1,0 +1,120 @@
+@ big-picture | The big picture | Start here
+sum: **A MongoDB server is two machines in one.** The upper half interprets requests and works out how to answer them. [[R1|finding an optimal way to satisfy it]] The lower half is a storage engine behind an API, by default WiredTiger. [[R2|allow for pluggable storage engines]] [[M1|By default, MongoDB uses the WiredTiger]] It keeps tables as trees of pages. [[W1|made up of nodes that are page structures]]
+src: R1=r:query R2=r:storage M1=m:core/wiredtiger W1=w:arch-btree R3=r:transport W2=w:arch-cache M2=m:includes/extracts-wired-tiger R4=r:repl M3=m:core/replica-set-oplog M4=m:replication M5=m:indexes M6=m:tutorial/explain-slow-queries W3=w:arch-eviction M7=m:core/read-preference M8=m:core/replica-set-rollbacks M9=m:faq/storage R5=r:docs/change_streams R6=r:storage/wiredtiger/wiredtiger_stats.h R7=r:storage/wiredtiger M10=m:reference/mongodb-wire-protocol M11=m:core/journaling
+rel: life-of-a-read, life-of-a-write, cache, oplog, routing
+# plain
+Your application sends a command. [[R3|issues commands, and receives responses]] The server works out what to do. [[R1|finding an optimal way to satisfy it]] Then it reads and writes through the storage engine, where every document has its own `RecordId`. [[R2|implemented with a RecordStore and indexes]] [[R2|A RecordId is a unique identifier, assigned by the storage engine]]
+WiredTiger answers from memory if it can and loads a page from storage if it must. [[W2|it loads that page from storage and continues the search]] Changes happen in memory first. [[W2|Updates modify data in the cache and are flushed to storage asynchronously]] In a replica set {journal} mostly holds inserts into the oplog [[M11|most journal records contain inserts into the oplog]] and is synced to disk every 100 milliseconds. [[M2|At every 100 milliseconds]] A {checkpoints|checkpoint} writes the data files later. [[M1|writes all the data in a snapshot to disk]]
+Every write to a replica set member's database is also described in {oplog}. [[R4|inserts a document to the oplog whenever a write]] The other members copy the oplog and apply it. [[M3|The secondary members then copy and apply these operations]] That is how they keep the same data set. [[M4|such that the secondaries' data sets reflect the primary's data set]]
+# ops
+- **Slow reads.** Without a fitting index the server scans every document. [[M5|MongoDB must scan every document]] {explain|The explain command} shows how a query is planned and executed. [[M6|provides information on how MongoDB plans and executes the given query]] A page that is not in {cache} has to be loaded from storage first. [[W2|it loads that page from storage and continues the search]]
+- **Slow writes.** When {eviction} falls behind, application threads must help before they can read or write more. [[W3|before they can read or write more data]] A write with a {write-concern|write concern} waits until enough members have it. [[R4|will just block in its own thread until]] With `j: true` it also waits for a sync of {journal}. [[M2|WiredTiger forces a sync on commit of that operation]]
+- **Stale reads or lost writes.** Reads from secondaries may be stale. [[M7|All read preference modes except primary may return stale data]] A {repl-rollback|rollback} reverts writes that the secondaries had not replicated. [[M8|A rollback reverts write operations on a former primary]] [[M8|accepted write operations that the secondaries had not successfully replicated]] Data seen with {read-concern|read concern} majority cannot roll back. [[R4|Any data seen in majority reads cannot roll back]]
+- **Disk that does not shrink.** Space freed by deletes can be reused, but it normally does not go back to the operating system. [[M9|will not be returned to the operating system]] See the {block-manager|block manager} and {compaction}. [[-]]
+# dev
+- **Source layout.** Server code such as the change stream stages is in `src/mongo/db`. [[R5|are located in the src/mongo/db/pipeline directory]] WiredTiger is in `src/third_party/wiredtiger`. [[R6|See src/third_party/wiredtiger/src/include/stat.h]] The bridge is `src/mongo/db/storage/wiredtiger`. [[R7|WiredTiger Storage Engine Integration]]
+- **The border.** Collections are implemented with a `RecordStore`, indexes with a `SortedDataInterface`. [[R2|implemented with a RecordStore and indexes]] `KVEngine` is the class a storage engine builds on. [[R2|By using the KVEngine class]] `RecoveryUnit` provides the transactions. [[R2|Operations use a RecoveryUnit]]
+# scene
+rows: ["app", "net", "query repl", "wt", "jr df hs"]
+nodes:
+  app: {t: "Application", k: actor}
+  net: {t: "Network and commands", s: "wire protocol", c: idle}
+  query: {t: "Query engine", s: "plans and runs", c: idle}
+  repl: {t: "Replication", s: "oplog, elections", c: idle}
+  wt: {t: "WiredTiger cache", s: "pages, versions, snapshots", c: idle}
+  jr: {t: "Journal", c: idle}
+  df: {t: "Data files", c: idle}
+  hs: {t: "History", c: idle}
+steps:
+- {t: "The application sends a command over a network connection. [[R3|issues commands, and receives responses]] [[M10|Clients communicate with the database server through a regular TCP/IP socket]]", on: "app net", fl: "app>net"}
+- {t: "The query engine finds a good way to answer it. [[R1|finding an optimal way to satisfy it]]", on: "query", fl: "net>query", set: {query: {c: mem}}}
+- {t: "WiredTiger works on pages in memory. [[W2|optimized for fast, concurrent access by multiple application threads]] It reads a page from the data files only when it is needed. [[W2|reads Btree pages into the cache on demand]]", on: "wt df", fl: "query>wt df>wt", set: {wt: {c: mem}, df: {c: disk}}}
+- {t: "A write changes the page in memory. [[W2|Updates modify data in the cache and are flushed to storage asynchronously]] It is also an entry in the oplog, [[R4|inserts a document to the oplog whenever a write]] which other members fetch. [[R4|Secondaries drive oplog replication via a pull process]]", on: "wt repl", fl: "wt>repl", set: {wt: {c: dirty}, repl: {c: mem}}}
+- {t: "The oplog entry goes to the journal on disk, [[M11|most journal records contain inserts into the oplog]] while the changed page stays in memory. [[W2|Updates modify data in the cache and are flushed to storage asynchronously]]", on: "wt jr", fl: "wt>jr", set: {jr: {s: "oplog entries", c: disk}}}
+- {t: "Later, a checkpoint brings the data files up to date. [[M1|writes all the data in a snapshot to disk]] When a changed page is written, the latest value goes to the data file and older values go to the history store. [[W3|the latest value goes to the data store and older values]]", on: "df hs", fl: "wt>df wt>hs", set: {hs: {c: disk}, wt: {c: mem}}}
+
+@ life-of-a-read | Life of a find | Start here
+sum: **From `db.orders.find()` to documents, step by step.** The server interprets the request, picks a plan and computes the result. [[R1|finding an optimal way to satisfy it]] Fetching a page that is not in memory means reading it from storage. [[W1|loads that page from storage]]
+src: R1=r:query W1=w:arch-cache R2=r:transport R3=r:auth R4=r:admission R5=r:admission/execution_control R6=r:shard_role/shard_catalog R7=r:shard_role/lock_manager M1=m:core/query-plans M2=m:reference/explain-results M3=m:core/cursors M4=m:reference/command/serverStatus M5=m:core/wiredtiger M6=m:data-modeling/design-antipatterns/bloated-documents R8=r:storage R9=r:storage/wiredtiger/wiredtiger_record_store.h M7=m:indexes
+rel: query-lifecycle, scans, cache, snapshots, admission
+# plain
+The server receives the message [[R2|created by an incoming message from the Session]] and checks that you may run this command. [[R3|check permissions when the Client issues commands]]
+To enter the storage engine the find needs a **ticket**. [[R4|it must acquire a ticket from one, or both, of the]] Tickets limit how many operations use the storage engine at once. [[R5|controlling the number of concurrent storage engine transactions]] It also takes a light lock on the whole server, in mode IS. [[R6|Lock-free reads (only take the global lock in MODE_IS)]] That mode only announces a read further down. [[R7|Used to indicate that an S lock is taken at a level]] The query planner picks a plan. [[M1|chooses and caches an efficient query plan]]
+Now it walks the index and then fetches the documents. [[M2|IXSCAN for scanning index keys]] [[M2|FETCH for retrieving documents]] A page that is not in memory comes from disk. [[W1|loads that page from storage]] Results go back in batches. [[M3|The database returns the batch and cursor ID]] [[M3|Cursors return results in batches, limited by the]]
+# ops
+- **Find out where the time goes.** `explain("executionStats")` describes how the winning plan ran. [[M2|information details the execution of the winning plan]] `serverStatus().wiredTiger.cache` counts the pages read into the cache. [[M4|Number of pages read into the cache]] `serverStatus().queues.execution` shows the tickets, [[M5|run serverStatus and check]] and queued tickets are an indication of overload. [[M5|Use the number of queued read and write tickets]]
+- **The second run can be faster,** because recently used pages are kept in the cache. [[W1|recently accessed or modified data]] Reading from memory instead of from disk improves performance. [[M6|query from memory instead of from disk, which improves performance]]
+# dev
+- **The path.** The request goes to `ServiceEntryPoint::handleRequest`. [[R2|created by an incoming message from the Session]] The query becomes a `CanonicalQuery` [[R1|A standardized form for queries, in BSON]] and a `PlanExecutor` runs its plan. [[R1|by cranking]] Collections are read through a `RecordStore`, [[R8|implemented with a RecordStore]] whose cursor wraps a `WiredTigerCursor`. [[R9|boost::optional<WiredTigerCursor> _cursor]]
+- **The snapshot opens early.** A find takes no collection lock. [[R6|do not take collection MODE_IS locks]] Instead it opens the snapshot while it sets up. [[R6|Lock-free reads explicitly open a storage transaction while setting up]] Internal reads that hold a collection lock open it later. [[R6|Internal reads with collection level locks implicitly start]]
+```flow
+find
+  parse, authorize
+  take a read ticket, global lock IS
+  open the snapshot, plan
+  IXSCAN  -> index cursor -> RecordId
+  FETCH   -> collection cursor -> document
+  visible? chain -> page -> history store
+  return first batch, keep the cursor
+```
+# scene
+rows: ["app", "tick plan", "ix", "coll", "disk"]
+nodes:
+  app: {t: "find({customer: \"ann\"})", k: actor}
+  plan: {t: "Plan", s: "", c: ghost}
+  tick: {t: "Read ticket", s: "", c: ghost}
+  ix: {t: "Index on customer", k: strip, cells: "amy r4|ann r2|ann r7|bob r1"}
+  coll: {t: "Collection pages in cache", k: strip, cells: "r1 r2|not loaded"}
+  disk: {t: "Data file", k: strip, c: disk, cells: "r1 r2|r4 r7"}
+steps:
+- {t: "The command is checked. [[R3|check permissions when the Client issues commands]] It gets a ticket and may use the storage engine. [[R5|controlling the number of concurrent storage engine transactions]] [[R4|it must acquire a ticket from one, or both, of the]]", on: "app tick", fl: "app>tick", set: {tick: {s: "1 ticket taken", c: mem}}}
+- {t: "The query planner picks a plan: [[M1|chooses and caches an efficient query plan]] index scan, then fetch. [[M2|IXSCAN for scanning index keys]] [[M2|FETCH for retrieving documents]]", on: "plan", fl: "tick>plan", set: {plan: {s: "index scan, fetch", c: mem}}}
+- {t: "The index is ordered, so equal keys are found together. [[M7|supports efficient equality matches]] In this example the scan finds two entries for ann: r2 and r7. [[-]]", on: "ix", fl: "plan>ix", set: {ix: {cells: "amy r4|ann r2^|ann r7^|bob r1"}}}
+- {t: "r2 is on a page in memory. [[-]] The cache holds copies of recently used data, so no disk read is needed. [[W1|recently accessed or modified data]]", on: "coll", fl: "ix>coll", set: {coll: {cells: "r1 r2^|not loaded"}}}
+- {t: "r7 is not in memory. [[-]] Its page is read from disk [[W1|loads that page from storage]] and unpacked first. [[W1|decrypts and decompresses]]", on: "coll disk", fl: "disk>coll", set: {coll: {cells: "r1 r2|r4 r7^"}}}
+- {t: "Both documents go back to the client, [[M3|The database returns the batch and cursor ID]] and the ticket is free again for a waiting operation. [[R5|any waiting operation may claim a released ticket]]", on: "app", fl: "plan>app", set: {tick: {s: "returned", c: ghost}}}
+
+@ life-of-a-write | Life of a write | Start here
+sum: **One insert touches the collection, its indexes and the oplog, all in a single storage transaction.** [[R1|atomic updates on a document and all its indexes]] [[R2|nodes have an OpObserver that inserts]] [[R1|All the writes (and reads) performed within its scope]] The client waits only for as much safety as it asked for. [[R2|will just block in its own thread until]]
+src: R1=r:storage R2=r:repl M1=m:includes/note-insert-id-field M2=m:indexes W1=w:arch-cache W2=w:arch-logging M3=m:reference/write-concern M4=m:core/transactions R3=r:op_observer/op_observer.h M5=m:core/journaling M6=m:includes/extracts-wired-tiger M7=m:includes/8.0-write-concern-majority-reads M8=m:core/wiredtiger
+rel: journal, oplog, write-concern, write-conflicts, checkpoints
+# plain
+The document gets an `_id` if it has none. [[M1|the mongod adds the _id field]] Then the server changes the collection, its indexes [[M2|each insert must also update any indexes]] and the oplog [[R2|nodes have an OpObserver that inserts]] in memory. [[W1|Updates modify data in the cache and are flushed to storage asynchronously]] All of these changes belong to one storage transaction. [[R1|All the writes (and reads) performed within its scope]] Either all of them happen [[R1|all pending writes become visible atomically]] or none. [[R1|the storage transaction is rolled back and all the staged writes]]
+The data files are written later, by a checkpoint or by eviction. [[W1|Updates modify data in the cache and are flushed to storage asynchronously]] Only the oplog entry goes to the journal, [[M5|most journal records contain inserts into the oplog]] and after a crash the change is made again from it. [[M5|Replays the oplog from the recovery timestamp]] Secondaries pull the entry from the oplog. [[R2|Secondaries drive oplog replication via a pull process]]
+When enough members have the entry, the client gets its answer. [[R2|will just block in its own thread until]] By default "enough" means a majority. [[M3|The default global write concern is majority]] Some replica sets with arbiters use one member instead. [[R2|(#arbiters > 0) AND]]
+# ops
+- **More indexes mean slower writes.** Each insert must also update the indexes, [[M2|each insert must also update any indexes]] and each index is one more tree. [[M2|MongoDB indexes use a B-tree data structure]]
+- **The write concern waits for replication.** The command blocks until enough members have its oplog entries. [[R2|will just block in its own thread until]] In a set with a primary and two secondaries, a majority is the primary and one secondary. [[M3|the write must propagate to the oplogs of the primary]]
+- **A single document is always atomic.** [[M4|an operation on a single document is atomic]] You need a transaction only for atomicity across several documents. [[M4|When your application requires atomicity across multiple documents, use transactions]]
+# dev
+- **`WriteUnitOfWork`** wraps it all. [[R1|mechanism to control how writes are transactionally performed]] `commit()` commits the staged writes as one, [[R1|in order to atomically commit the transaction to the storage engine]] and they become visible at once. [[R1|all pending writes become visible atomically]]
+- **`OpObserver`** inserts the oplog entry [[R2|nodes have an OpObserver that inserts]] inside a `WriteUnitOfWork`. [[R3|you must be in a 'WriteUnitOfWork']]
+- **Waiting** happens in `waitForWriteConcern()`. [[R2|Upper level uses waitForWriteConcern()]] The command blocks until the oplog entries it generated have been replicated. [[R2|will just block in its own thread until]]
+```flow
+insert
+  flow control ticket, write ticket, lock IX
+  WriteUnitOfWork
+    reserve oplog timestamp
+    RecordStore insert
+    each index: insert KeyString
+    oplog insert
+    commit
+  waitForWriteConcern
+```
+# scene
+rows: ["app", "coll ix op", "jr sec", "ck"]
+nodes:
+  app: {t: "insertOne(…)", s: "waiting", k: actor}
+  coll: {t: "Collection", s: "", c: idle}
+  ix: {t: "Indexes", s: "", c: idle}
+  op: {t: "Oplog", s: "", c: idle}
+  jr: {t: "Journal", s: "", c: idle}
+  sec: {t: "Secondary", s: "", c: idle}
+  ck: {t: "Data files", s: "still the old state", c: idle}
+steps:
+- {t: "One storage transaction [[R1|All the writes (and reads) performed within its scope]] changes the collection, its indexes [[M2|each insert must also update any indexes]] and the oplog, [[R2|nodes have an OpObserver that inserts]] all in memory. [[W1|Updates modify data in the cache and are flushed to storage asynchronously]]", on: "coll ix op", fl: "app>coll app>ix app>op", set: {coll: {s: "+1 document", c: dirty}, ix: {s: "+2 keys", c: dirty}, op: {s: "+1 entry", c: dirty}}}
+- {t: "Commit. [[R1|in order to atomically commit the transaction to the storage engine]] Other clients can see the document now. [[R1|A transaction may become visible to other transactions as soon as it commits]]", on: "coll ix op"}
+- {t: "The oplog entry goes to the journal on disk. [[M5|most journal records contain inserts into the oplog]] [[M6|WiredTiger syncs the buffered journal records to disk]]", on: "jr", fl: "op>jr", set: {jr: {s: "synced", c: disk}}}
+- {t: "A secondary fetches the entry [[R2|Secondaries drive oplog replication via a pull process]] and writes it to its own oplog. [[R2|to write the fetched oplog entries into rs.oplog collection]]", on: "sec", fl: "op>sec", set: {sec: {s: "has the entry", c: disk}}}
+- {t: "Two of three members have it. [[-]] That is a majority, [[M3|For this replica set, the calculated majority is 2]] so the client gets its answer. [[M7|have written the oplog entry for the change]]", on: "app", set: {app: {s: "acknowledged"}}}
+- {t: "Later, a checkpoint writes the changed pages. [[M8|WiredTiger writes all the data in a snapshot to disk]] Checkpoints run at intervals of 60 seconds. [[M6|writing the snapshot data to disk at intervals of 60 seconds]]", on: "ck", set: {ck: {s: "checkpoint done", c: disk}, coll: {c: mem}, ix: {c: mem}, op: {c: mem}}}
