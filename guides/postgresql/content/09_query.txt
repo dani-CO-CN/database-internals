@@ -1,0 +1,395 @@
+@ query-lifecycle | The way of a query | Query processing
+sum: **A query passes five stations: read, understand, rewrite, plan, execute.** This happens in the server process that belongs to your connection. Only for large queries may helper processes join in the last station. [[A|The backend process parses the query, creates an execution plan, executes the plan, and returns the retrieved rows to the client]] [[L|the process that is implementing the user's session will request a number of background worker processes]]
+src: A=d:arch-dev C=d:config P=s:tcop/postgres.c D=d:protocol E=d:perform S=d:pgstatstatements R=d:ref/prepare W=s:rewrite/rowsecurity.c L=d:parallel I=d:indices
+rel: planner, explain, plan-cache, processes, catalog, scans, life-of-a-read
+par: log_min_duration_statement, debug_print_plan, cursor_tuple_fraction
+# plain
+You give an order in a kitchen. First somebody reads the note: is it written correctly? Then: do we have these dishes at all? Is a "menu 3" on it? Then it is replaced by its parts. Next somebody considers the best order of work. And only then is there cooking. [[A|The task of the planner/optimizer is to create an optimal execution plan]]
+SQL says **what** you want, not **how** to get it. The "how" is decided by the fourth station, the {planner}. [[A|can be actually executed in a wide variety of different ways, each of which will produce the same set of results]]
+Cooking works on demand. The waiter asks for a plate, the cook asks for the next ingredient, the assistant fetches it from the shelf. Nobody cooks everything in advance. In the same way each step of a plan asks the step below for one more row. [[A|Each time a plan node is called, it must deliver one more row, or report that it is done delivering rows]]
+# ops
+- **Which station is slow?** `EXPLAIN (ANALYZE)` shows planning time and execution time separately. Reading and rewriting are not included in either. See {explain}. [[E|the Planning time shown by EXPLAIN ANALYZE is the time it took to generate the query plan from the parsed query and optimize it]] [[E|The Execution time shown by EXPLAIN ANALYZE includes executor start-up and shut-down time]] [[E|It does not include parsing or rewriting.]]
+- **Find slow queries** with `log_min_duration_statement` or the extension `pg_stat_statements`. [[C|Causes the duration of each completed statement to be logged if the statement ran for at least the specified amount of time]] [[S|tracking planning and execution statistics of all SQL statements executed by a server]]
+- **Thousands of small, equal queries?** Prepared statements save the first stations. See {plan-cache}. [[R|When the PREPARE statement is executed, the specified statement is parsed, analyzed, and rewritten]]
+- **`LIMIT` really saves work** if the plan delivers rows one by one. A sort in between must read everything first. [[A|The Sort node will repeatedly call its child to obtain all the rows to be sorted]] [[I|if there is an index matching the ORDER BY, the first n rows can be retrieved directly, without scanning the remainder at all.]]
+# dev
+1. **Parser.** Looks only at the grammar and builds a tree. It does not know yet whether the table exists. [[A|If the syntax is correct a parse tree is built up and handed back; otherwise an error is returned]] [[A|It does not make any lookups in the system catalogs]]
+2. **Analysis.** Looks up names, columns and types in the {catalog}. [[A|does the semantic interpretation needed to understand which tables, functions, and operators are referenced by the query]]
+3. **Rewriter.** Puts in the definition of views and adds the rules of row level security. [[A|The rewrite system is a module that exists between the parser stage and the planner/optimizer]] [[W|Get any row security quals and WithCheckOption checks that should be applied to the specified RTE]] [[A|the rewrite system rewrites the user's query to a query that accesses the base tables given in the view definition instead.]]
+4. **Planner.** Compares many ways and picks the cheapest. [[A|Next the cost for the execution of each path is estimated and the cheapest path is chosen]]
+5. **Executor.** Goes through the plan tree and pulls the rows. [[A|This is essentially a demand-pull pipeline mechanism]]
+- **Two ways to send a query.** The simple one sends the text and gets everything back. The extended one has separate steps: parse, bind values, execute. [[D|a textual query string, which is parsed and immediately executed by the backend]] [[D|In the extended-query protocol, execution of SQL commands is divided into multiple steps]]
+- **Commands such as CREATE TABLE** skip the planner. [[P|Utility commands require no planning]]
+# scene
+rows: ["t", "p a", "r l", "e"]
+nodes:
+  t: {t: "SELECT name FROM v WHERE id = 7", k: actor}
+  p: {t: "1. Parser", s: "is the grammar right?"}
+  a: {t: "2. Analysis", s: "what is v? what is id?"}
+  r: {t: "3. Rewriter", s: "v is a view on customers"}
+  l: {t: "4. Planner", s: "index or whole table?"}
+  e: {t: "5. Executor", s: "fetch the rows"}
+steps:
+- {t: "The text arrives. The parser checks the grammar and builds a tree. [[A|The parser has to check the query string (which arrives as plain text) for valid syntax]]", on: "t p", fl: "t>p"}
+- {t: "The analysis looks up in the catalog what the names mean. [[A|the transformation process takes the tree handed back by the parser as input]]", on: "p a", fl: "p>a"}
+- {t: "v is a view. The rewriter replaces it by the query behind it. [[A|specification of views]] [[A|the rewrite system rewrites the user's query to a query that accesses the base tables given in the view definition instead.]]", on: "a r", fl: "a>r"}
+- {t: "The planner compares the ways and chooses, for example, the index. [[A|the one that is (estimated to be) the cheapest is chosen]]", on: "r l", fl: "r>l", set: {l: {s: "index scan"}}}
+- {t: "The executor fetches row after row and sends them. [[A|only needs to send each row returned by the query plan tree off to the client]]", on: "l e", fl: "l>e"}
+
+@ planner | How the planner decides | Query processing
+sum: **The planner estimates for every possible way what it would cost, and takes the cheapest.** It counts pages and rows. It does not measure time. [[A|the query optimizer will examine each of these possible execution plans, ultimately selecting the execution plan that is expected to run the fastest]] [[C|Sets the planner's estimate of the cost of a disk page fetch]]
+src: A=d:arch-dev C=d:config O=r:optimizer E=d:perform V=d:release-19 P=d:pgplanadvice X=d:ref/explain
+rel: statistics, scans, joins, explain, plan-cache, parallel-query, jit
+par: random_page_cost, seq_page_cost, cpu_tuple_cost, effective_cache_size, geqo_threshold, join_collapse_limit, from_collapse_limit, enable_seqscan
+# plain
+You want to travel from Vienna to Lisbon. A travel planner knows trains, flights and roads and compares: this way costs 300, that one 180. It does not try them out. It works with prices from its tables. If the tables are wrong, the recommendation is wrong too. For PostgreSQL these tables are called {statistics}. [[E|The query planner needs to estimate the number of rows retrieved by a query in order to make good choices of query plans]]
+The prices are in an invented currency. Reading one page in sequence costs 1. Everything else is relative to it. [[E|Traditional practice is to measure the costs in units of disk page fetches]] [[E|seq_page_cost is conventionally set to 1.0]]
+Two decisions matter most: how to read, and how to join. [[A|The three available join strategies are]] [[A|The possible plans are determined by the available indexes on each relation]]
+- **How to read a table:** completely, or with an index? See {scans}. [[A|The planner/optimizer starts by generating plans for scanning each individual relation (table) used in the query]]
+- **In which order to join, and how?** With two or three tables there are only a few possible orders. With each further table their number grows enormously. See {joins}. [[A|The planner examines different possible join sequences to find the cheapest one]] [[A|would take an excessive amount of time and memory]] [[E|When a query only involves two or three tables, there aren't many join orders to worry about.]] [[E|But the number of possible join orders grows exponentially as the number of tables expands.]]
+# ops
+- **`random_page_cost`** (default 4) says how much more expensive a jump is than reading on. If nearly everything is in memory, a lower value fits better. Then indexes are used more often. [[C|a lower default is used (4.0) because the majority of random accesses to storage, such as indexed reads, are assumed to be in cache]] [[C|if your data is likely to be completely in cache, such as when the database is smaller than the total server memory, or network latency is high, decreasing random_page_cost might be appropriate]] [[C|Reducing this value relative to seq_page_cost will cause the system to prefer index scans]]
+- **`effective_cache_size`** (default 4 GB) reserves nothing. It only tells the planner how much memory is available as a cache, including the one of Linux. [[C|This parameter has no effect on the size of shared memory allocated by PostgreSQL, nor does it reserve kernel disk cache; it is used only for estimation purposes]] [[C|The default is 4 gigabytes (4GB).]] [[C|you should consider both PostgreSQL's shared buffers and the portion of the kernel's disk cache that will be used for PostgreSQL data files]]
+- **Bad plan? Look at the row counts first.** If estimate and reality in {explain|EXPLAIN ANALYZE} are far apart, better statistics help, not other cost values. [[E|whether the estimated row counts are reasonably close to reality]]
+- **`enable_seqscan = off`** and its relatives are for trying out, not for permanent use. [[C|If the default plan chosen by the optimizer for a particular query is not optimal, a temporary solution is to use one of these configuration parameters to force the optimizer to choose a different plan]]
+- **New in version 19:** the module `pg_plan_advice` can write down the most important decisions of a plan as text and give them to the planner later as advice. [[V|Add pg_plan_advice module to stabilize and control planner decisions]] [[P|module allows key planner decisions to be described, reproduced, and altered using a special-purpose "plan advice" mini-language]] [[P|First, you must arrange to load the pg_plan_advice module.]]
+# dev
+- **Paths first, then the plan.** For each table the planner collects paths, small sketches with a cost. Only the winner is worked out as a full plan. [[A|The planner's search procedure actually works with data structures called paths]] [[A|After the cheapest path is determined, a full-fledged plan tree is built to pass to the executor]]
+- **Step by step.** First the pairs of tables that have a join condition, then groups of three, and so on. For each group only the best paths are kept. [[O|we discard Paths that are obviously inferior alternatives before they ever get into the pathlist]] [[O|But in the presence of join clauses we will only consider joins that use available join clauses.]] [[O|The second pass considers ways to make join rels that represent exactly three list items; the next pass, four items, etc.]]
+- **Two costs for each path:** until the first row, and until the last row. With `LIMIT` the first one counts more. [[E|Estimated start-up cost]] [[X|if you limit the number of rows to return with a LIMIT clause, the planner makes an appropriate interpolation between the endpoint costs]]
+- **An order is worth something.** A path that delivers rows in a useful order is kept, even if it is more expensive, because it may save a sort later. [[A|a sort ordering that might be useful for merge joining]] [[O|what ends up in the pathlist is the cheapest way of generating each potentially useful sort ordering and parameterization of the relation.]]
+- **Twelve tables or more:** the search would take too long. Then a genetic algorithm looks for a good plan, not for the best one. [[A|PostgreSQL uses a Genetic Query Optimizer (see Genetic Query Optimizer) when the number of joins exceeds a threshold]] [[C|Use genetic query optimization to plan queries with at least this many FROM items involved.]] [[C|The default is 12.]] [[C|for queries with many tables the exhaustive search takes too long, often longer than the penalty of executing a suboptimal plan]]
+# scene
+rows: ["q", "a b c", "w"]
+nodes:
+  q: {t: "Orders of customer 42", s: "table: 10,000 pages, 1 million rows"}
+  a: {t: "Read everything", s: "?"}
+  b: {t: "With the index", s: "?"}
+  c: {t: "Statistics", s: "customer 42: about 200 rows"}
+  w: {t: "Plan", s: "", k: actor}
+steps:
+- {t: "First the planner asks the statistics how many rows to expect. [[E|needs to estimate the number of rows retrieved by a query]]", on: "q c", fl: "c>q"}
+- {t: "Read everything: 10,000 pages in sequence and look at each of a million rows. That is expensive. [[E|(disk pages read * seq_page_cost) + (rows scanned * cpu_tuple_cost)]]", on: "q a", fl: "q>a", set: {a: {s: "10,000 + 12,500 = 22,500"}}}
+- {t: "With the index: about 200 jumps, each at 4. [[C|Sets the planner's estimate of the cost of a non-sequentially-fetched disk page]]", on: "q b", fl: "q>b", set: {b: {s: "about 800", c: mem}}}
+- {t: "The index wins. If the customer had 500,000 orders, it would be the other way round. [[A|the one that is (estimated to be) the cheapest is chosen]]", on: "b w", fl: "b>w", set: {w: {s: "Index scan"}}}
+
+@ statistics | What the planner knows about your data | Query processing
+sum: **ANALYZE takes a sample from each table and notes how the values are distributed.** All estimates of the planner depend on these notes. [[E|Entries in pg_statistic are updated by the ANALYZE and VACUUM ANALYZE commands, and are always approximate even when freshly updated]]
+src: E=d:perform S=d:planstats A=d:ref/analyze N=s:commands/analyze.c C=d:config V=d:system-views M=d:maintenance U=d:ref/pgupgrade
+rel: planner, autovacuum, explain, joins, data-directory
+par: default_statistics_target, autovacuum_analyze_threshold, autovacuum_analyze_scale_factor
+# plain
+Before an election nobody asks all voters. A few thousand are enough for a good forecast. ANALYZE does the same: with the default settings it takes a sample of 30,000 rows, no matter how large the table is. [[A|For large tables, ANALYZE takes a random sample of the table contents, rather than examining every row]] [[N|Stage one selects up to targrows random blocks (or all blocks, if there aren't so many).]] [[N|stats->minrows = 300 * stats->attstattarget;]] [[A|The largest statistics target among the columns being analyzed determines the number of table rows sampled to prepare the statistics.]]
+For each column it notes: [[E|the maximum number of entries in the most_common_vals and histogram_bounds arrays for each column]]
+- how many cells are empty, and how many different values there are, [[V|Fraction of column entries that are null]] [[V|the estimated number of distinct values in the column]]
+- the most common values and how common they are, [[V|A list of the most common values in the column]]
+- for the rest a division into groups of equal size, a histogram, [[V|A list of values that divide the column's values into groups of approximately equal population]]
+- whether the rows on disk are in the order of this column. [[V|Statistical correlation between physical row ordering and logical ordering of the column values]]
+The forecast goes wrong where values belong together. "City = Vienna" and "country = Austria" is no stronger condition than "city = Vienna" alone. But the planner multiplies both and expects far too few rows. [[E|The planner normally assumes that multiple conditions are independent of each other, an assumption that does not hold when column values are correlated]]
+# ops
+- **{autovacuum|Autovacuum} runs ANALYZE** after about 10% of the rows have changed. After a large import start it yourself. [[C|The default is 0.1 (10% of table size)]] [[E|Whenever you have significantly altered the distribution of data within a table, running ANALYZE is strongly recommended]]
+- **Partitioned tables:** autovacuum analyzes only the partitions, not the parent. Run `ANALYZE parent` from time to time. [[M|Partitioned tables do not directly store tuples and consequently are not processed by autovacuum]]
+- **More detail** for a column with very uneven data: `ALTER TABLE t ALTER c SET STATISTICS 1000`. The default is 100, that is up to 100 common values and 100 groups. [[C|Sets the default statistics target for table columns without]] [[E|Raising the limit might allow more accurate planner estimates to be made, particularly for columns with irregular data distributions]] [[A|The target value sets the maximum number of entries in the most-common-value list and the maximum number of bins in the histogram.]] [[A|The default target value is 100]]
+- **Columns that belong together:** `CREATE STATISTICS`. Then ANALYZE also looks at the combination. [[E|PostgreSQL has the ability to compute multivariate statistics]]
+- **After a major upgrade** `pg_upgrade` takes most of these statistics along. The counters for autovacuum are not included. Run `vacuumdb --all --analyze-only` afterwards. [[U|pg_upgrade will transfer most optimizer statistics from the old cluster to the new cluster]] [[U|use vacuumdb --all --analyze-only to ensure all relations have updated cumulative statistics for triggering vacuum and analyze]]
+```sql
+CREATE STATISTICS s_place (dependencies, ndistinct, mcv)
+  ON city, country FROM customers;
+ANALYZE customers;
+SELECT n_distinct, most_common_vals, correlation
+FROM pg_stats WHERE tablename = 'customers' AND attname = 'city';
+```
+# dev
+- **The sample** is taken in two stages: first random pages, then random rows from them. [[N|As of May 2004 we use a new two-stage method]]
+- **How 300 came about.** For 100 groups the code takes 300 times 100 rows. A paper from 1998 shows that this is enough, almost independent of the size of the table. [[N|"Random sampling for histogram construction: how much is enough?"]] [[N|Note that because of the log function, the dependence on n is quite weak]] [[N|Proceedings of ACM SIGMOD International Conference on Management of Data, 1998, Pages 436-447.]] [[N|stats->minrows = 300 * stats->attstattarget;]]
+- **An example.** `x < 1000` is looked up in the histogram: which groups lie below 1000 completely, and which part of the next one? That gives the share, times the number of rows. [[S|selectivity = (1 + (1000 - bucket[2].min)/(bucket[2].max - bucket[2].min))/num_buckets]]
+- **Several conditions** are multiplied. [[S|the planner assumes that the two conditions are independent, so that the individual selectivities of the clauses can be multiplied together]]
+- **The size of the table** is taken from the file at planning time. The old row count is scaled to it. [[S|If that is different from relpages then reltuples is scaled accordingly]]
+# scene
+rows: ["t", "a", "n", "p"]
+nodes:
+  t: {t: "Table, 50 million rows", c: disk, k: strip, cells: "p1|p2|p3|p4|p5|p6|p7|p8"}
+  a: {t: "ANALYZE", s: "", k: actor}
+  n: {t: "Notes in pg_statistic", s: "empty"}
+  p: {t: "Planner", s: "city = 'Vienna': how many?"}
+steps:
+- {t: "ANALYZE picks random pages and random rows from them, 30,000 in total. [[N|two-stage method]]", on: "a t", fl: "t>a", set: {t: {cells: "p1|p2^|p3|p4^|p5|p6|p7^|p8"}, a: {s: "30,000 rows"}}}
+- {t: "It counts: Vienna is found in 4% of the sample. [[V|A list of the frequencies of the most common values]]", on: "a n", fl: "a>n", set: {n: {s: "Vienna 4%, Graz 1%, ..."}}}
+- {t: "The planner looks it up and multiplies: 4% of 50 million are 2 million rows. [[S|the selectivity is merely the corresponding entry in the list of most common frequencies (MCFs)]]", on: "n p", fl: "n>p", set: {p: {s: "about 2 million rows"}}}
+
+@ scans | Three ways to read a table | Query processing
+sum: **Read everything, follow an index row by row, or first collect addresses and then read in order.** Which one is best depends on how many rows are wanted. [[E|There are different types of scan nodes for different table access methods: sequential scans, index scans, and bitmap index scans]]
+src: E=d:perform I=d:indices H=s:access/heap/heapam.c Y=s:access/common/syncscan.c T=s:nodes/tidbitmap.c C=d:config B=r:storage/buffer R=s:storage/aio/read_stream.c A=d:arch-dev X=s:commands/explain.c N=s:executor/nodeBitmapIndexscan.c F=s:storage/buffer/freelist.c
+rel: planner, index-types, btree, index-only-scans, buffer-replacement, aio, hot-updates
+par: enable_seqscan, enable_indexscan, enable_bitmapscan, synchronize_seqscans, work_mem, effective_io_concurrency
+# plain
+You look for a word in a thick book. There are three ways: [[E|sequential scans, index scans, and bitmap index scans]]
+- **Read from front to back.** Slow, but it always works. And if the word is on every second page anyway, nothing is faster. It is called a sequential scan. [[A|There is always the possibility of performing a sequential scan on a relation, so a sequential scan plan is always created]]
+- **Look in the index at the back and open the pages one by one.** Ideal if the word appears three times. With three thousand places you would turn pages back and forth for hours. It is called an index scan. [[E|fetched in index order]]
+- **Write down all page numbers from the index, sort them, and then go through the book once.** Each page is opened only once. It is called a bitmap scan. [[E|sorts the row locations identified by the index into physical order before reading them]]
+# ops
+- **"Seq Scan" is not an error.** For small tables, or if a large part of the rows is needed, it is the best way. [[E|this sample table is too small to bother with an index scan]] [[I|Indexes are more useful when only a few rows need be fetched.]] [[E|on a table that only occupies one disk page, you'll nearly always get a sequential scan plan whether indexes are available or not]]
+- **An index is ignored?** The usual reasons: too many matching rows, old {statistics}, or a function around the column (`lower(name)` needs an index on `lower(name)`). [[I|An index column need not be just a column of the underlying table, but can be a function or scalar expression computed from one or more columns of the table]] [[I|This query can use an index if one has been defined on the result of the lower(col1) function]] [[I|An inaccurate selectivity estimate is due to insufficient statistics.]] [[I|Indexes are more useful when only a few rows need be fetched.]]
+- **"Rows Removed by Filter"** in {explain|EXPLAIN ANALYZE} with a high number: many rows were read for nothing. An index on this column may help. [[E|Rows Removed by Filter]] [[E|Another type of extra information is the number of rows removed by a filter condition:]]
+- **"Heap Blocks: lossy"** in a bitmap scan: `work_mem` was too small for the list of addresses. The scan then only knows the page and must check every row on it. [[X|Show exact/lossy pages for a BitmapHeapScan node]] [[T|we no longer remember individual tuple offsets on a page but only the fact that a particular page needs to be visited]] [[N|XXX should we use less than work_mem for this?]] [[T|rather than rechecking the quals for all tuples on the page as in the lossy-bitmap case]]
+- **Several indexes at once.** A bitmap scan can combine the lists of two indexes with AND and OR. [[I|The bitmaps are then ANDed and ORed together as needed by the query]]
+# dev
+- **Read ahead.** A sequential scan reads in larger pieces and starts reading the next ones before they are needed. See {aio}. [[R|to read neighboring blocks together and ahead of time, with an adaptive look-ahead distance]]
+- **Large tables do not push everything else out of memory.** If a table is larger than a quarter of `shared_buffers`, the scan uses only a small ring of buffers: at least 256 kB, and with the default settings up to about 2 MB, so that reading ahead has room. See {buffer-replacement}. [[H|If the table is large relative to NBuffers, use a bulk-read access strategy and enable synchronized scanning]] [[B|For sequential scans, a 256KB ring is used]] [[F|Thus we start out a minimal size and increase the size further if appropriate.]] [[F|We would like the ring to additionally have space for the configured degree of IO concurrency.]] [[H|scan->rs_nblocks > NBuffers / 4]]
+- **Several scans of the same large table join in.** The second one begins close to where the first one is at the moment, and reads the start later. So most pages are read from disk only once. As a result, rows without ORDER BY may come in a different order. [[Y|when multiple backends run a sequential scan on the same table, we try to keep them synchronized to reduce the overall I/O needed]] [[C|This can result in unpredictable changes in the row ordering returned by queries that have no ORDER BY clause]] [[Y|start new scans close to where the previous scan(s) are]] [[C|a scan might start in the middle of the table and then]] [[Y|The goal is to read each page into shared buffer cache only once]]
+- **The index gives a page and a place.** The scan then checks whether the row is visible, see {mvcc}. [[I|each row retrieval requires fetching data from both the index and the heap]] [[I|it must verify that each retrieved row be]]
+- **The list of a bitmap scan** has one bit per row. If it gets too large, a part of it is reduced to one bit per page. [[T|The "lossy" storage uses one bit per disk page]] [[T|For an exact page, blockno is the page number and bit k of the bitmap represents tuple offset k+1.]] [[T|We actually store both exact pages and lossy chunks in the same hash table, using identical data structures.]]
+# scene
+rows: ["m", "i", "t", "c"]
+nodes:
+  m: {t: "Way", s: "", k: actor}
+  i: {t: "Index: 5 matches", k: strip, cells: "p7|p2|p7|p4|p2"}
+  t: {t: "Table pages", c: disk, k: strip, cells: "p1|p2|p3|p4|p5|p6|p7|p8"}
+  c: {t: "Pages read", s: "0"}
+steps:
+- {t: "Sequential scan: all 8 pages one after the other. The index is not used. [[E|it must scan all the rows of the table]]", on: "m t c", fl: "m>t", set: {m: {s: "sequential"}, t: {cells: "p1^|p2^|p3^|p4^|p5^|p6^|p7^|p8^"}, c: {s: "8, in sequence"}}}
+- {t: "Index scan: in the order of the index. Page 7, page 2, again 7, then 4, again 2. [[E|fetched in index order]]", on: "m i t c", fl: "i>t", set: {m: {s: "index"}, t: {cells: "p1|p2^|p3|p4^|p5|p6|p7^|p8"}, c: {s: "5 jumps, back and forth"}}}
+- {t: "Bitmap scan: first collect the addresses and sort them. [[I|prepares a bitmap in memory giving the locations of table rows]]", on: "m i", set: {m: {s: "bitmap"}, i: {t: "Sorted addresses", cells: "p2|p4|p7"}, t: {cells: "p1|p2|p3|p4|p5|p6|p7|p8"}, c: {s: "0"}}}
+- {t: "Then read each page once, from front to back. [[I|The table rows are visited in physical order, because that is how the bitmap is laid out]]", on: "i t c", fl: "i>t", set: {t: {cells: "p1|p2^|p3|p4^|p5|p6|p7^|p8"}, c: {s: "3, in order"}}}
+
+@ joins | Three ways to join tables | Query processing
+sum: **Look up for each row, build a hash table, or run through two sorted lists.** The planner chooses, mainly by the expected number of rows. [[A|The three available join strategies are]]
+src: A=d:arch-dev E=d:perform H=s:executor/nodeHashjoin.c M=s:executor/nodeMemoize.c C=d:config F=d:ddl K=s:executor/hashjoin.h O=d:xoper V=d:release-19 N=s:executor/nodeHash.c J=s:optimizer/path/joinpath.c P=r:optimizer
+rel: planner, statistics, sorting-hashing, scans, btree, parallel-query, explain
+par: work_mem, hash_mem_multiplier, enable_nestloop, enable_hashjoin, enable_mergejoin, enable_memoize
+# plain
+Two card boxes: customers and orders. For each order you want the name of the customer. There are three ways to do it. [[A|The three available join strategies are]]
+- **Nested loop.** Take the first order, look for the customer, take the second order, look again. Good for ten orders and customers in alphabetical order. Terrible for a million. [[A|This strategy is easy to implement but can be very time consuming]]
+- **Hash join.** First put all customers into pigeonholes by their number. Then go through the orders once, each time with one reach into the right pigeonhole. [[A|the right relation is first scanned and loaded into a hash table, using its join attributes as hash keys]]
+- **Merge join.** Both boxes are sorted by customer number. Go through them side by side, with one finger in each. [[A|Then the two relations are scanned in parallel, and matching rows are combined to form join rows]]
+# ops
+- **The typical accident:** the planner expects 5 rows and takes a nested loop. In reality there are 500,000, and the query runs for hours. You recognise it in {explain|EXPLAIN ANALYZE} by a very large number of `loops`. The cure is better {statistics}. [[E|the loops value reports the total number of executions of the node]] [[E|the estimated row counts are reasonably close to reality]]
+- **An index on the join column** makes the nested loop fast. For a foreign key you should create one yourself. [[A|if the right relation can be scanned with an index scan, this can be a good strategy]] [[F|it is often a good idea to index the referencing columns too]]
+- **"Batches: 8"** at a Hash node: the hash table did not fit into `work_mem`, and parts went to disk. More `work_mem` for this query helps. [[H|If the inner side tuples of a hash join do not fit in memory, the hash join can be executed in multiple batches]] [[E|If the number of batches exceeds one, there will also be disk space usage involved]]
+- **Hash tables may use twice** `work_mem` (`hash_mem_multiplier`). [[C|The default value is 2.0]]
+# dev
+- **Pieces ("batches").** If the inner table is too large, both tables are divided by the hash value into 2, 4, 8 … pieces. Piece by piece is then joined. The rest waits in temporary files. [[H|The number of batches is always a power of two, so an increase in the number of batches doubles it]] [[H|Save it in the corresponding outer-batch file]]
+- **It can grow while running.** If the estimate was too low, the number of pieces is doubled during the work. [[H|The query executor measures the real size of the hashtable and increases the number of batches if the hashtable grows too large]]
+- **Very common values** get their own small table in memory, so that their rows need no detour over the disk. [[H|Find the corresponding bucket for this tuple in the main hash table or skew hash table]] [[K|tuples with these hash values are effectively handled as part of the first batch and will never go to disk.]] [[N|Set up for skew optimization if we can identify the most common values (MCVs) of the outer relation's join key.]]
+- **Memoize.** A nested loop can keep the last results. If the same customer comes again, no lookup is needed. [[M|can fetch tuples from the cache rather than having to re-scan the inner node all over again]]
+- **Hash join only works with "="**, a nested loop with any condition. [[O|it never makes sense to specify HASHES for operators that do not represent some form of equality]] [[J|We always generate a nestloop path for each available outer path.]]
+- **`WHERE EXISTS` and `NOT EXISTS`** can become joins too, "semi" and "anti". New in version 19: `NOT IN` as well, if no NULLs can occur. [[V|Allow NOT IN clauses to be converted to more efficient ANTI JOINs when NULLs are not present]] [[P|IN or EXISTS WHERE clauses that were converted to semijoins or antijoins]]
+# scene
+rows: ["o", "h", "k", "r"]
+nodes:
+  o: {t: "Orders", c: disk, k: strip, cells: "42|17|42|99"}
+  h: {t: "Pigeonholes in memory", c: mem, k: strip, cells: ".|.|."}
+  k: {t: "Customers", c: disk, k: strip, cells: "17 Ana|42 Bo|99 Cem"}
+  r: {t: "Result", s: ""}
+steps:
+- {t: "Hash join: first the smaller table is read completely and put into pigeonholes. [[A|the right relation is first scanned and loaded into a hash table]]", on: "k h", fl: "k>h", set: {k: {cells: "17 Ana^|42 Bo^|99 Cem^"}, h: {cells: "17 Ana|42 Bo|99 Cem"}}}
+- {t: "Then the first order, customer 42. One reach is enough. [[A|the appropriate values of every row found are used as hash keys to locate the matching rows in the table]]", on: "o h r", fl: "o>h h>r", set: {o: {cells: "42^|17|42|99"}, h: {cells: "17 Ana|42 Bo^|99 Cem"}, r: {s: "42 Bo"}}}
+- {t: "And so on. Every order is touched exactly once. [[A|Next the left relation is scanned]]", on: "o h r", fl: "o>h h>r", set: {o: {cells: "42^|17^|42^|99^"}, h: {cells: "17 Ana^|42 Bo^|99 Cem^"}, r: {s: "42 Bo, 17 Ana, 42 Bo, 99 Cem"}}}
+
+@ sorting-hashing | Sorting and grouping | Query processing
+sum: **What fits into `work_mem` is done in memory. If it does not fit, temporary files are used, piece by piece.** That is slower, but it works with little memory. [[T|Large amounts are sorted using temporary files and a standard external sort algorithm]] [[C|A transaction attempting to exceed this limit will be canceled.]] [[C|maximum amount of memory to be used by a query operation (such as a sort or hash table) before writing to temporary disk files.]]
+src: T=s:utils/sort/tuplesort.c J=d:indices I=s:executor/nodeIncrementalSort.c G=s:executor/nodeAgg.c C=d:config E=d:perform M=d:monitoring R=d:release-19
+rel: local-memory, joins, explain, btree, index-builds, scans
+par: work_mem, hash_mem_multiplier, log_temp_files, temp_file_limit, enable_incremental_sort, enable_hashagg
+# plain
+You sort a thousand letters by postcode, but your desk only has room for a hundred. So you take a hundred, sort them and put them on a pile. Then the next hundred, until there are ten sorted piles. At the end you always look only at the top letter of each pile and take the smallest one. [[T|If we do exceed workMem, we begin to emit tuples into sorted runs in temporary tapes]] [[T|we repeatedly output the smallest tuple and replace it with the next tuple from its source tape]]
+For "how many letters per town" you need no sorting at all. A sheet of paper with one line per town and tally marks is enough. This is **hash aggregation**. Only if there are too many towns for the sheet does it get difficult. [[G|if the hash table memory exceeds the limit (see hash_agg_check_limits()), we enter "spill mode"]]
+# ops
+- **`external merge  Disk: …`** in {explain|EXPLAIN ANALYZE} means: memory was not enough. [[E|The Sort node shows the sort method used (in particular, whether the sort was in-memory or on-disk)]] [[T|return "external merge";]]
+- **Raise `work_mem` with care.** The default 4 MB is small. But the value applies to every single sort and every hash table, of every session, at the same time. Set it only for the large report: `SET LOCAL work_mem = '256MB'`. [[C|a complex query might perform several sort and hash operations at the same time]] [[C|several running sessions could be doing such operations concurrently]] [[C|The default value is four megabytes (4MB).]]
+- **Find the culprits:** `log_temp_files = 0` logs every temporary file. `pg_stat_database` counts them. [[C|A value of zero logs all temporary file information]] [[M|Number of temporary files created by queries in this database]]
+- **Protect the disk:** `temp_file_limit` ends a query that writes too much. [[C|A transaction attempting to exceed this limit will be canceled]]
+- **Better than sorting is not having to sort:** an index in the right order delivers sorted rows. [[J|This allows a query's ORDER BY specification to be honored without a separate sorting step]]
+# dev
+- **In memory** quicksort or, new in version 19, radix sort. [[T|now we always use quicksort or radix sort for run generation]] [[R|Improve sort performance using radix sort (John Naylor)]]
+- **For `ORDER BY … LIMIT 10`** only the ten best rows are kept. It is called "top-N heapsort" and needs hardly any memory. [[T|Check if it's time to switch over to a bounded heapsort]]
+- **Merging** many piles in one go. The more memory, the more piles at the same time. [[T|a balanced k-way merge]] [[T|with large workMem we can have many tapes]]
+- **Incremental sort.** If the data is already sorted by the first column, only the small groups with the same first value need to be sorted. [[I|an optimized variant of multikey sort for cases when the input is already sorted by a prefix of the sort keys]]
+- **Hash aggregation over the limit:** groups already on the sheet go on. Rows with new groups are written to files and processed afterwards. [[G|we advance the transition states only for groups already in the hash table]] [[G|we instead spill them to disk to be processed later]]
+# scene
+rows: ["i", "m", "a b", "o"]
+nodes:
+  i: {t: "Input", c: disk, k: strip, cells: "7|3|9|1|8|2"}
+  m: {t: "work_mem, room for 3", c: mem, k: strip, cells: ".|.|."}
+  a: {t: "Pile 1 on disk", c: disk, k: strip, cells: ".|.|."}
+  b: {t: "Pile 2 on disk", c: disk, k: strip, cells: ".|.|."}
+  o: {t: "Result", k: strip, cells: ".|.|.|.|.|."}
+steps:
+- {t: "Three values fit into memory. They are sorted and written away as the first pile. [[T|we begin to emit tuples into sorted runs]]", on: "i m a", fl: "i>m m>a", set: {i: {cells: "7^|3^|9^|1|8|2"}, m: {cells: "3|7|9"}, a: {cells: "3+|7+|9+"}}}
+- {t: "Then the next three. [[T|we begin a new run with a new output tape]]", on: "i m b", fl: "i>m m>b", set: {i: {cells: "7~|3~|9~|1^|8^|2^"}, m: {cells: "1|2|8"}, b: {cells: "1+|2+|8+"}}}
+- {t: "Merging: compare the top of both piles, 3 and 1. The 1 is smaller. [[T|we use a heap containing just the frontmost tuple from each source run]]", on: "a b o", fl: "b>o", set: {m: {cells: "3|1|."}, a: {cells: "3^|7+|9+"}, b: {cells: "1^|2+|8+"}, o: {cells: "1|.|.|.|.|."}}}
+- {t: "Always take the smallest one, until both piles are empty. [[T|When the heap empties, the merge is complete]]", on: "a b o", fl: "a>o b>o", set: {m: {cells: ".|.|."}, a: {cells: ".|.|."}, b: {cells: ".|.|."}, o: {cells: "1|2|3|7|8|9"}}}
+
+@ parallel-query | Several processes for one query | Query processing
+sum: **For large tables your server process gets helpers. Each one reads other pages, and one collects the results.** [[P|the table's blocks will be divided into ranges and shared among the cooperating processes]] [[P|it must also read all of the tuples generated by the workers]]
+src: P=d:parallel C=d:config G=s:optimizer/path/allpaths.c S=s:utils/misc/postgresql.conf.sample
+rel: planner, processes, joins, sorting-hashing, explain, index-builds
+par: max_parallel_workers_per_gather, max_parallel_workers, max_worker_processes, min_parallel_table_scan_size, parallel_setup_cost, parallel_tuple_cost, parallel_leader_participation
+# plain
+To count the people in a stadium, one person walks along all rows. With three people it goes three times as fast: each one counts a block, then fetches the next one, and at the end the sums are added up. [[P|Each worker process will complete the scanning of its given range of blocks before requesting an additional range of blocks]]
+It pays off if there is much to count and little to tell. If everybody had to report every single name, the one who writes them down would be the bottleneck. [[P|Queries that touch a large amount of data but return only a few rows to the user will typically benefit most]]
+# ops
+- **Default: two helpers** at each place where a plan collects results (`max_parallel_workers_per_gather`), together with your own process that makes three. Most plans have only one such place. For all queries together there are at most 8. [[C|Sets the maximum number of workers that can be started by a single Gather or Gather Merge node]] [[S|max_parallel_workers_per_gather = 2]] [[S|max_parallel_workers = 8]] [[C|Sets the maximum number of workers that can be started by a single Gather or Gather Merge node.]]
+- **"Workers Planned: 2, Workers Launched: 0":** all helpers were busy. The query then runs alone, with a plan that was made for several. [[P|it is possible for a parallel query to run with fewer workers than planned, or even with no workers at all]] [[P|this can result in poor query performance]]
+- **Every process has its own `work_mem`.** Four helpers may need five times as much memory. [[C|a parallel query using 4 workers may use up to 5 times as much CPU time, memory, I/O bandwidth, and so forth]]
+- **Not parallel:** queries that write (except, for example, the reading part of `CREATE TABLE … AS`), cursors, and queries with functions marked `PARALLEL UNSAFE`. That is the default for your own functions. [[P|The query writes any data or locks any database rows]] [[P|a cursor created using DECLARE CURSOR will never use a parallel plan]] [[P|user-defined functions are marked PARALLEL UNSAFE by default]] [[P|the following commands, which create a new table and populate it, can use a parallel plan for the underlying SELECT part of the query]]
+- **Many short queries?** Then it brings little. A starting process costs time. [[C|Sets the planner's estimate of the cost of launching parallel worker processes]]
+# dev
+- **Gather** is the place where everything comes together. The part of the plan below it is executed by several processes that share the work, the part above it by one. `Gather Merge` keeps the order of sorted rows. [[P|only the portion of the plan below it will run in parallel]] [[P|the leader is performing an order-preserving merge]] [[P|Every background worker process that is successfully started for a given parallel query will execute the parallel portion of the plan.]]
+- **When?** The table must have at least 8 MB. Each time it is three times larger, one more helper is considered. [[C|The default is 8 megabytes (8MB)]] [[G|heap_parallel_threshold * 3]]
+- **Aggregates in two steps.** Each process counts for itself, the leader adds up ("Partial" and "Finalize"). [[P|PostgreSQL supports parallel aggregation by aggregating in two stages]]
+- **Parallel hash join.** All build one common hash table instead of one each. [[P|the inner side is a parallel hash that divides the work of building a shared hash table over the cooperating processes]]
+- **Your own process works too,** as long as it is not busy collecting. [[P|the leader may be almost entirely occupied with reading the tuples generated by the workers]]
+# scene
+rows: ["t", "a b c", "g"]
+nodes:
+  t: {t: "Table", c: disk, k: strip, cells: "1|2|3|4|5|6"}
+  a: {t: "Leader", s: "0", k: actor}
+  b: {t: "Worker 1", s: "0", k: actor}
+  c: {t: "Worker 2", s: "0", k: actor}
+  g: {t: "Gather", s: "SELECT count(*)"}
+steps:
+- {t: "The table is divided into ranges. Each process takes one. [[P|the table's blocks will be divided into ranges]]", on: "t a b c", fl: "t>a t>b t>c", set: {t: {cells: "1^|2^|3^|4|5|6"}, a: {s: "range 1"}, b: {s: "range 2"}, c: {s: "range 3"}}}
+- {t: "Whoever is done takes the next free range. [[P|before requesting an additional range of blocks]]", on: "t a b c", fl: "t>a t>b t>c", set: {t: {cells: "1~|2~|3~|4^|5^|6^"}, a: {s: "counted 310"}, b: {s: "counted 290"}, c: {s: "counted 300"}}}
+- {t: "Each one reports only its own sum. The leader adds them up. [[P|the partial results are transferred to the leader via Gather or Gather Merge]]", on: "a b c g", fl: "a>g b>g c>g", set: {g: {s: "900"}}}
+
+@ plan-cache | Prepared statements | Query processing
+sum: **A prepared statement is planned with your values five times. Then PostgreSQL checks whether one plan for all values is good enough.** [[R|The current rule for this is that the first five executions are done with custom plans and the average estimated cost of those plans is calculated]] [[R|Then a generic plan is created and its estimated cost is compared to the average custom-plan cost]]
+src: R=d:ref/prepare S=s:utils/cache/plancache.c E=d:ref/explain Y=d:system-views W=d:plpgsql
+rel: query-lifecycle, planner, statistics, connections, explain
+par: plan_cache_mode
+# plain
+A tailor can take new measurements for every suit. It fits perfectly, but it takes time. Or there is a standard size. After five customers the tailor compares: were the made-to-measure suits really so much better? If not, everybody gets the standard size from now on. [[R|Use of a generic plan avoids planning overhead, but in some situations a custom plan will be much more efficient to execute because the planner can make use of knowledge of the parameter values]]
+It becomes a problem if customers are very different. For the customer with three orders the index is right, for the wholesaler with three million it is wrong. The standard plan does not know who is coming. [[R|A generic plan is the same across all executions]]
+# ops
+- **"Fast five times, then slow":** that is this rule. Try `SET plan_cache_mode = force_custom_plan`. [[R|This heuristic can be overridden, forcing the server to use either generic or custom plans]]
+- **Which kind was used?** `EXPLAIN EXECUTE` shows `$1` instead of the value if it is the general plan. `pg_prepared_statements` counts both kinds. [[R|If a generic plan is in use, it will contain parameter symbols $n]] [[Y|Number of times generic plan was chosen]] [[Y|Number of times custom plan was chosen]]
+- **Look at the general plan directly:** `EXPLAIN (GENERIC_PLAN) SELECT … WHERE id = $1`. [[E|Allow the statement to contain parameter placeholders like $1, and generate a generic plan that does not depend on the values of those parameters]]
+- **Connection poolers.** A prepared statement belongs to one connection. If the pooler gives you another one, it is not there, unless the pooler takes care of it. [[R|Prepared statements only last for the duration of the current database session]]
+- **There is no plan cache for all sessions.** Each connection plans for itself. [[R|This also means that a single prepared statement cannot be used by multiple simultaneous database clients]]
+# dev
+- **The rule in the code:** without parameters always the general plan. Up to five times a special one. Then the general one, if it costs less than the average of the special ones, including the cost of planning. [[S|Otherwise, never any point in a custom plan if there's no parameters]] [[S|Generate custom plans until we have done at least 5 (arbitrary)]] [[S|Prefer generic plan if it's less expensive than the average custom plan]]
+- **A stored plan becomes invalid** when a table is changed or new statistics arrive. [[S|tracking whether cached plans need to be invalidated because of schema changes in the objects they depend on]] [[R|whenever database objects used in the statement have undergone definitional (DDL) changes or their planner statistics have been updated since the previous use of the prepared statement]]
+- **PL/pgSQL** uses the same store for the SQL statements in a function. The exception is `EXECUTE`: such a statement is planned anew each time. [[W|PL/pgSQL may cache and re-use the execution plan for the command]] [[W|Also, there is no plan caching for commands executed via EXECUTE.]]
+# scene
+rows: ["q", "c g", "p"]
+nodes:
+  q: {t: "EXECUTE orders_of(42)", s: "execution 1", k: actor}
+  c: {t: "Made to measure", s: "", k: strip, cells: ".|.|.|.|."}
+  g: {t: "Standard plan", s: "not there yet", c: ghost}
+  p: {t: "Used", s: ""}
+steps:
+- {t: "Execution 1 to 5: planned anew with the real value each time. The costs are remembered. [[R|the first five executions are done with custom plans]]", on: "q c p", fl: "q>c c>p", set: {q: {s: "execution 5"}, c: {cells: "52|49|51|50|48"}, p: {s: "made to measure"}}}
+- {t: "Execution 6: now a standard plan is made too, and the costs are compared. [[R|Then a generic plan is created and its estimated cost is compared to the average custom-plan cost]]", on: "q c g", fl: "q>g", set: {q: {s: "execution 6"}, g: {s: "cost 50", c: mem}}}
+- {t: "It is no worse than the average. From now on it is used, and no planning is needed any more. [[R|Subsequent executions use the generic plan if its cost is not so much higher than the average custom-plan cost]]", on: "g p", fl: "g>p", set: {p: {s: "standard plan"}}}
+
+@ explain | Reading a plan | Query processing
+sum: **`EXPLAIN` shows the plan. `EXPLAIN ANALYZE` also executes it and shows what really happened.** Read it from the inside to the outside, and look first for the place where estimate and reality differ. [[E|EXPLAIN actually executes the query, and then displays the true row counts and true run time accumulated within each plan node, along with the same estimates that a plain EXPLAIN shows]] [[E|whether the estimated row counts are reasonably close to reality]]
+src: E=d:perform X=d:ref/explain A=d:auto-explain P=s:commands/explain.c C=d:config R=d:arch-dev L=d:release-19
+rel: planner, statistics, scans, joins, sorting-hashing, plan-cache, shared-buffers
+par: track_io_timing, compute_query_id, log_min_duration_statement
+# plain
+A plan is a tree. At the bottom, tables are read. Further up, rows are joined, sorted, counted. At the top the result comes out. In the output, "further down" means "further indented". [[E|Nodes at the bottom level of the tree are scan nodes: they return raw rows from a table]]
+Each step has a line with two brackets. The first is the forecast, the second is the truth: [[E|displays the true row counts and true run time accumulated within each plan node]] [[P|rows=%.2f loops=%.0f)]] [[E|(actual time=0.030..1.995 rows=7000.00 loops=1)]]
+```
+Nested Loop  (cost=0.43..85.10 rows=5 width=48)
+             (actual time=0.031..912.400 rows=240000.00 loops=1)
+```
+Five rows were expected, 240,000 came. This is where to search. The planner would have chosen another way if it had known. [[E|whether the estimated row counts are reasonably close to reality]]
+# ops
+- **Always with buffers.** With ANALYZE it is on by default. `hit` was in memory, `read` had to be fetched. [[X|the number of shared blocks hit, read, dirtied, and written]] [[X|Include information on buffer usage]] [[X|Buffers information is included by default when ANALYZE is used but otherwise is not included by default.]] [[X|hit means that a read was avoided because the block was found already in cache when needed.]]
+- **Careful: ANALYZE really executes.** For UPDATE or DELETE use `BEGIN; EXPLAIN ANALYZE …; ROLLBACK;`. [[X|Keep in mind that the statement is actually executed when the ANALYZE option is used]] [[X|BEGIN;]]
+- **Mind the `loops`.** Time and rows are averages per execution. For the total, multiply by `loops`. [[E|Multiply by the loops value to get the total time actually spent in the node]]
+- **Four signs of trouble:** [[E|The thing that's usually most important to look for]]
+  - estimate and reality are far apart: {statistics} [[E|reasonably close to reality]]
+  - a high `Rows Removed by Filter`: perhaps an index is missing [[E|Rows Removed by Filter]] [[E|Another type of extra information is the number of rows removed by a filter condition:]]
+  - `Disk:` at a sort or `Batches` above 1: `work_mem` is too small, see {sorting-hashing} [[E|If the number of batches exceeds one, there will also be disk space usage involved]] [[E|The Sort node shows the sort method used (in particular, whether the sort was in-memory or on-disk)]] [[C|maximum amount of memory to be used by a query operation (such as a sort or hash table) before writing to temporary disk files.]]
+  - very many `loops`, many more than expected: perhaps the wrong {joins|join} [[E|the loops value reports the total number of executions of the node]] [[R|if the right relation can be scanned with an index scan, this can be a good strategy.]]
+- **Plans of queries that you cannot repeat:** the module `auto_explain` writes them to the log. [[A|provides a means for logging execution plans of slow statements automatically, without having to run EXPLAIN by hand]]
+- **New in version 19:** `EXPLAIN (ANALYZE, IO)` shows how reading ahead worked. [[X|include information about the prefetch queue]] [[L|option IO to report asynchronous IO activity (Tomas Vondra)]]
+# dev
+- **`cost=0.43..85.10`:** until the first row, until the last row. The unit is one page read in sequence. [[E|Estimated start-up cost]] [[E|Estimated total cost]] [[E|units of disk page fetches]]
+- **`width`** is the average size of a row in bytes. [[E|Estimated average width of rows output by this plan node (in bytes)]]
+- **Costs contain everything below.** To see what one node costs, subtract the costs of its children. [[E|the cost of an upper-level node includes the cost of all its child nodes]]
+- **Measuring takes time as well.** With many small steps the query runs noticeably slower. `TIMING OFF` helps. [[X|The overhead of repeatedly reading the system clock can slow down the query significantly on some systems]]
+- **Not included:** sending the result to the client. With `SERIALIZE` at least the conversion is measured. [[E|since no output rows are delivered to the client, network transmission costs are not included]] [[E|it can be told to convert the query's output data to displayable form and measure the time needed for that, by specifying the SERIALIZE option]]
+# scene
+rows: ["h", "j", "a b"]
+nodes:
+  h: {t: "Sort", s: "expected 5 rows"}
+  j: {t: "Nested Loop", s: "expected 5 rows"}
+  a: {t: "Seq Scan orders", s: "expected 5 rows"}
+  b: {t: "Index Scan customers", s: "expected 1 row"}
+steps:
+- {t: "Read from the inside. The scan of orders expected 5 rows but found 240,000. The error begins here. [[E|true row counts]]", on: "a", set: {a: {s: "expected 5, real 240,000", c: dirty}}}
+- {t: "For each of these rows the index of customers is searched once: 240,000 loops. [[E|the loops value reports the total number of executions of the node]]", on: "a b j", fl: "a>j b>j", set: {b: {s: "1 row, loops = 240,000", c: dirty}, j: {s: "expected 5, real 240,000", c: dirty}}}
+- {t: "The sort above does not fit into memory any more. All of this follows from one wrong estimate. [[E|The Sort node shows the sort method used (in particular, whether the sort was in-memory or on-disk)]]", on: "j h", fl: "j>h", set: {h: {s: "Disk: 38 MB", c: dirty}}}
+- {t: "After ANALYZE the estimate is right, and the planner takes a hash join. [[E|make good choices of query plans]]", on: "a b j h", set: {a: {s: "expected 238,000", c: mem}, b: {t: "Seq Scan customers", s: "loops = 1", c: mem}, j: {t: "Hash Join", s: "expected 238,000", c: mem}, h: {s: "expected 238,000", c: mem}}}
+
+@ jit | Compiling a query to machine code | Query processing
+sum: **For long calculations PostgreSQL can translate parts of a query into machine code while it runs.** In version 19 this is off by default. [[J|the process of turning some form of interpreted program evaluation into a native program, and doing so at run time]] [[V|Change JIT to be disabled by default]]
+src: J=d:jit C=d:config R=r:jit V=d:release-19
+rel: explain, planner, parallel-query, row-format, query-lifecycle
+par: jit, jit_above_cost, jit_inline_above_cost, jit_optimize_above_cost
+# plain
+Normally the server works like somebody with a recipe book: read the line, do it, read the next line. For ten million rows the same ten lines are read ten million times. With JIT the recipe is learned by heart first. Then everything goes faster, but learning takes time. [[J|instead of using general-purpose code that can evaluate arbitrary SQL expressions to evaluate a particular SQL predicate like WHERE a.col = 3, it is possible to generate a function that is specific to that expression and can be natively executed by the CPU]]
+For a short query the learning takes longer than the cooking. [[J|For short queries the added overhead of performing JIT compilation will often be higher than the time it can save]]
+# ops
+- **Up to version 18 it was on.** If a query sometimes took a second longer without a visible reason, look for a section "JIT" in {explain|EXPLAIN ANALYZE}. [[V|Previously JIT was enabled by default, and activated based on optimizer costs]] [[J|EXPLAIN can be used to see whether JIT is used or not]]
+- **Worth a try for reports** that calculate a lot over many rows: `SET jit = on`. [[J|JIT compilation is beneficial primarily for long-running CPU-bound queries]]
+- **It decides by the estimated cost,** not by time. A wrong estimate also switches it on for the wrong queries. [[J|The estimated cost of the query will be compared with the setting of jit_above_cost]] [[C|The default is 100000]]
+- **It needs LLVM.** This part lies in a library of its own, so that distributors can offer it as a separate package. [[J|using LLVM when PostgreSQL is built with --with-llvm]] [[R|To avoid the main PostgreSQL binary directly depending on LLVM, which would prevent LLVM support being independently installed by OS package managers]]
+# dev
+- **Two things are translated:** calculating expressions, and taking apart rows from the page. [[J|support for accelerating expression evaluation and tuple deforming]]
+- **Three decisions by cost:** from 100,000 on compile. Two more have the same default, 500,000: build small functions into the code, and optimize it thoroughly. [[J|short functions and operators used in the query will be inlined]] [[J|expensive optimizations are applied to improve the generated code]] [[C|The default is 100000.]] [[J|Two further decisions are then needed.]]
+- **The decision is made when planning.** For a {plan-cache|prepared statement} with a general plan, the settings at that moment count. [[J|These cost-based decisions will be made at plan time, not execution time]]
+# scene
+rows: ["q", "a b", "t"]
+nodes:
+  q: {t: "Sum over many rows", s: "", k: actor}
+  a: {t: "Without JIT", k: gauge, v: 0, max: 100, s: "time"}
+  b: {t: "With JIT", k: gauge, v: 0, max: 100, s: "time"}
+  t: {t: "Note", s: "the numbers only show the idea"}
+steps:
+- {t: "A short query. Compiling alone takes longer than the whole work. [[J|the added overhead of performing JIT compilation will often be higher than the time it can save]]", on: "q a b", set: {q: {s: "1,000 rows"}, a: {v: 3}, b: {v: 20}}}
+- {t: "A long query with much calculation. Now the compiling hardly matters, and every row is quicker. [[J|JIT compilation is beneficial primarily for long-running CPU-bound queries]]", on: "q a b", set: {q: {s: "100 million rows"}, a: {v: 95}, b: {v: 65}}}
+
+@ partitioning | One large table, many small ones | Query processing
+sum: **A partitioned table is only a name. The rows are in many smaller tables, for example one per month.** Queries read only the parts they need, and old data goes away in an instant. [[D|The partitioned table itself is a "virtual" table having no storage of its own]] [[D|it allows this otherwise painful task to be executed nearly instantaneously]]
+src: D=d:ddl M=d:maintenance A=d:ref/alter_table R=d:ref/create_table
+rel: vacuum, statistics, planner, index-types, scans, heavyweight-locks
+par: enable_partition_pruning, enable_partitionwise_join, enable_partitionwise_aggregate
+# plain
+A company keeps its receipts in folders, one folder per month. Whoever looks for something from May opens only the May folder. After ten years nobody goes through all receipts to remove the old ones. The old folders are simply thrown away. [[D|Dropping an individual partition using DROP TABLE, or doing ALTER TABLE DETACH PARTITION, is far faster than a bulk operation]]
+There are three ways to divide: by **range** (month), by **list** (country), by **hash** (evenly, if nothing else fits). [[D|Range Partitioning]] [[D|List Partitioning]] [[D|Hash Partitioning]]
+# ops
+- **When is it worth it?** The manual says: when the table is larger than the memory of the server. The best reason is getting rid of old data. [[D|a rule of thumb is that the size of the table should exceed the physical memory of the database server]] [[D|These commands also entirely avoid the VACUUM overhead caused by a bulk DELETE]]
+- **The key must be in the query.** `WHERE day = '2026-12-24'` opens one part. A query without the day opens all of them. [[D|the planner will examine the definition of each partition and prove that the partition need not be scanned because it could not contain any rows meeting the query's WHERE clause]] [[D|prove that the partition need not be scanned because it could not contain any rows meeting the query's WHERE clause]]
+- **Primary key and unique constraints must contain the partition key.** [[D|the constraint's columns must include all of the partition key columns]]
+- **Not too many.** Up to a few thousand parts work well if each query needs only a few of them. If many remain, planning gets slow. And every session needs memory for each part it touches. [[D|Too many partitions can mean longer query planning times and higher memory consumption during both query planning and execution]] [[D|The query planner is generally able to handle partition hierarchies with up to a few thousand partitions fairly well]] [[D|Planning times become longer and memory consumption becomes higher when more partitions remain after the planner performs partition pruning.]] [[D|each partition requires its metadata to be loaded into the local memory of each session that touches it.]]
+- **Add and remove without blocking:** `DETACH PARTITION … CONCURRENTLY` (not possible if there is a default part). For `ATTACH`, create a matching CHECK constraint before, then the table need not be read through. [[D|DETACH PARTITION measurement_y2006m02 CONCURRENTLY]] [[D|it is recommended to avoid this scan by creating a CHECK constraint matching the expected partition constraint on the table prior to attaching it]] [[A|it runs using a reduced lock level to avoid blocking other sessions that might be accessing the partitioned table.]] [[A|CONCURRENTLY cannot be run in a transaction block and is not allowed if the partitioned table contains a default partition.]]
+- **Remember to run ANALYZE on the parent.** {autovacuum|Autovacuum} does not do it. [[M|Partitioned tables do not directly store tuples and consequently are not processed by autovacuum]]
+```sql
+CREATE TABLE events (day date NOT NULL, msg text) PARTITION BY RANGE (day);
+CREATE TABLE events_2026_12 PARTITION OF events
+  FOR VALUES FROM ('2026-12-01') TO ('2027-01-01');
+```
+# dev
+- **Leaving parts out ("pruning")** happens twice: when planning, and again when executing, once the values are known. Parts left out when planning are simply missing in EXPLAIN. For those left out when executing it shows "Subplans Removed" or "never executed". [[D|Partition pruning can be performed not only during the planning of a given query, but also during its execution]] [[D|When the planner can prove this, it excludes (prunes) the partition from the query plan.]]
+- **The upper bound does not belong to it.** `TO ('2027-01-01')` means: before the 1st of January. [[D|range upper bounds are treated as exclusive bounds]]
+- **An index on the parent** is only a template. Each part has its own, smaller one. [[D|the actual data is in child indexes on the individual partition tables]]
+- **If the key changes,** the row moves to another part. [[D|will cause it to be moved into a different partition]]
+- **A default part** takes the rows that fit nowhere else. Without it, such an INSERT is an error. [[D|Inserting data into the parent table that does not map to one of the existing partitions will cause an error]] [[D|if the partitioned table has a DEFAULT partition]] [[R|A partition key value not fitting into any other partition of the given parent will be routed to the default partition.]]
+# scene
+rows: ["q", "p", "a b c d"]
+nodes:
+  q: {t: "Query", s: "", k: actor}
+  p: {t: "events", s: "only a name"}
+  a: {t: "2026-09", c: disk, s: "80 GB"}
+  b: {t: "2026-10", c: disk, s: "82 GB"}
+  c: {t: "2026-11", c: disk, s: "79 GB"}
+  d: {t: "2026-12", c: disk, s: "75 GB"}
+steps:
+- {t: "A new row is routed to its part by its date. [[D|All rows inserted into a partitioned table will be routed to the appropriate one of the partitions based on the values of the partition key column(s)]]", on: "q p d", fl: "q>p p>d", set: {q: {t: "INSERT", s: "day = 2026-12-30"}, d: {s: "75 GB", c: dirty}}}
+- {t: "A query for November opens one of four parts. [[D|prove that the partition need not be scanned]]", on: "q p c", fl: "q>p p>c", set: {q: {t: "SELECT", s: "day in November"}, d: {c: disk}, a: {c: ghost}, b: {c: ghost}}}
+- {t: "September is no longer needed. DROP TABLE removes 80 GB at once, without vacuum. [[D|entirely avoid the VACUUM overhead caused by a bulk DELETE]]", on: "q a", fl: "q>a", set: {q: {t: "DROP TABLE", s: "events_2026_09"}, a: {s: "gone", c: ghost}, b: {c: disk}}}

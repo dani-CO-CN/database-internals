@@ -1,0 +1,252 @@
+@ streaming-replication | A second server that follows | Replication
+sum: **A standby server receives the log of the primary and repeats it, without end.** So it stays an exact copy, usually only moments behind. [[H|The standby connects to the primary, which streams WAL records to the standby as they're generated, without waiting for the WAL file to be filled]] [[H|This delay is however much smaller than with file-based log shipping, typically under one second]]
+src: H=d:high-availability R=s:replication/walreceiver.c S=s:replication/walsender.c M=d:monitoring B=d:ref/pg_basebackup C=d:config V=d:release-19 E=d:ref/create_table
+rel: wal, synchronous-replication, replication-slots, hot-standby, failover, crash-recovery, backup
+par: max_wal_senders, primary_conninfo, wal_keep_size, hot_standby, wal_level, recovery_min_apply_delay
+# plain
+In {wal|the write-ahead log} the server writes down its changes. Tables that are marked as "unlogged", for example, are left out. If you send this log to a second server and it repeats every line, the second one becomes a twin of the first. [[H|Warm and hot standby servers can be kept current by reading a stream of write-ahead log (WAL) records]] [[E|Data written to unlogged tables is not written to the write-ahead log]] [[E|The contents of an unlogged table are also not replicated to standby servers.]]
+It is the same work as after a crash, only that the end of the log never comes. The standby is, so to speak, in permanent {crash-recovery|recovery}. [[H|while the server is in archive recovery or standby mode]] [[H|In standby mode, the server continuously applies WAL received from the primary server.]]
+A twin copies everything: also a wrong DELETE, also all databases, not only one of them. And both must have the same major version. [[H|the hardware architecture must be the same]] [[H|In general, log shipping between servers running different major PostgreSQL release levels is not possible.]]
+# ops
+- **Set it up:** `pg_basebackup -R -D /data -h primary` makes the copy and writes the settings for following. Then start the server. [[B|Creates a standby.signal file and appends connection settings to the postgresql.auto.conf file in the target directory]]
+- **By default the primary does not wait.** If it dies, the last moment may be missing on the standby. If you cannot accept that, see {synchronous-replication}. [[H|Streaming replication is asynchronous by default]] [[H|If the primary server crashes then some transactions that were committed may not have been replicated to the standby server, causing data loss]]
+- **How far behind?** Look at the primary, `pg_stat_replication`. Four positions in the log: sent, written, flushed, applied. [[M|sent_lsn]] [[M|write_lsn]] [[M|flush_lsn]] [[M|replay_lsn]]
+- **Large distance between "sent" and "applied":** the network or the standby is too slow, or the standby is waiting for a query. See {hot-standby}. [[H|might indicate network delay, or that the standby is under heavy load]] [[H|A large difference between pg_last_wal_replay_lsn and the view's flushed_lsn indicates that WAL is being received faster than it can be replayed.]]
+- **A deliberate delay** (`recovery_min_apply_delay = '1h'`) gives you an hour to stop a mistake before it arrives. [[C|it may be useful to have a time-delayed copy of the data, offering opportunities to correct data loss errors]]
+```sql
+SELECT application_name, state, sync_state,
+       pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn)) AS behind
+FROM pg_stat_replication;
+```
+# dev
+- **Three processes.** On the primary a `walsender` for each standby. On the standby a `walreceiver`, which writes the log to disk, and the `startup` process, which applies it. [[H|you will see a walreceiver in the standby, and a corresponding walsender process in the primary]] [[R|to inform the startup process of how far it can proceed with XLOG replay]]
+- **Three sources.** The standby takes the log from the archive, from its own `pg_wal`, or from the connection. If one runs dry, it tries the next. [[H|This loop of retries from the archive, pg_wal, and via streaming replication goes on until the server is stopped or is promoted]]
+- **Never ahead.** The primary sends only what is already safe on its own disk. [[S|all data that's already been written out and fsync'd to disk]]
+- **Standbys can feed other standbys.** That relieves the primary. [[H|allows a standby server to accept replication connections and stream WAL records to other standbys, acting as a relay]]
+- **Read your own writes:** new in version 19, `WAIT FOR LSN` on the standby waits until it has reached a certain position. [[V|Add WAIT command to allow standbys to wait for LSN values to be written, flushed, or replayed]]
+# scene
+rows: ["p", "l1 l2", "d1 d2"]
+nodes:
+  p: {t: "Application", s: "COMMIT", k: actor}
+  l1: {t: "Log of the primary", c: disk, k: strip, cells: "1+|2+|.|."}
+  l2: {t: "Log of the standby", c: disk, k: strip, cells: "1+|2+|.|."}
+  d1: {t: "Data of the primary", k: strip, cells: "1+|2+|.|."}
+  d2: {t: "Data of the standby", k: strip, cells: "1+|2+|.|."}
+steps:
+- {t: "A change is written to the log of the primary, and the application is told: done. [[H|Streaming replication is asynchronous by default]]", on: "p l1 d1", fl: "p>l1 l1>d1", set: {l1: {cells: "1+|2+|3*|."}, d1: {cells: "1+|2+|3*|."}}}
+- {t: "The walsender sends the new piece of the log at once. The walreceiver writes it to disk. [[R|keeps receiving XLOG records and writing them to the disk as long as the connection is alive]]", on: "l1 l2", fl: "l1>l2", set: {p: {s: "done"}, l1: {cells: "1+|2+|3+|."}, l2: {cells: "1+|2+|3*|."}}}
+- {t: "The startup process repeats the change. Only now can a query on the standby see it. [[H|Once the commit record for a transaction is replayed on the standby, the changes made by that transaction will be visible to any new snapshots taken on the standby]]", on: "l2 d2", fl: "l2>d2", set: {l2: {cells: "1+|2+|3+|."}, d2: {cells: "1+|2+|3*|."}}}
+
+@ synchronous-replication | Waiting for the second server | Replication
+sum: **With synchronous replication COMMIT returns only when a second server has the log as well.** Nothing confirmed can then be lost with one server. The price: every COMMIT waits for the network. [[H|each commit of a write transaction will wait until confirmation is received that the commit has been written to the write-ahead log on disk of both the primary and standby server]]
+src: H=d:high-availability C=d:config S=s:replication/syncrep.c T=s:access/transam/xact.c W=s:utils/activity/wait_event_names.txt
+rel: commit, streaming-replication, failover, heavyweight-locks
+par: synchronous_standby_names, synchronous_commit, wal_receiver_status_interval, wal_sender_timeout
+# plain
+An important letter goes to two archives. You say "stored" only when the second archive has called back. If the first one burns down one second later, nothing is lost. [[H|Synchronous replication offers the ability to confirm that all changes made by a transaction have been transferred to one or more synchronous standby servers]]
+But if the second archive does not answer the telephone, you wait. For ever. PostgreSQL does not decide on its own to go on without it. That is why you should name at least two possible second servers, of which one must answer. [[H|Such transaction commits may never be completed if any one of the synchronous standbys should crash]] [[H|keep as many synchronous standbys as requested]]
+# ops
+- **Switch it on:** `synchronous_standby_names = 'ANY 1 (vie, graz)'`. Any one of the two is enough. With `FIRST 1` always the first one that is there counts. [[H|makes transaction commits wait until their WAL records are replicated to at least the requested number of synchronous standbys in the list]] [[H|The standbys whose names appear earlier in the list are given higher priority]]
+- **How far must the standby be?** That is what `synchronous_commit` says: [[C|Specifies how much WAL processing must complete before the database server returns a "success" indication to the client]]
+  - `remote_write`: received, but still in the memory of Linux [[C|received the commit record of the transaction and written it to their file systems]]
+  - `on` (default): safely on its disk [[C|received the commit record of the transaction and flushed it to durable storage]]
+  - `remote_apply`: applied, so that a query there already sees it [[C|so that it has become visible to queries on the standby(s)]]
+  - `local`: do not wait for the standby [[C|causes commits to wait for local flush to disk, but not for replication]]
+- **For each transaction separately.** Payments wait, chat messages do not. [[H|even individual transactions]]
+- **Locks are held while waiting.** A slow network therefore also slows down others who want the same rows. [[H|transaction locks continue to be held until the transfer is confirmed]]
+- **Stuck?** `pg_stat_activity` shows the wait event `SyncRep`. Take the missing server out of the list and reload the configuration. [[W|Waiting for confirmation from a remote server during synchronous replication]] [[C@synchronous_standby_names|This parameter can only be set in the postgresql.conf file or on the server command line.]]
+# dev
+- **First locally, then remote.** The commit record is safe on the primary's own disk before the waiting begins. [[H|After a commit record has been written to disk on the primary, the WAL record is then sent to the standby]]
+- **Cancelling does not undo it.** If you cancel the wait, the transaction is committed locally, and there is only a warning. It may be missing on the standby. [[S|The transaction has already committed locally, but might not have been replicated to the standby]]
+- **Others do not see it yet** while it waits. [[T|we have marked clog, but still show as running in the procarray and continue to hold locks]]
+- **After a crash of the primary** waiting transactions are marked as committed at the restart, no matter whether the standby has them. [[H|will be marked fully committed once the primary database recovers]]
+# scene
+rows: ["a", "p", "s1 s2"]
+nodes:
+  a: {t: "Application", s: "COMMIT", k: actor}
+  p: {t: "Primary", s: "ANY 1 (vie, graz)", k: strip, cells: "1+|2+|."}
+  s1: {t: "vie", k: strip, cells: "1+|2+|."}
+  s2: {t: "graz", k: strip, cells: "1+|2+|."}
+steps:
+- {t: "The commit record is safe on the primary. The application still waits. [[H|After a commit record has been written to disk on the primary]]", on: "a p", fl: "a>p", set: {a: {s: "waiting"}, p: {cells: "1+|2+|3+"}}}
+- {t: "The record goes to both standbys. [[H|the WAL record is then sent to the standby]]", on: "p s1 s2", fl: "p>s1 p>s2", set: {s1: {cells: "1+|2+|3*"}, s2: {cells: "1+|2+|3*"}}}
+- {t: "graz is quicker and confirms first. One is enough. [[H|at least the requested number of synchronous standbys]]", on: "s2 p a", fl: "s2>p p>a", set: {s2: {cells: "1+|2+|3+"}, a: {s: "done"}}}
+- {t: "If both stay silent, the application waits until one is back or somebody changes the list. [[H|may never be completed if any one of the synchronous standbys should crash]]", on: "a p s1 s2", set: {a: {s: "waiting, no end"}, s1: {c: ghost}, s2: {c: ghost}, p: {cells: "1+|2+|3+|4+"}}}
+
+@ replication-slots | Replication slots | Replication
+sum: **A slot is a bookmark on the primary: "this standby has read up to here".** Everything after it is kept. This is practical, and dangerous if nobody reads any more. [[H|ensure that the primary server does not remove WAL segments until they have been received, physically or logically, by all standbys/subscribers]]
+src: H=d:high-availability C=d:config V=d:system-views S=s:replication/slot.c L=d:logicaldecoding
+rel: streaming-replication, wal-segments, vacuum, logical-replication, failover, freezing
+par: max_replication_slots, max_slot_wal_keep_size, idle_replication_slot_timeout, primary_slot_name, hot_standby_feedback, wal_keep_size
+# plain
+A newspaper is delivered to a subscriber. If the subscriber is away, the post office keeps the papers. When the subscriber comes back, all issues are there. But if the subscriber has moved and told nobody, the papers pile up until the post office is full. [[H|replication slots can cause the server to retain so many WAL segments that they fill up the space allocated for pg_wal]]
+# ops
+- **The most important check:** slots that nobody uses. `active = f` and a growing amount of log means: find out who it belongs to, or delete it. [[H|Existing replication slots and their state can be seen in the pg_replication_slots view]] [[L|if a slot is no longer required it should be dropped]]
+- **Put a limit on it:** `max_slot_wal_keep_size`. A slot that needs more becomes invalid. Without a log archive its standby must then be set up again, but the primary stays alive. By default there is no limit. [[C|replication slots may retain an unlimited amount of WAL files]] [[C|Specify the maximum size of WAL files that replication slots are allowed to retain in the pg_wal directory at checkpoint time]] [[C|the standby using the slot may no longer be able to continue replication due to removal of required WAL files]] [[H|the standby can always use the archive to catch up provided it retains enough segments]]
+- **Forgotten slots:** `idle_replication_slot_timeout` makes them invalid after some time. By default it is switched off. [[C|Invalidate replication slots that have remained inactive]] [[C|A value of zero (the default) disables the idle timeout invalidation mechanism.]]
+- **Not only log.** A slot can also hold back {vacuum}: with `hot_standby_feedback`, or if it is a logical one. [[L|They will prevent removal of required resources even when there is no connection using them]] [[L|neither required WAL nor required rows from the system catalogs can be removed by VACUUM as long as they are required by a replication slot]] [[H|the primary does not remove rows which could cause a recovery conflict on physical replicas even when the standby is disconnected]]
+```sql
+SELECT slot_name, slot_type, active, wal_status,
+       pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)) AS kept
+FROM pg_replication_slots;
+```
+# dev
+- **What is in a slot?** `restart_lsn`: the oldest log that is still needed. `xmin` and `catalog_xmin`: the oldest transaction whose rows must stay. [[V|The address (LSN) of oldest WAL which still might be required by the consumer of this slot]] [[V|The oldest transaction that this slot needs the database to retain]] [[V|The oldest transaction affecting the system catalogs that this slot needs the database to retain]]
+- **Slots survive a crash.** Each one has its own small directory in `pg_replslot`. Only temporary slots are not kept. [[S|Replication slots are used to keep state about replication streams originating from this cluster]] [[S|Slots need to be permanent (to allow restarts), crash-safe]] [[S|Each replication slot gets its own directory]] [[S|Inside that directory the state file will contain the slot's own data.]] [[V|Temporary slots are not saved to disk and are automatically dropped on error or when the session has finished.]]
+- **Two kinds:** physical for a whole standby, logical for one database and one output format. [[H|You can create a physical replication slot on the primary like this]] [[L|identified by logical replication slots]] [[V|Only logical slots have an associated database.]] [[V|The base name of the shared object containing the output plugin this logical slot is using, or null for physical slots.]]
+- **Without a slot** the standby may come too late: the log it needs is already gone. Then only the archive helps, or a new base backup. [[H|the server might recycle old WAL segments before the standby has received them]] [[H|If this occurs, the standby will need to be reinitialized from a new base backup.]]
+# scene
+rows: ["s", "l", "d"]
+nodes:
+  s: {t: "Standby", s: "reads", k: actor}
+  l: {t: "Log on the primary", k: strip, cells: "1^|2|3|.|.|."}
+  d: {t: "pg_wal, disk used", k: gauge, v: 30, max: 100}
+steps:
+- {t: "The slot marks how far the standby has read: up to 1. [[V|oldest WAL which still might be required by the consumer of this slot]]", on: "s l", fl: "l>s"}
+- {t: "The standby reads on, and the mark moves. Old files can go. [[H|replication slots retain only the number of segments known to be needed]]", on: "s l d", fl: "l>s", set: {l: {cells: ".|.|3^|4|.|."}, d: {v: 22}}}
+- {t: "The standby is switched off, and nobody deletes the slot. The mark stands still, the log grows. [[H|so many WAL segments that they fill up the space]]", on: "s l d", set: {s: {s: "gone", c: ghost}, l: {cells: ".|.|3^|4|5|6"}, d: {v: 97, tone: "bad"}}}
+- {t: "With max_slot_wal_keep_size the slot is given up in time. [[C|the maximum size of WAL files that replication slots are allowed to retain]]", on: "l d", set: {l: {cells: ".|.|.|.|5|6"}, d: {v: 25, tone: ""}}}
+
+@ hot-standby | Reading on the standby | Replication
+sum: **You can run queries on a standby. But the log goes on, and sometimes a query is in its way.** Then either the query is cancelled or the standby falls behind. [[H|connect to the server and run read-only queries while the server is in archive recovery or standby mode]] [[H|The standby server must either delay application of the WAL records (and everything after them, too) or else cancel the conflicting query]]
+src: H=d:high-availability C=d:config M=d:monitoring P=s:storage/ipc/procarray.c O=s:tcop/postgres.c
+rel: streaming-replication, vacuum, snapshots, replication-slots, failover, unlogged-tables
+par: hot_standby, max_standby_streaming_delay, max_standby_archive_delay, hot_standby_feedback
+# plain
+Somebody reads a long report on the standby. Meanwhile the primary has removed old row versions, because nobody there needs them any more. The order to remove them arrives with the log. But the reader on the standby still needs them. [[H|Application of a vacuum cleanup record from WAL conflicts with standby transactions whose snapshots can still "see" any of the rows to be removed]]
+There are only two ways out. The standby waits: then it falls behind. Or it goes on: then the reader gets an error. By default it waits up to 30 seconds and then cancels. [[H|define the maximum allowed delay in WAL application]] [[C@max_standby_streaming_delay|The default is 30 seconds]]
+# ops
+- **`canceling statement due to conflict with recovery`** is this message. Trying again often helps. [[H|Canceled queries may be retried immediately]] [[O|canceling statement due to conflict with recovery]]
+- **Three remedies, each with a price:** [[H|Remedial possibilities exist if the number of standby-query cancellations is found to be unacceptable]]
+  - `hot_standby_feedback = on`: the standby tells the primary what it still needs. No more cancellations by vacuum, but the primary may {vacuum|bloat}. [[H|which prevents VACUUM from removing recently-dead rows and so cleanup conflicts do not occur]] [[H|this will delay cleanup of dead rows on the primary, which may result in undesirable table bloat]]
+  - a longer `max_standby_streaming_delay`: the standby may show older data [[H|a long-running query could cause other sessions on the standby server to not see recent changes on the primary]]
+  - separate standbys for reports and for emergencies [[H|if the standby server is meant for executing long-running queries, then a high or even infinite delay value may be preferable]]
+- **Really read-only.** Not even temporary tables are possible. [[H|All such connections are strictly read-only; not even temporary tables may be written]]
+- **Count the cancellations** in `pg_stat_database_conflicts`. [[M|query cancels occurring due to conflicts with recovery on standby servers]]
+# dev
+- **Not only vacuum.** Strong locks from the primary are taken over too. An `ALTER TABLE` there blocks or cancels queries here. [[H|Access Exclusive locks taken on the primary server, including both explicit LOCK commands and various DDL actions, conflict with table accesses in standby queries]]
+- **Snapshots without own transactions.** The standby learns from the log which transactions are running on the primary. [[P|During hot standby, we also keep a list of XIDs representing transactions that are known to be running on the primary]] [[H|Transactions started during hot standby will never be assigned a transaction ID]]
+- **It opens only when the data is consistent.** A long write transaction with more than 64 subtransactions on the primary can delay this. [[H|it will begin accepting connections once the recovery has brought the system to a consistent state]] [[H|To enable hot standby, long-lived write transactions with more than 64 subtransactions need to be closed on the primary.]]
+- **Settings must not be smaller than on the primary,** such as `max_connections`. [[H|to have these parameters set on the standbys to values equal to or greater than on the primary]]
+# scene
+rows: ["q", "s", "l"]
+nodes:
+  q: {t: "Report on the standby", s: "sees v1", k: actor}
+  s: {t: "Table on the standby", k: strip, cells: "v1^|v2+"}
+  l: {t: "Log that arrives", k: strip, cells: ".|.|."}
+steps:
+- {t: "A long report reads the old version v1. [[H|whose snapshots can still]]", on: "q s", fl: "s>q"}
+- {t: "On the primary nobody needs v1. Vacuum removes it, and this arrives in the log. [[H|Application of a vacuum cleanup record from WAL conflicts with standby transactions]]", on: "l", set: {l: {cells: "remove v1*|x|y"}}}
+- {t: "The standby waits 30 seconds. All other changes wait too. [[H|delay application of the WAL records (and everything after them, too)]]", on: "l s", set: {q: {s: "sees v1, still running"}}}
+- {t: "Then the report is cancelled, and the log goes on. [[H|conflicting queries will be canceled]]", on: "q s l", fl: "l>s", set: {q: {s: "cancelled", c: ghost}, s: {cells: ".|v2+"}, l: {cells: ".|.|."}}}
+
+@ failover | When the primary fails | Replication
+sum: **One command turns a standby into the new primary. But PostgreSQL does not decide on its own when.** And the old primary must never come back as if nothing had happened. [[H|To trigger failover of a log-shipping standby server, run pg_ctl promote or call pg_promote()]] [[H|PostgreSQL does not provide the system software required to identify a failure on the primary and notify the standby database server]]
+src: H=d:high-availability B=d:backup R=d:ref/pg_rewind C=d:config X=s:access/transam/xlog.c
+rel: streaming-replication, synchronous-replication, wal-segments, crash-recovery, backup, logical-replication
+par: recovery_target_timeline, sync_replication_slots, wal_log_hints, primary_conninfo
+# plain
+On a ship the captain falls ill, and the first officer takes over. Two things matter. Everybody must know who gives the orders now. And if the captain recovers, there must not be two people at the wheel. [[H|to avoid situations where both systems think they are the primary, which will lead to confusion and ultimately data loss]]
+From the moment of the change, two histories are possible: the one of the old captain and the one of the new. PostgreSQL gives each a number, the **timeline**. So the logs can never be mixed up. [[B|a new timeline is created to identify the series of WAL records generated after that recovery]] [[B|so a new timeline does not overwrite the WAL data generated by previous timelines]]
+# ops
+- **Switch over:** `pg_ctl promote` or `SELECT pg_promote()`. As soon as the received log is applied, writing is possible. [[H|run pg_ctl promote or call pg_promote()]] [[H|it will be possible to initiate read-write transactions]] [[H|Once hot standby finishes, it will be possible to initiate read-write transactions (even from a session begun during hot standby).]]
+- **Automatic?** Not included. There are separate tools that watch the primary and switch over. [[H|Many such tools exist and are well integrated with the operating system facilities required for successful failover]] [[H|Many such tools exist and are well integrated with the operating system facilities required for successful failover, such as IP address migration.]]
+- **Switch off the old one reliably first,** or cut it off from the network. Otherwise there are two primaries with different data. [[H|you must have a mechanism for informing the old primary that it is no longer the primary]] [[H|STONITH (Shoot The Other Node In The Head)]]
+- **Bring the old one back as a standby:** of the existing tables and indexes `pg_rewind` copies only the changed blocks; all other files, also the configuration, it copies completely. It needs data checksums (default) or `wal_log_hints = on`. [[R|Only changed blocks from existing relation files are copied]] [[R|requires that the target server either has the wal_log_hints option enabled in postgresql.conf or data checksums enabled]] [[R|All other files, including new relation files and configuration files, are copied in full.]]
+- **What may be missing:** with normal replication the last moment before the failure. [[H|some transactions that were committed may not have been replicated to the standby server, causing data loss]]
+- **Practise it.** A change on a quiet day shows whether it works. [[H|This also serves as a test of the failover mechanism to ensure that it will really work when you need it]]
+# dev
+- **What happens at a promotion?** The standby applies all log it has received, chooses a new timeline number, writes a history file and opens for writing. [[X|This is called during recovery, whenever we switch to follow a new timeline, and at the end of recovery when we create a new timeline]] [[B|creates a "timeline history" file that shows which timeline it branched off from and when]] [[H|any WAL immediately available in the archive or in pg_wal will be restored, but no attempt is made to connect to the primary]]
+- **No large pause.** The {checkpoints|checkpoint} is only made afterwards. [[X|In promotion, only create a lightweight end-of-recovery record instead of a full checkpoint]]
+- **The timeline is in the file name** of the log: the first eight characters. [[B|the leading 00000001 is the timeline ID in hexadecimal]]
+- **Other standbys** follow the new timeline by themselves, once their connection setting (`primary_conninfo`) leads to the new primary. [[H|downstream servers will continue to stream from the new primary if recovery_target_timeline is set to 'latest' (the default)]] [[C|Specifies a connection string to be used for the standby server to connect with a sending server.]]
+- **Logical {replication-slots|slots}** can be copied to the standby beforehand, so that subscribers can continue there. [[H|check if the logical slots synchronized on the standby server are ready for failover]]
+# scene
+rows: ["a", "p s", "t"]
+nodes:
+  a: {t: "Application", s: "writes to the primary", k: actor}
+  p: {t: "Server A, primary", k: strip, cells: "1+|2+|3+|."}
+  s: {t: "Server B, standby", k: strip, cells: "1+|2+|.|."}
+  t: {t: "Timeline", s: "1"}
+steps:
+- {t: "A has written change 3, but B has not received it yet. Then A fails. [[H|some transactions that were committed may not have been replicated]]", on: "a p", fl: "a>p", set: {p: {c: ghost}, a: {s: "no answer"}}}
+- {t: "B is promoted. It begins timeline 2. [[B|a new timeline is created]]", on: "s t", set: {s: {t: "Server B, primary"}, t: {s: "2, split off after change 2"}}}
+- {t: "The application now writes to B. Its change number 3 is a different one. [[H|both systems think they are the primary]]", on: "a s", fl: "a>s", set: {a: {s: "writes to B"}, s: {cells: "1+|2+|3b+|."}}}
+- {t: "A comes back. Its change 3 does not fit any more. pg_rewind takes it back and fetches the blocks from B. [[R|for synchronizing a PostgreSQL cluster with another copy of the same cluster, after the clusters' timelines have diverged]]", on: "p s", fl: "s>p", set: {p: {t: "Server A, standby", c: disk, cells: "1+|2+|3b*|."}}}
+
+@ logical-replication | Replicating single tables | Replication
+sum: **Logical replication does not send pages but changes to rows: "insert this row, delete that one".** So the receiver can be a newer version, have other indexes or only some of the tables. [[L|Logical replication is a method of replicating data objects and their changes, based upon their replication identity]] [[L|Replicating between different major versions of PostgreSQL]] [[L|there is no need for the schemas to be absolutely the same on both sides]]
+src: L=d:logical-replication C=d:config V=d:release-19 S=d:ref/create_subscription R=d:runtime A=s:replication/logical/applyparallelworker.c
+rel: logical-decoding, replication-slots, streaming-replication, failover, index-types
+par: wal_level, max_logical_replication_workers, max_sync_workers_per_subscription, max_replication_slots
+# plain
+{streaming-replication|Streaming replication} is a photocopier: every page looks exactly like the original. Logical replication is somebody who reads aloud: "Customer 42 now lives in Graz." The listener writes it into a book of their own. That one may have another format and other chapters. [[L|physical replication, which uses exact block addresses and byte-by-byte replication]]
+The one who reads has a **publication**, a list of tables. The one who listens has a **subscription**. [[L|A publication is a set of changes generated from a table, a group of tables]] [[L|A subscription defines the connection to another database and the set of publications (one or more) to which it wants to subscribe]]
+# ops
+- **What it is good for:** an upgrade to a new major version with a very short pause, collecting data from several databases, giving only some tables away. [[L|Consolidating multiple databases into a single one]] [[L|Giving access to replicated data to different groups of users]] [[R|Such a switch-over results in only several seconds of downtime for an upgrade.]]
+- **Set it up:** on both sides the same tables, then a publication and a subscription. [[L|the published tables must exist on the subscriber]]
+```sql
+-- source
+CREATE PUBLICATION p FOR TABLE customers, orders;
+-- target
+CREATE SUBSCRIPTION s CONNECTION 'host=source dbname=shop' PUBLICATION p;
+```
+- **UPDATE and DELETE need a key.** Without a primary key (or another unique index chosen for this) they fail at the source; INSERT works. In an emergency: `REPLICA IDENTITY FULL`. [[L|A published table must have a replica identity configured in order to be able to replicate UPDATE and DELETE operations]] [[L|which means the entire row becomes the key]] [[L|Attempting such operations will result in an error on the publisher.]] [[L|INSERT operations can proceed regardless of any replica identity.]]
+- **Not included:** changes to the structure of tables. Change them by hand on both sides. What is added, add at the target first. [[L|The database schema and DDL commands are not replicated]] [[L|additive schema changes to the subscriber first]] [[L|In many cases, intermittent errors can be avoided by applying additive schema changes to the subscriber first.]]
+- **Sequences:** new in version 19, their values can be taken along, but only on request, not continuously. [[L|Unlike tables, sequences can be synchronized at any time]] [[V|Logical replication of sequence values]] [[L|Incremental sequence changes are not replicated.]]
+- **Some conflicts stop everything.** If a row with the same key already exists at the target, replication stands still until you solve it. Meanwhile the {replication-slots|slot} at the source collects log. If the row to be changed is missing at the target, the change is skipped. [[L|A conflict that produces an error will stop the replication; it must be resolved manually by the user]] [[L|A conflict that produces an error will stop the replication; it must be resolved manually by the user.]] [[L|missing data is also considered as a conflict, but does not result in an error and such operations will simply be skipped]]
+- **Forgotten subscription?** Its slot at the source fills the disk. [[L|otherwise it/they would continue to reserve WAL and might eventually cause the disk to fill up]]
+# dev
+- **First a copy, then the changes.** For each table an extra process copies all rows and then catches up. After that the main process takes over. [[L|The initial data in existing subscribed tables is snapshotted and copied]] [[L|control of the replication of the table is given back to the main apply process]]
+- **Order is kept.** Transactions are applied in the order of their COMMIT. [[L|The subscriber applies the data in the same order as the publisher so that transactional consistency is guaranteed]]
+- **Large transactions** can be applied by an extra process while they are still running at the source. [[S|incoming changes are directly applied via one of the parallel apply workers]] [[A|parallel apply workers are assigned (if available) as soon as xact's first stream is received for subscriptions that have set their 'streaming' option as parallel.]] [[A|We keep this worker assigned till the transaction commit is received and also wait for the worker to finish at commit.]]
+- **Filters:** single columns and rows with a condition can be selected. [[L|a row is replicated only if its data satisfies the row filter expression]] [[L|Each publication can optionally specify which columns of each table are replicated to subscribers]]
+- **The log becomes larger.** With `wal_level = replica` it is enough, new in version 19, to create a logical slot: the server then switches to the more detailed log by itself, without a restart. [[C|when wal_level is set to replica and the system has one or more logical replication slots, effective_wal_level will show logical]] [[C|Using a level of logical will increase the WAL volume, particularly if many tables are configured for REPLICA IDENTITY FULL]] [[C|The system automatically increases the effective WAL level to logical when creating the first logical replication slot]] [[V|When server variable wal_level is replica, allow automatic enablement of logical replication when needed]]
+# scene
+rows: ["w", "a p", "b"]
+nodes:
+  w: {t: "UPDATE customers", s: "42 moves to Graz", k: actor}
+  a: {t: "Source, version 16", k: strip, cells: "41 Linz|42 Wien|43 Graz"}
+  p: {t: "Publication", s: "customers"}
+  b: {t: "Target, version 19", k: strip, cells: ".|.|."}
+steps:
+- {t: "First the target gets a copy of the whole table. [[L|The initial data in existing subscribed tables is snapshotted and copied]]", on: "a b", fl: "a>b", set: {b: {cells: "41 Linz|42 Wien|43 Graz"}}}
+- {t: "Then a row changes at the source. [[L|changes on the publisher since the initial copy are sent continually to the subscriber]]", on: "w a", fl: "w>a", set: {a: {cells: "41 Linz|42 Graz*|43 Graz"}}}
+- {t: "The change is sent as a sentence: \"customers, key 42, new city Graz\". [[L|based upon their replication identity (usually a primary key)]]", on: "a p", fl: "a>p", set: {p: {s: "key 42: city = Graz"}}}
+- {t: "The target looks for the row with key 42 and changes it. Its pages look quite different from the ones at the source. [[L|so that appropriate rows to update or delete can be identified on the subscriber side]]", on: "p b", fl: "p>b", set: {b: {cells: "41 Linz|42 Graz*|43 Graz"}}}
+
+@ logical-decoding | From the log to readable changes | Replication
+sum: **Logical decoding reads the write-ahead log and turns it into a list: which row was changed in which transaction and how.** {logical-replication} and other tools that pass on changes build on it. [[L|the process of extracting all persistent changes to a database's tables into a coherent, easy to understand format]] [[L|PostgreSQL provides infrastructure to stream the modifications performed via SQL to external consumers.]]
+src: L=d:logicaldecoding R=s:replication/logical/reorderbuffer.c B=s:replication/logical/snapbuild.c C=d:config G=s:replication/logical/logicalctl.c E=d:ref/create_subscription A=d:ref/alter_table S=d:release-19
+rel: logical-replication, replication-slots, wal, catalog, vacuum
+par: logical_decoding_work_mem, wal_level, max_replication_slots
+# plain
+The {wal|log} was made for the server itself: "page 88 of file 16402, position 3: these 40 bytes". Nobody else understands this. Logical decoding is the interpreter: "table orders, row 9001, status is now 'paid'". [[L|by decoding the contents of the write-ahead log, which describe changes on a storage level, into an application-specific form such as a stream of tuples or SQL statements]]
+In the log, everything is mixed up, because many transactions run at the same time. The interpreter puts the pieces of each transaction together and normally only speaks when it is committed. Only very large transactions can be passed on while they are still running. [[R|is responsible to reassemble them into toplevel transaction sized pieces]] [[R|When a transaction is completely reassembled - signaled by reading the transaction commit record - it will then call the output plugin]] [[E|The default value is parallel, meaning incoming changes are directly applied via one of the parallel apply workers, if available.]] [[L|Similar to spill-to-disk behavior, streaming is triggered when the total amount of changes decoded from the WAL (for all in-progress transactions) exceeds the limit]]
+# ops
+- **Try it out** with the format `test_decoding`: [[L|using the output plugin 'test_decoding']]
+```sql
+SELECT pg_create_logical_replication_slot('demo', 'test_decoding');
+SELECT * FROM pg_logical_slot_get_changes('demo', NULL, NULL);
+SELECT pg_drop_replication_slot('demo');   -- do not forget!
+```
+- **Change data capture.** Other systems, such as a search index or Kafka, get every change without a trigger in the database. [[L|stream the modifications performed via SQL to external consumers]]
+- **Each slot is read once.** What has been fetched is gone. Two readers need two {replication-slots|slots}. [[L|A logical slot will emit each change just once in normal operation]]
+- **A message can come twice after a crash.** The reader must be able to cope with that. [[L|clients are responsible for avoiding ill effects from handling the same message more than once]]
+- **Large transactions go to disk** when all collected changes together need more than `logical_decoding_work_mem` (64 MB). The largest one goes first. [[R|When the total amount of used memory exceeds the limit, the transaction consuming the most memory is then serialized to disk]] [[R|When the total amount of used memory exceeds the limit, the transaction consuming the most memory is then serialized to disk.]] [[C@logical_decoding_work_mem|It defaults to 64 megabytes (64MB).]]
+# dev
+- **How does it know what the columns were called back then?** The table may have been changed since. So the reader needs the {catalog} as it was at that moment. That is why a logical slot keeps old rows of the catalog from being removed. [[B|Infrastructure for building historic catalog snapshots]] [[B|we only need to prevent removal of catalog rows]]
+- **The log needs a little more information** for this, for example the key of the changed row. [[C|logical adds information necessary to support logical decoding]] [[A|This form changes the information which is written to the write-ahead log to identify rows which are updated or deleted.]]
+- **When does the server write this extra information?** With `wal_level = logical` always. With `replica`, new in version 19, as soon as a logical slot exists. [[G|when at least one valid logical replication slot exists with wal_level set to 'replica']] [[S|When server variable wal_level is replica, allow automatic enablement of logical replication when needed]]
+- **The output format is a plug-in.** Subtransactions are also put in the right order: always the one with the smallest address first. [[L|The format in which those changes are streamed is determined by the output plugin used]] [[R|always using the subtransaction with the smallest current LSN from the heap]]
+# scene
+rows: ["l", "a b", "o"]
+nodes:
+  l: {t: "Log, in the order of writing", k: strip, cells: "A1|B1|A2|B2|commit B|commit A"}
+  a: {t: "Collected for A", k: strip, cells: ".|."}
+  b: {t: "Collected for B", k: strip, cells: ".|."}
+  o: {t: "Output", s: ""}
+steps:
+- {t: "The changes of two transactions are mixed in the log. The decoder reads them and sorts them into two heaps. [[R|gets handed individual pieces of transactions in the order they are written to the WAL]]", on: "l a b", fl: "l>a l>b", set: {l: {cells: "A1^|B1^|A2^|B2^|commit B|commit A"}, a: {cells: "A1|A2"}, b: {cells: "B1|B2"}}}
+- {t: "It reads the commit of B. Only now is B complete, and it is sent as a whole. [[R|signaled by reading the transaction commit record]]", on: "l b o", fl: "b>o", set: {l: {cells: "A1|B1|A2|B2|commit B^|commit A"}, b: {cells: ".|."}, o: {s: "B: B1, B2"}}}
+- {t: "Then A. The output follows the order of the commits. If A had been rolled back, nobody would ever have heard of it. [[L|Transactions that were rolled back explicitly or implicitly never get decoded.]]", on: "l a o", fl: "a>o", set: {l: {cells: "A1|B1|A2|B2|commit B|commit A^"}, a: {cells: ".|."}, o: {s: "B: B1, B2 | A: A1, A2"}}}

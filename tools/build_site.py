@@ -123,7 +123,7 @@ def home():
                     for o in CFG['elsewhere'])
     p = (ROOT / 'site' / 'home.html').read_text('utf-8')
     fill = {'ICON': ICON.replace('{c}', '%23f47521'), 'TILES': '\n'.join(tiles), 'INDEX': '\n'.join(index), 'OTHER': other,
-            'TOTAL': str(total), 'LIST': ' and '.join([', '.join(names[:-1]), names[-1]] if len(names) > 1 else names),
+            'COLS': str(len(names) if len(names) < 3 else 2 if len(names) == 4 else 3), 'TOTAL': str(total), 'LIST': ' and '.join([', '.join(names[:-1]), names[-1]] if len(names) > 1 else names),
             'SCENES': json.dumps(scenes, ensure_ascii=False, separators=(',', ':')).replace('<', '\\u003c'),
             'GUIDES': json.dumps([[g['id'], g['name'], g['settings_word']] for g in CFG['guides']], ensure_ascii=False)}
     p = re.sub(r'\{\{([A-Z]+)\}\}', lambda m: fill[m[1]], p)

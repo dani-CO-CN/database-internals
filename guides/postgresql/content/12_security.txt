@@ -1,0 +1,141 @@
+@ authentication | Who are you? | Security
+sum: **The file `pg_hba.conf` decides who may connect, from where and how they must prove who they are.** It is read from top to bottom, and the first line that fits decides. [[A|The first record with a matching connection type, client address, requested database, and user name is used to perform authentication]]
+src: A=d:client-auth S=s:libpq/auth-scram.c C=d:config P=s:tcop/backend_startup.c U=s:libpq/auth.c F=s:interfaces/libpq/fe-auth-scram.c O=d:protocol
+rel: tls, authorization, connections, processes
+par: password_encryption, scram_iterations, authentication_timeout, listen_addresses, hba_file
+# plain
+At the entrance of a building there is a porter with a list: "People from the house next door: badge. Everybody else: badge and signature. This company: nobody." The porter goes through the list from top to bottom and stops at the first line that fits. If the proof fails there, no other line is tried. [[A|There is no "fall-through" or "backup": if one record is chosen and the authentication fails, subsequent records are not considered]]
+```
+# TYPE  DATABASE  USER   ADDRESS        METHOD
+local   all       all                   peer
+hostssl shop      app    10.0.0.0/8     scram-sha-256
+host    all       all    0.0.0.0/0      reject
+```
+# ops
+- **Take `scram-sha-256` for passwords.** `md5` is outdated and will be removed. `password` sends the password readable. `trust` asks for nothing at all. [[A|Support for MD5-encrypted passwords is deprecated and will be removed in a future release of PostgreSQL]] [[A|Since the password is sent in clear text over the network, this should not be used on untrusted networks]] [[A|Allow the connection unconditionally]]
+- **`peer`** on the same machine: the operating system says who you are. No password is needed. [[A|obtaining the client's operating system user name from the kernel]]
+- **After a change** reload: `SELECT pg_reload_conf()`. Check for errors in the view `pg_hba_file_rules`. [[A|The pg_hba.conf file is read on start-up and when the main server process receives a SIGHUP signal]] [[A|you will need to signal the postmaster (using pg_ctl reload, calling the SQL function pg_reload_conf(), or using kill -HUP) to make it re-read the file]]
+- **By default the server listens only on its own machine** (`listen_addresses = 'localhost'`). [[C|The default value is localhost, which allows only local TCP/IP "loopback" connections to be made]]
+- **Company login:** LDAP, Kerberos (GSSAPI), certificates or OAuth. New in version 19: RADIUS is gone. [[A|Authorize and optionally authenticate using a third-party OAuth 2.0 identity provider]] [[A|Authenticate using an LDAP server]] [[A|Use GSSAPI to authenticate the user.]] [[A|Authenticate using SSL client certificates.]]
+- **The error message says little on purpose.** The exact reason is in the server log. [[A|The server log might contain more information about an authentication failure than is reported to the client]] [[U|Tell the user the authentication failed, but not (much about) why.]]
+# dev
+- **SCRAM in one sentence:** the client proves that it knows the password, and the server proves that it has the matching stored key, without the password being sent. [[A|It is a challenge-response scheme that prevents password sniffing on untrusted connections]] [[F|Validate the server signature, received as part of the final exchange message received from the server.]]
+- **What the server stores** is not the password but a number of rounds, a random salt and two derived keys. A thief of this list does not have the passwords. Guessing them is still possible, but many rounds make that slow. [[S|The password stored in pg_authid consists of the iteration count, salt, StoredKey and ServerKey]] [[C|A higher number of iterations provides additional protection against brute-force attacks on stored passwords]]
+- **Unknown user?** The server plays along with an invented salt, so that nobody can find out which names exist. [[S|To avoid revealing whether a user exists]]
+- **The check happens in the new server process,** not in the main process. It must be finished within a minute. [[P|read the startup packet, authenticate the client, and start the main processing loop]] [[C|Maximum amount of time allowed to complete client authentication]] [[C|The default is one minute (1m).]]
+# scene
+rows: ["c", "h", "s"]
+nodes:
+  c: {t: "Client", s: "user app, from 10.1.2.3", k: actor}
+  h: {t: "pg_hba.conf", k: strip, cells: "local|10.0.0.0/8|reject all"}
+  s: {t: "Server process", s: ""}
+steps:
+- {t: "The lines are tested from top to bottom. The first is for local connections and does not fit. [[A|The first record with a matching]]", on: "c h", fl: "c>h", set: {h: {cells: "local^|10.0.0.0/8|reject all"}}}
+- {t: "The second fits: address, database and user. It asks for SCRAM. The third is not looked at any more. [[A|The first record with a matching connection type, client address, requested database, and user name]]", on: "h", set: {h: {cells: "local|10.0.0.0/8^|reject all"}}}
+- {t: "The server sends the salt and a random number. The client calculates an answer from them and the password. [[S|the server has to read the salt and iteration count from the user's stored secret, and send it to the client]] [[O|In SCRAM without channel binding, the server chooses a random number that is transmitted to the client to be mixed with the user-supplied password]]", on: "c s", fl: "s>c c>s", set: {s: {s: "salt, 4096 rounds, random number"}}}
+- {t: "The answer is right. The password itself never went over the line. [[A|prevents password sniffing on untrusted connections]]", on: "s", set: {s: {s: "welcome, app"}, c: {s: "connected"}}}
+
+@ authorization | What may you do? | Security
+sum: **Every object has an owner, and for most objects everybody else needs explicit permission.** Permissions are given to roles, and roles can be members of other roles. [[D|the initial state is that only the owner (or a superuser) can do anything with the object]] [[U|allowing the member role to use privileges assigned to another role]] [[D|PostgreSQL grants privileges on some types of objects to PUBLIC by default when the objects are created.]]
+src: D=d:ddl U=d:user-manag F=d:ref/create_function A=d:ref/alter_default_privileges R=d:release-19 P=s:nodes/parsenodes.h
+rel: authentication, row-security, catalog
+par: createrole_self_grant, search_path
+# plain
+In a company nobody gets fifty keys. There is a role "accounting" with keys for three rooms, and whoever works there gets the role. If somebody leaves, only the membership is removed. [[U|this is done by creating a role that represents the group, and then granting membership in the group role to individual user roles]]
+In PostgreSQL there is no difference between user and group. Both are **roles**. A role that may log in is called a user. [[U|there isn't really any distinction between group roles and non-group roles]] [[U|A role with the LOGIN attribute can be considered the same as a "database user"]]
+# ops
+- **The application should not be the owner** of its tables, and certainly not a superuser. A superuser passes every check. [[U|A database superuser bypasses all permission checks, except the right to log in]] [[U|it is best to do most of your work as a role that is not a superuser]]
+- **Three doors one after the other:** `CONNECT` for the database, `USAGE` for the schema, `SELECT` for the table. If one is missing, you are left outside. [[D|Allows the grantee to connect to the database]] [[D|allows access to objects contained in the schema]] [[D|Allows SELECT from any column, or specific column(s)]]
+- **Tables of tomorrow:** `GRANT … ON ALL TABLES` applies only to existing ones. For new ones use `ALTER DEFAULT PRIVILEGES`. It counts only for tables that the same role creates later. [[A|allows you to set the privileges that will be applied to objects created in the future]] [[A|Change default privileges for objects created by the target_role, or the current role if unspecified.]]
+- **Ready-made roles:** `pg_read_all_data` for backups and reports, `pg_monitor` for monitoring. [[R|These roles are designed to allow non-super users to run pg_dump.]]
+- **See the rights of a table** in psql with `\dp`. [[D|\dp]]
+```sql
+CREATE ROLE readers;
+GRANT USAGE ON SCHEMA shop TO readers;
+GRANT SELECT ON ALL TABLES IN SCHEMA shop TO readers;
+ALTER DEFAULT PRIVILEGES IN SCHEMA shop GRANT SELECT ON TABLES TO readers;
+GRANT readers TO alice;
+```
+# dev
+- **Rights are stored with the object,** as a short text, for example `alice=ar/bob`: Alice may insert (a) and read (r), given by Bob. [[D|Each aclitem lists all the permissions of one grantee that have been granted by a particular grantor]] [[D|Specific privileges are represented by one-letter abbreviations]]
+- **`SECURITY DEFINER`** functions run with the rights of their owner. Always set `search_path` in them, otherwise a caller can slip in an object of their own. [[F|SECURITY DEFINER specifies that the function is to be executed with the privileges of the user that owns it]] [[F|search_path should be set to exclude any schemas writable by untrusted users]]
+- **Schema `public`:** in databases that were created with version 15 or later, not everybody may create objects there any more. In databases upgraded from older versions everybody still may, until you take the right away. [[D|In databases upgraded from PostgreSQL 14 or earlier, everyone has that privilege on the schema public]] [[D|In databases upgraded from PostgreSQL 14 or earlier, everyone has that privilege on the schema public.]]
+- **Checked at execution,** not when planning. So a {plan-cache|prepared statement} also notices when a right is taken away. [[P|requiredPerms and checkAsUser specify run-time access permissions checks to be performed at query startup.]]
+# scene
+rows: ["r", "a b c"]
+nodes:
+  r: {t: "alice", s: "member of readers", k: actor}
+  a: {t: "Database shop", s: "CONNECT"}
+  b: {t: "Schema shop", s: "USAGE"}
+  c: {t: "Table orders", s: "SELECT"}
+steps:
+- {t: "First door: may the role connect to the database? By default everybody may. [[D|CONNECT and TEMPORARY (create temporary tables) privileges for databases]]", on: "r a", fl: "r>a", set: {a: {c: mem}}}
+- {t: "Second door: the schema. alice herself has no right, but readers has. She inherits it. [[U|A role inherits the privileges of roles it is a member of, by default]]", on: "a b", fl: "a>b", set: {b: {c: mem}}}
+- {t: "Third door: SELECT on the table, also through readers. An UPDATE would be refused here. [[D|privileges must be granted]]", on: "b c", fl: "b>c", set: {c: {c: mem}}}
+
+@ row-security | Rights for single rows | Security
+sum: **With row level security everybody sees only their own rows, although all are in the same table.** The database adds the condition to every query by itself. [[D|restrict, on a per-user basis, which rows can be returned by normal queries or inserted, updated, or deleted by data modification commands]]
+src: D=d:ddl P=d:ref/create_policy R=s:rewrite/rowsecurity.c C=d:config S=d:ref/set G=d:ref/pg_dump
+rel: authorization, query-lifecycle, index-types, planner
+par: row_security
+# plain
+In a shared filing cabinet lie the files of all customers. Row level security is a clerk who stands in front of it and hands each visitor only their own ones. The visitor need not ask for it and cannot forget it. [[D|This expression will be evaluated for each row prior to any conditions or functions coming from the user's query]]
+This is popular for software that serves many companies with one database. A forgotten `WHERE company = …` in the program then no longer shows other people's data. [[D|tables can have row security policies that restrict]]
+```sql
+ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+CREATE POLICY own ON orders
+  USING (company_id = current_setting('app.company')::int);
+```
+# ops
+- **The owner is exempt.** So are superusers and roles with `BYPASSRLS`. For the owner: `FORCE ROW LEVEL SECURITY`. [[D|Table owners normally bypass row security as well, though a table owner can choose to be subject to row security]] [[D|Superusers and roles with the BYPASSRLS attribute always bypass the row security system]]
+- **Switched on without a rule** means: nobody sees anything. [[D|If no policy exists for the table, a default-deny policy is used, meaning that no rows are visible or can be modified]]
+- **An index on the column of the rule** is useful for large tables, because the condition is part of every query. [[R|Get any row security quals]] [[D|Policy expressions are run as part of the query and with the privileges of the user running the query]]
+- **With a connection pooler** the value must be set again for each transaction (`SET LOCAL`), otherwise the next user gets the rows of the previous one. [[S|The effects of SET LOCAL last only till the end of the current transaction]]
+- **Backups:** `pg_dump` stops with an error instead of silently leaving out rows. [[C|controls whether to raise an error in lieu of applying a row security policy]] [[G|If the user does not have sufficient privileges to bypass row security, then an error is thrown.]]
+# dev
+- **Added in the rewriter.** The rule becomes an additional condition on the table, before the planner sees it. See {query-lifecycle}. [[R|Get any row security quals and WithCheckOption checks that should be applied to the specified RTE]]
+- **`USING` and `WITH CHECK`.** The first says which rows are visible, the second which new rows are allowed. [[P|Existing table rows are checked against the expression specified in USING, while new rows that would be created via INSERT or UPDATE are checked against the expression specified in WITH CHECK]]
+- **Several rules** are joined with OR. A rule marked `RESTRICTIVE` is joined with AND. [[D|When multiple policies apply to a given query, they are combined using either OR (for permissive policies, which are the default) or using AND (for restrictive policies)]]
+- **The order matters for safety.** A function in your query might otherwise see foreign rows and reveal them, for example in an error message. Only functions marked `LEAKPROOF` may run before the rule. [[D|The only exceptions to this rule are leakproof functions, which are guaranteed to not leak information]]
+- **Not perfect.** Unique keys and foreign keys can still tell that a value exists. [[D|Referential integrity checks, such as unique or primary key constraints and foreign key references, always bypass row security]] [[D|Care must be taken when developing schemas and row level policies to avoid "covert channel" leaks of information through such referential integrity checks.]]
+# scene
+rows: ["q", "f", "t"]
+nodes:
+  q: {t: "SELECT * FROM orders", s: "company 1", k: actor}
+  f: {t: "What is executed", s: ""}
+  t: {t: "Table orders", c: disk, k: strip, cells: "co 1|co 2|co 1|co 3|co 2"}
+steps:
+- {t: "The program asks for all orders. [[D|normal queries]]", on: "q", fl: "q>f"}
+- {t: "The database adds the rule. [[D|This expression will be evaluated for each row prior to any conditions or functions coming from the user's query]]", on: "f", set: {f: {s: "... WHERE company_id = 1"}}}
+- {t: "Only the rows of company 1 come back. For this user the others do not exist. [[D|which rows can be returned by normal queries]]", on: "f t", fl: "t>f", set: {t: {cells: "co 1^|co 2~|co 1^|co 3~|co 2~"}}}
+
+@ tls | Encryption on the way and on disk | Security
+sum: **PostgreSQL can encrypt the connection. It does not encrypt the files.** For that you need the file system, the disk or the application. [[R|native support for using SSL connections to encrypt client/server communications for increased security]] [[R|Storage encryption can be performed at the file system level or the block level]]
+src: R=d:runtime L=d:libpq A=d:client-auth C=d:config V=d:release-19 B=d:backup O=d:protocol
+rel: authentication, connections, file-systems, backup
+par: ssl, ssl_cert_file, ssl_key_file, ssl_min_protocol_version, ssl_sni
+# plain
+A letter in a sealed envelope: nobody can read it on the way. But is the person at the counter really the one they claim to be? For that you must look at the badge. Encryption and checking the badge are two different things, and the second one is often forgotten. [[R|a client cannot identify an invalid server unless it is specially configured]]
+# ops
+- **On the server:** `ssl = on`, certificate and key. In `pg_hba.conf` use `hostssl` instead of `host`, so that unencrypted connections are refused. [[R|by setting the parameter ssl to on in postgresql.conf]] [[A|only when the connection is made with SSL encryption]]
+- **On the client:** the default `sslmode=prefer` protects against nothing for certain. `require` encrypts, but it looks at the badge only if a root certificate file is present, and never at the name. Only `verify-full` always checks the certificate and the name. [[L|first try an SSL connection; if that fails, try a non-SSL connection]] [[L|and that it's the one I specify]] [[L|If a root CA file is present, verify the certificate in the same way as if verify-ca was specified]] [[L|verify that the server certificate is issued by a trusted CA and that the requested server host name matches that in the certificate]]
+- **Files on disk:** encrypt with LUKS (dm-crypt) or with the storage. This helps if a disk is stolen. It does not help against somebody who is logged in on the running server. [[R|dm-crypt + LUKS on Linux]] [[R|This does not protect against attacks while the file system is mounted]]
+- **Do not forget the backups** and the archived log. They contain everything. [[B|the series of WAL files being archived contains effectively everything in your database]]
+- **Single columns:** encrypt them in the application, best before they are sent. Then even the administrator cannot read them. [[R|this way, unencrypted data never appears on the database server]]
+- **Oldest protocol allowed:** TLS 1.2 by default. [[C|The default is TLSv1.2]]
+# dev
+- **One port for both.** The client asks first: "do you speak TLS?" The answer is one letter, S or N. [[R|The server will listen for both normal and SSL connections on the same TCP port, and will negotiate with any connecting client on whether to use SSL]] [[O|To initiate an SSL-encrypted connection, the frontend initially sends an SSLRequest message rather than a StartupMessage]] [[O|The server then responds with a single byte containing S or N, indicating that it is willing or unwilling to perform SSL, respectively.]]
+- **`sslnegotiation=direct`** saves this question. The connection begins with TLS at once. [[L|start SSL handshake directly after establishing the TCP/IP connection]]
+- **Several names, several certificates:** new in version 19, in the file `pg_hosts.conf`. [[V|New configuration file PGDATA/pg_hosts.conf specifies hostname/key pairs]]
+- **Password and TLS tied together** ("channel binding"): the proof of the password then only counts for a server with exactly this certificate. A server in the middle cannot pass it on. [[L|Channel binding is a method for the server to authenticate itself to the client]] [[R|using the channel_binding=require connection parameter provides a mitigation against server spoofing]] [[O|SCRAM with channel binding prevents such man-in-the-middle attacks by mixing the signature of the server's certificate into the transmitted password hash.]] [[O|The channel binding type used by PostgreSQL is tls-server-end-point.]]
+# scene
+rows: ["c", "m", "s"]
+nodes:
+  c: {t: "Client", s: "sslmode=require", k: actor}
+  m: {t: "Attacker in between", s: "own certificate", c: ghost}
+  s: {t: "Real server", s: "certificate for db.example.org"}
+steps:
+- {t: "The client wants to go to db.example.org, but an attacker has redirected the line. [[L|man-in-the-middle]]", on: "c m", fl: "c>m", set: {m: {c: dirty}}}
+- {t: "With \"require\" the connection is encrypted, but to the wrong one. The client does not notice. [[L|I trust that the network will make sure I always connect to the server I want]]", on: "c m s", fl: "c>m m>s", set: {m: {s: "reads everything"}}}
+- {t: "With \"verify-full\" the client checks the certificate and the name. It does not fit, and the client hangs up. [[L|and that it's the one I specify]]", on: "c m", set: {c: {s: "sslmode=verify-full"}, m: {s: "refused", c: ghost}}}
+- {t: "Only the real server has the private key for the right certificate. [[R|clients check the server's certificate]] [[O|it doesn't have access to the private key matching that certificate, and therefore cannot prove it is the owner, causing SSL connection failure]]", on: "c s", fl: "c>s", set: {s: {c: mem}}}

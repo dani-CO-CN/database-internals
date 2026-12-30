@@ -1,0 +1,188 @@
+@ processes | One server, many processes | Architecture
+sum: **PostgreSQL is a family of processes, not one big program with threads.** A parent process, the postmaster, starts one new process for every connection and a handful of helpers for background work. [[T|starts ("forks") a new process for each connection]] [[P|it just forks off a subprocess to do them at the right times]]
+src: T=d:start P=s:postmaster/postmaster.c L=s:postmaster/launch_backend.c Y=s:postmaster/proctypelist.h W=s:postmaster/walwriter.c C=s:postmaster/checkpointer.c B=s:postmaster/bgwriter.c R=d:runtime G=d:config g=d:glossary M=d:monitoring m=s:storage/ipc/shmem.c E=r:storage/aio/README.md A=d:ref/create_table D=d:wal
+rel: connections, startup-shutdown, shared-memory, writing-pages, monitoring
+par: max_connections, max_worker_processes, restart_after_crash, io_method, autovacuum_max_workers
+# plain
+Think of a restaurant where every guest gets a waiter of their own. The postmaster stands at the door. When a guest arrives, it calls a new waiter and goes back to the door. From then on, the guest talks only to that waiter. [[T|the client and the new server process communicate without intervention by the original postgres process]]
+The waiter is called a **backend**. All backends share one kitchen: a block of {shared-memory|shared memory} that the postmaster sets up at the start. [[P|creates the shared memory and semaphore pools during startup]]
+Other processes work in the background and serve no client. These are the most important ones. [[P|manages system-wide operations such as startup and shutdown]]
+- **checkpointer**: performs all {checkpoints}. [[C|It handles all checkpoints]]
+- **background writer**: writes changed pages early, so that backends do not have to. [[B|keep regular backends from having to write out dirty shared buffers]]
+- **WAL writer**: writes the {wal|write-ahead log} in the background. [[W|keep regular backends from having to write out (and fsync) WAL pages]]
+- **autovacuum launcher and workers**: clean up old row versions. See {autovacuum}. [[g|is known as the autovacuum launcher]]
+- **I/O workers**: read pages for other processes, if `io_method` is `worker` (the default). See {aio}. [[Y|gettext_noop("io worker")]] [[E|dispatching the IO to one of several worker processes performing the IO in a synchronous manner.]] [[G|worker (execute asynchronous I/O using worker processes)]]
+- **startup process**: replays the log. After a crash it ends when the replay is done. On a standby it goes on as long as the server is a standby. [[P|we enter PM_STARTUP state and the startup process is launched]] [[P|the startup process continues applying WAL]] [[P|In a normal startup, or after crash recovery, the startup process exits with exit code 0 and we switch to PM_RUN state.]] [[P|When archive recovery is finished, the startup process exits with exit code 0 and we switch to PM_RUN state.]]
+# ops
+- **See them all** with `ps` or with the view `pg_stat_activity`, which has one row per server process. [[M|one row per server process]]
+- **One crashed backend restarts everybody.** If a process dies in an unexpected way, shared memory may be damaged. The postmaster ends all other processes and runs {crash-recovery|crash recovery}. Every session is lost. Committed data is kept, except in unlogged tables and for the last commits with `synchronous_commit = off`. [[B|shared memory may be corrupted, so remaining backends should be killed by SIGQUIT and then a recovery cycle started]] [[P|resetting shared memory]] [[A|an unlogged table is automatically truncated after a crash or unclean shutdown.]] [[D|at the cost that the most recent transactions may be lost if the database should crash.]] [[D|The client is therefore guaranteed that a transaction reported to be committed will be preserved, even in the event of a server crash immediately after.]]
+- **Never use `kill -9` on a server process.** The postmaster sees that as such a crash. To end one session, call `pg_terminate_backend()` or send `SIGTERM`. [[R|To terminate an individual session while allowing other sessions to continue, use pg_terminate_backend()]] [[P|was terminated by signal %d]] [[P|If a backend dies in an ugly way then we must signal all other backends to quickdie.]] [[P|If exit status is zero (normal) or one (FATAL exit), we assume everything is all right]]
+- **Protect the postmaster from the Linux OOM killer.** `vm.overcommit_memory=2` makes the OOM killer much less likely. An OOM score adjustment of -1000 for the postmaster makes sure that it is not chosen. [[R|selecting strict overcommit mode via sysctl]] [[R|set the process-specific OOM score adjustment value for the postmaster process to -1000]] [[R|Although this setting will not prevent the OOM killer from being invoked altogether, it will lower the chances significantly]] [[R|to -1000, thereby guaranteeing it will not be targeted by the OOM killer.]]
+# dev
+- **The list of process types** is in `proctypelist.h`. Each line names the type, its description and its main function. [[Y|bktype, bkcategory, description, main_func, shmem_attach]]
+- **Why the postmaster stays away from shared memory.** If it touched it, a crashing backend could take it down too. It never waits for a client either. [[P|if it did much with shared memory then it would be prone to crashing along with the backends]] [[P|should never block on messages from frontend clients]]
+- **Fork first, then authenticate.** The child checks the password. So a slow login blocks only itself. [[P|The child process performs authentication of the request, and then becomes a backend if successful]] [[P|cannot cause denial of service to other clients]]
+- **Windows has no `fork()`.** There the child is started as a new program. It attaches to the shared memory again and reloads its state. [[L|it needs to re-attach to the shared memory, re-initialize global variables, reload the config file]]
+# scene
+rows: ["c1 c2", "pm:2 .", "b1 b2", "sh", "ck bw wr av"]
+nodes:
+  c1: {t: "Client 1", k: actor}
+  c2: {t: "Client 2", k: actor}
+  pm: {t: "postmaster", s: "listens on port 5432", c: idle}
+  b1: {t: "Backend 1", c: ghost}
+  b2: {t: "Backend 2", c: ghost}
+  sh: {t: "Shared memory", s: "buffers, locks, WAL buffers", c: mem}
+  ck: {t: "check-pointer", c: idle}
+  bw: {t: "bg writer", c: idle}
+  wr: {t: "WAL writer", c: idle}
+  av: {t: "auto-vacuum", c: idle}
+steps:
+- {t: "The postmaster creates the shared memory and starts the helper processes. [[P|creates the shared memory and semaphore pools during startup]]", on: "pm sh", fl: "pm>sh"}
+- {t: "A client connects. The postmaster forks a new process for it at once. [[P|we now fork() immediately]]", on: "c1 pm b1", fl: "c1>pm pm>b1", set: {b1: {c: idle, s: "checks the login"}}}
+- {t: "From now on the client talks to its own backend. The postmaster is no longer involved. [[T|without intervention by the original postgres process]]", on: "c1 b1", fl: "c1>b1", set: {b1: {c: idle, s: "runs queries"}}}
+- {t: "The next client gets another process. Both work on the same shared memory. [[T|starts (\"forks\") a new process for each connection]] [[m|share one or more regions of shared memory]]", on: "c2 pm b2 sh", fl: "c2>pm pm>b2 b1>sh b2>sh", set: {b2: {c: idle, s: "runs queries"}}}
+- {t: "Backend 2 crashes. Shared memory may be damaged, so all other backends are ended and recovery starts. [[B|shared memory may be corrupted, so remaining backends should be killed by SIGQUIT]]", on: "b2 b1 pm", set: {b2: {c: dirty, s: "crashed"}, b1: {c: ghost, s: "ended"}, sh: {c: ghost, s: "will be set up again"}}}
+
+@ connections | Connections and the wire protocol | Architecture
+sum: **A connection is a login followed by an endless exchange of small messages.** Each connection costs a whole server process, so a few busy connections are better than many idle ones. [[P|separate phases for startup and normal operation]] [[A|a "process per user" client/server model]]
+src: P=d:protocol A=d:arch-dev G=d:config R=d:runtime T=s:tcop/postgres.c J=s:storage/ipc/procsignal.c F=d:func/func-admin
+rel: processes, authentication, plan-cache, query-lifecycle, tls
+par: max_connections, superuser_reserved_connections, reserved_connections, idle_in_transaction_session_timeout, idle_session_timeout, authentication_timeout
+# plain
+The client opens a TCP connection, usually to port 5432, or a Unix-domain socket on the same machine. It sends a start message with a user and a database, and proves who it is. Then the server says `ReadyForQuery`. [[P|supported over TCP/IP and also over Unix-domain sockets]] [[P|This message includes the names of the user and of the database the user wants to connect to]] [[P|authenticates itself to the satisfaction of the server]] [[P|ReadyForQuery informs the frontend that it can safely send a new command]] [[G|The TCP port the server listens on; 5432 by default.]]
+From here there are two ways to run a query. [[P|In the "simple query" protocol]] [[P|In the "extended query" protocol]]
+- **Simple query.** The client sends the SQL text. The server parses and runs it at once. [[P|just sends a textual query string, which is parsed and immediately executed by the backend]]
+- **Extended query.** The work is split into three steps: **Parse** makes a prepared statement, **Bind** adds the parameter values, and **Execute** runs it. The first step can be done once and used many times. See {plan-cache}. [[P|a parse step, which creates a prepared statement from a textual query string; a bind step, which creates a portal given a prepared statement and values for any needed parameters; and an execute step]] [[P|the server might save the created plan and re-use it]]
+# ops
+- **Do not raise `max_connections` without need.** The default is 100, and some shared memory is sized by it. If you have many clients, put a connection pooler in front. [[G|The default is typically 100 connections]] [[G|PostgreSQL sizes certain resources based directly on the value of max_connections]] [[R|reduce max_connections and instead make use of external connection-pooling software]]
+- **Three slots are kept for superusers,** so that you can still log in when the server is full. [[G|new connections will be accepted only for superusers]] [[G|The default value is three connections]]
+- **Beware of `idle in transaction`.** Such a session holds its locks and can stop {vacuum} from removing dead rows. Set `idle_in_transaction_session_timeout`. [[G|an open transaction prevents vacuuming away recently-dead tuples that may be visible only to this transaction]] [[G|ensure that idle sessions do not hold locks for an unreasonable amount of time]]
+- **Cancel a query** with `pg_cancel_backend()`. Clients do it with a secret key that they got when they connected. [[F|Cancels the current query of the session whose backend process has the specified process ID]] [[P|provides secret-key data that the frontend must save if it wants to be able to issue cancel requests later]]
+# dev
+- **The main loop** is `PostgresMain()`. Each turn reads one message and handles it. The memory context `MessageContext` is emptied once per turn. [[T|postgres main loop -- all backends, interactive or otherwise loop here]] [[T|MessageContext is reset once per iteration of the main loop]]
+- **A cancel request arrives on a new connection.** The server compares the process ID and the key, and signals the backend if both match. [[P|the frontend opens a new connection to the server and sends a CancelRequest message]] [[J|Found a match; signal that backend to cancel current op]]
+- **Errors and pipelines.** After an error in the extended protocol, the server skips all messages up to the next `Sync`. [[P|reads and discards messages until a Sync is reached]]
+- **Protocol 3.2.** The key for cancel requests grew from 4 bytes to a variable length. [[P|enlarged from 4 bytes to a variable length field]]
+# scene
+rows: ["c", "s", "m"]
+nodes:
+  c: {t: "Client", k: actor}
+  s: {t: "Backend", s: "waiting for a login"}
+  m: {t: "Messages so far", k: strip, cells: ".|.|.|.|."}
+steps:
+- {t: "The client sends its start message: user, database and settings. [[P|a frontend opens a connection to the server and sends a startup message]]", on: "c s", fl: "c>s", set: {m: {cells: "Startup^|.|.|.|."}}}
+- {t: "The client logs in. The server then says that it is ready. [[P|and finally ReadyForQuery]]", on: "s c", fl: "s>c", set: {s: {s: "idle"}, m: {cells: "Startup|Ready^|.|.|."}}}
+- {t: "Parse sends the text of the query, with places for parameters. [[P|the frontend first sends a Parse message, which contains a textual query string]]", on: "c s", fl: "c>s", set: {s: {s: "has a prepared statement"}, m: {cells: "Startup|Ready|Parse^|.|."}}}
+- {t: "Bind delivers the values. The plan is usually made now. [[P|Query planning typically occurs when the Bind message is processed]]", on: "c s", fl: "c>s", set: {s: {s: "has a plan and values"}, m: {cells: "Startup|Ready|Parse|Bind^|."}}}
+- {t: "Execute runs it and the rows come back. The next Bind can use the same statement again. [[P|an execute step that runs a portal's query]] [[P|re-use it during subsequent Bind messages for the same prepared statement]]", on: "s c", fl: "s>c", set: {s: {s: "sends rows"}, m: {cells: "Startup|Ready|Parse|Bind|Execute^"}}}
+
+@ catalog | The system catalogs and their caches | Architecture
+sum: **PostgreSQL describes itself in ordinary tables.** Which tables, columns, types and functions exist is stored in system catalogs. Every backend keeps its own copy of the rows it needs in memory. [[C|system catalogs are regular tables]] [[C|stores schema metadata, such as information about tables and columns]] [[K|flush obsolete entries from their caches]]
+src: C=d:catalogs K=s:utils/cache/inval.c S=s:storage/ipc/sinvaladt.c H=s:utils/cache/catcache.c R=s:utils/cache/relcache.c M=r:utils/mmgr s=d:storage
+rel: relation-files, query-lifecycle, heavyweight-locks, local-memory
+par:
+# plain
+To run `SELECT name FROM customers`, a backend must know what `customers` is. It looks it up in `pg_class` (tables and indexes), `pg_attribute` (columns), `pg_type` and others. [[C|The catalog pg_class describes tables and other objects that have columns]] [[C|The catalog pg_attribute stores information about table columns]] [[C|The catalog pg_type stores information about data types]]
+Reading these tables for each query would be slow. So each backend remembers what it found. This leads to a new problem: if someone runs `ALTER TABLE`, all other backends hold an outdated copy. PostgreSQL solves it with short **invalidation messages** that say "forget this entry". [[K|broadcast all these invalidation events to other backends (via the SI message queue)]]
+# ops
+- **Do not change catalogs by hand.** Use SQL commands. [[C|one should not change the system catalogs by hand]]
+- **Each connection has its own caches.** They live as long as the connection. With very many tables and many connections, this memory adds up. [[M|permanent storage for relcache, catcache, and related modules]]
+- **Most catalogs belong to one database.** A few, such as `pg_database`, are shared by all. [[C|Most system catalogs are copied from the template database during database creation and are thereafter database-specific]] [[C|Unlike most system catalogs, pg_database is shared across all databases of a cluster]]
+- **Temporary tables also write to the catalogs.** If a program creates and drops them all the time, the catalog tables need regular {vacuum}. [[C|There will be exactly one pg_attribute row for every column in every table in the database]]
+# dev
+- **Catcache** stores single catalog rows by key. It also remembers that a row does *not* exist, which is called a negative entry. [[H|if not found, we will add a negative cache entry instead]]
+- **Relcache** stores the full description of a table, ready to use. A change to `pg_class`, `pg_attribute` or `pg_index` flushes it. [[R|POSTGRES relation descriptor cache code]] [[K|whenever we see an operation on a pg_class, pg_attribute, or pg_index tuple, we register a relcache flush operation]]
+- **The message queue** is a ring of 4,096 messages in shared memory. A backend that falls too far behind has to throw away all its caches. [[S|a circular buffer of MAXNUMMESSAGES entries]] [[S|#define MAXNUMMESSAGES 4096]] [[S|it must discard all its invalidatable state, since it won't know what it missed]]
+- **Order matters.** The commit is recorded first, and the messages are sent after it. [[K|we have to record the transaction commit before sending SI messages]]
+- **Where is `pg_class` itself?** For a few catalogs, the file name is not stored in `pg_class` but in a lower-level file. Otherwise a backend would need `pg_class` to find `pg_class`. [[s|for certain system catalogs including pg_class itself, pg_class.relfilenode contains zero]] [[s|stored in a lower-level data structure]]
+# scene
+rows: ["b1 b2", "k1 k2", "q", "cat"]
+nodes:
+  b1: {t: "Backend 1", k: actor}
+  b2: {t: "Backend 2", k: actor}
+  k1: {t: "Its cache", k: strip, cells: "."}
+  k2: {t: "Its cache", k: strip, cells: "customers v1^"}
+  q: {t: "Invalidation queue (shared memory)", k: strip, cells: ".|.|."}
+  cat: {t: "pg_class on disk", k: strip, cells: "customers v1+"}
+steps:
+- {t: "Backend 1 needs the table customers. It is not in its cache, so it reads the catalog and keeps the result. [[H|If found, we will add it to the cache]]", on: "b1 k1 cat", fl: "cat>k1", set: {k1: {cells: "customers v1^"}}}
+- {t: "Backend 1 changes the table. A new version of the catalog row is written. [[K|Updates are treated as two events, delete + insert]]", on: "b1 cat", fl: "b1>cat", set: {cat: {cells: "customers v1~|customers v2*"}, k1: {cells: "customers v2^"}}}
+- {t: "It commits. Only then does it put a message into the queue. [[K|If we successfully complete the transaction, we have to broadcast all these invalidation events to other backends]]", on: "b1 q", fl: "k1>q", set: {q: {cells: "forget customers*|.|."}, cat: {cells: "customers v2+"}}}
+- {t: "Backend 2 reads the message and drops its old entry. [[K|so that they can flush obsolete entries from their caches]]", on: "b2 q k2", fl: "q>k2", set: {k2: {cells: "customers v1~"}}}
+- {t: "When it needs the table again, it reads the new row. [[H|we have to try to retrieve it directly from the relation]]", on: "k2 cat", fl: "cat>k2", set: {k2: {cells: "customers v2^"}, q: {cells: ".|.|."}}}
+
+@ startup-shutdown | Starting up and shutting down | Architecture
+sum: **A clean stop writes everything to the data files. A start checks how the last stop went.** If it was not clean, the server repairs itself from the log before anyone may connect. [[P|We use a simple state machine to control startup, shutdown, and crash recovery]] [[X|database system was not properly shut down]] [[X|automatic recovery in progress]] [[W|At checkpoint time, all dirty data pages are flushed to disk and a special checkpoint record is written to the WAL file.]] [[C|The normal termination sequence is that checkpointer is instructed to execute the shutdown checkpoint by SIGINT.]] [[P|Normal child backends can only be launched when we are in PM_RUN or PM_HOT_STANDBY state.]]
+src: R=d:runtime P=s:postmaster/postmaster.c I=s:utils/init/miscinit.c X=s:access/transam/xlogrecovery.c L=s:access/transam/xlog.c Y=s:port/sysv_shmem.c C=s:postmaster/checkpointer.c A=s:utils/activity/pgstat.c c=d:ref/pg_ctl-ref W=d:wal H=d:high-availability
+rel: processes, crash-recovery, checkpoints, control-file
+par: restart_after_crash, recovery_init_sync_method
+# plain
+At the start, the postmaster locks the data directory with a file named `postmaster.pid`, so that no second server can use the same files. Then the startup process reads the control file. It says whether the last stop was clean. [[I|used to create both a data-directory lockfile ($DATADIR/postmaster.pid)]] [[P|The startup process begins by reading the control file]] [[X|If it appears to have been a clean shutdown and we did not have a recovery signal file, then assume no recovery needed.]]
+There are three ways to stop. [[R|There are several ways to shut down the database server]]
+- **Smart**: no new connections, and the server waits until all sessions end by themselves. [[R|lets existing sessions end their work normally]]
+- **Fast**: open transactions are rolled back and sessions are ended. This is the default of `pg_ctl stop`. [[R|cause them to abort their current transactions and exit promptly]] [[c|"Fast" mode (the default)]]
+- **Immediate**: everything stops at once, with no clean-up. The next start has to do {crash-recovery|crash recovery}. [[R|without doing normal database shutdown processing]] [[R|This will lead to recovery (by replaying the WAL log) upon next start-up]]
+# ops
+- **Use fast, not smart.** One forgotten session can hold up a smart stop for hours. [[R|lets existing sessions end their work normally]] [[R|It shuts down only after all of the sessions terminate]]
+- **Run `CHECKPOINT` before a planned restart.** The stop itself ends with a checkpoint, and that one has less to write if you did one just before. [[C|execute the shutdown checkpoint]]
+- **Do not use `kill -9` on the postmaster.** It then cannot free its shared memory, and it does not tell its children to stop. [[R|prevent the server from releasing shared memory and semaphores]] [[R|kills the postgres process without letting it relay the signal to its subprocesses]]
+- **Never delete `postmaster.pid`** while any PostgreSQL process may still be running. Two servers on one directory destroy the data. The server itself checks for old processes that still use the shared memory. [[I|looking to see if there is an associated shmem segment that is still in use]] [[I|This check is an essential part of the interlock that prevents two postmasters from starting in the same directory]] [[H|the standby server should never access the shared storage while the primary server is running.]]
+- **Statistics survive a clean stop only.** After a crash, the counters in the `pg_stat` views start from zero. [[A|unless preceded by a crash, in which case all stats are discarded]]
+# dev
+- **A state machine** in `postmaster.c` controls the phases: `PM_STARTUP`, `PM_RECOVERY`, `PM_HOT_STANDBY`, `PM_RUN` and those for stopping. [[P|We use a simple state machine to control startup, shutdown, and crash recovery]]
+- **The small System V segment.** The real shared memory comes from `mmap()`. A tiny extra segment remains, because it can tell how many processes are attached. [[Y|provides no way to find out how many processes are attached, which we need for interlocking purposes]]
+- **The order at the end.** First all backends stop, then the checkpointer writes the shutdown checkpoint. [[C|All backends must be stopped before SIGINT or SIGUSR2 is issued]]
+- **After a crash, files are synced first.** The server calls `fsync` on the whole data directory, because earlier writes may still be in the kernel only. [[L|There might be data which we had written, intending to fsync it, but which we had not actually fsync'd yet]] [[L|fsync the entire data directory]]
+# scene
+rows: ["pm", "cf wal", "st", "b"]
+nodes:
+  pm: {t: "postmaster", s: "starting", k: actor}
+  cf: {t: "pg_control", s: "state: in production", c: disk}
+  wal: {t: "WAL", s: "newer than the files", c: disk}
+  st: {t: "startup process", c: ghost}
+  b: {t: "Connections", s: "refused", c: ghost}
+steps:
+- {t: "The postmaster locks the data directory and starts the startup process. [[I|Try to create the lock file]] [[P|the startup process is launched]]", on: "pm st", fl: "pm>st", set: {st: {c: idle, s: "running"}}}
+- {t: "It reads the control file. The state is not a clean shutdown, so the last stop was a crash. [[P|reading the control file and other preliminary initialization steps]] [[X|database system was not properly shut down]]", on: "cf st", fl: "cf>st"}
+- {t: "It replays the log from the last checkpoint. [[X|automatic recovery in progress]] [[W|the crash recovery procedure looks at the latest checkpoint record to determine the point in the WAL]]", on: "wal st", fl: "wal>st", set: {st: {c: mem, s: "replays the log"}}}
+- {t: "It is done and exits. The postmaster switches to normal running. [[P|the startup process exits with exit code 0 and we switch to PM_RUN state]] [[P|In a normal startup, or after crash recovery, the startup process exits with exit code 0 and we switch to PM_RUN state.]]", on: "st pm", fl: "st>pm", set: {st: {c: ghost, s: "finished"}, pm: {s: "running"}}}
+- {t: "Now clients may connect. [[P|Normal child backends can only be launched when we are in PM_RUN or PM_HOT_STANDBY state]]", on: "pm b", set: {b: {c: idle, s: "accepted"}}}
+
+@ monitoring | Watching a running server | Architecture
+sum: **PostgreSQL counts almost everything it does, and shows it in views whose names start with `pg_stat`.** The most useful one to begin with is `pg_stat_activity`: what is everybody doing right now, and what is everybody waiting for? [[M|supports collection and reporting of information about server activity]] [[M|showing information related to the current activity of that process]] [[M|One row per server process, showing information related to the current activity of that process, such as state and current query.]]
+src: M=d:monitoring A=s:utils/activity/pgstat.c S=d:pgstatstatements G=d:config I=d:maintenance
+rel: processes, explain, writing-pages, heavyweight-locks, lwlocks, vacuum
+par: track_activities, track_io_timing, stats_fetch_consistency, shared_preload_libraries, log_min_duration_statement, track_activity_query_size
+# plain
+There are two kinds of information. The first is **live**: `pg_stat_activity` shows for each process its current query and what it waits for. The second is **counted**: how many rows were read, how many pages were not in the buffer pool and had to be read, when a table was last vacuumed. [[M|current-query information collected by track_activities is always up-to-date]] [[M|accesses to tables and indexes in both disk-block and individual-row terms]] [[M|they do not differentiate between data which had to be fetched from disk and that which already resided in the kernel page cache.]]
+A process keeps its own counts first and adds them to the shared ones later, at most once per second. So the counters lag a little behind. [[M|flushes out accumulated statistics to shared memory just before going idle, but not more frequently than once per PGSTAT_MIN_INTERVAL milliseconds (1 second]]
+# ops
+- **Who waits for what?** Read `wait_event_type` and `wait_event`. If `state` is `active` and there is a wait event, the query is being held up. [[M|If the state is active and wait_event is non-null, it means that a query is being executed, but is being blocked somewhere in the system]]
+- **The types tell you where to look.** `Lock`: another transaction. `LWLock`: a short internal lock. `IO`: the disk. `Client`: the program on the other side. [[M|waiting for a heavyweight lock]] [[M|waiting for a lightweight lock]] [[M|waiting for an I/O operation to complete]] [[M|waiting for activity on a socket connected to a user application]]
+- **Find the expensive queries** with the extension `pg_stat_statements`. It must be loaded at server start. [[S|tracking planning and execution statistics of all SQL statements executed]] [[S|The module must be loaded by adding pg_stat_statements to shared_preload_libraries]]
+- **`pg_stat_io`** shows reads, writes and fsyncs by kind of process and purpose. If client backends write many pages themselves, look at {writing-pages}. [[M|one row for each combination of backend type, target I/O object, and I/O context]]
+- **Turn on `track_io_timing`** to see how long reads and writes take. It is off by default, because asking for the time can be slow on some systems. [[M|enables monitoring of block read, write, extend, and fsync times]] [[G@track_io_timing|it will repeatedly query the operating system for the current time, which may cause significant overhead on some platforms.]]
+```sql
+SELECT pid, state, wait_event_type, wait_event, left(query, 60)
+FROM pg_stat_activity
+WHERE state <> 'idle';
+```
+# dev
+- **In shared memory.** Statistics are found through a hash table in dynamic shared memory. Each entry has its own lightweight lock. [[A|stored in dynamic shared memory and can be found via a dshash hashtable]] [[A|Each stats entry in shared memory is protected by a dedicated lwlock]]
+- **Pending first.** Updates are gathered in the process and flushed after a commit, which avoids fights over the shared entries. [[A|first accumulated locally in each process as pending entries, then later flushed to shared memory (just after commit, or by idle-timeout)]] [[A|practically eliminates contention on individual stats entries]]
+- **On disk only between two runs.** The checkpointer writes them just before a clean stop. [[A|written out by the checkpointer process just before shutting down]]
+- **Not the planner's statistics.** These counters are something else than the {statistics} that the planner uses. [[M|cumulative statistics system]] [[I|The PostgreSQL query planner relies on statistical information about the contents of tables in order to generate good plans for queries.]] [[I|These statistics are gathered by the ANALYZE command]]
+# scene
+rows: ["b1 b2", "p1 p2", "sh", "v"]
+nodes:
+  b1: {t: "Backend 1", s: "state: active", k: actor}
+  b2: {t: "Backend 2", s: "state: active", k: actor}
+  p1: {t: "Pending counts", k: strip, cells: "+0 rows"}
+  p2: {t: "Waits for", k: strip, cells: "."}
+  sh: {t: "Shared statistics: table orders", k: strip, cells: "100 rows read"}
+  v: {t: "You: SELECT * FROM pg_stat_…", k: actor}
+steps:
+- {t: "Backend 1 reads 40 rows. It counts them in its own memory first. [[A|first accumulated locally in each process as pending entries]]", on: "b1 p1", fl: "b1>p1", set: {p1: {cells: "+40 rows*"}}}
+- {t: "The shared numbers do not show them yet. [[M|the information does not update instantaneously]]", on: "sh v", fl: "sh>v"}
+- {t: "The query ends. The backend adds its counts to the shared ones. [[M|flushes out accumulated statistics to shared memory just before going idle]]", on: "p1 sh", fl: "p1>sh", set: {p1: {cells: "+0 rows"}, sh: {cells: "140 rows read^"}, b1: {s: "state: idle"}}}
+- {t: "Backend 2 needs a row that another transaction has locked. Its wait event shows it at once. [[M|being blocked somewhere in the system]]", on: "b2 p2 v", set: {p2: {cells: "Lock: transactionid*"}, sh: {cells: "140 rows read"}}}

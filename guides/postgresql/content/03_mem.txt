@@ -1,0 +1,180 @@
+@ shared-memory | Shared memory: what all processes share | Memory
+sum: **One large block of memory belongs to all processes together.** It holds the cached data pages, the locks and the log that is not written yet. It is reserved when the server starts, and most of it is the buffer pool. [[S|POSTGRES processes share one or more regions of shared memory]] [[S|The shared memory is created by a postmaster]] [[C|Sets the amount of memory the database server uses for shared memory buffers]] [[G|The largest part of shared memory is known as shared buffers and is used to mirror part of data files, organized into pages.]]
+src: S=s:storage/ipc/shmem.c L=s:storage/subsystemlist.h C=d:config Y=s:port/sysv_shmem.c R=d:runtime V=d:system-views D=s:utils/mmgr/dsa.c G=d:glossary M=r:storage/lmgr P=s:storage/ipc/procarray.c U=s:access/transam/slru.c O=d:monitoring B=s:storage/buffer/bufmgr.c E=d:ref/explain
+rel: shared-buffers, processes, local-memory, lwlocks, wal
+par: shared_buffers, wal_buffers, huge_pages, huge_page_size, shared_memory_type, max_locks_per_transaction, min_dynamic_shared_memory, dynamic_shared_memory_type
+# plain
+Processes normally cannot see each other's memory. PostgreSQL's processes have to, because two of them must not change the same page at the same time. So the postmaster reserves one area, and every process it starts can use it. [[S|is inherited by each backend via fork()]]
+Inside are the following parts, among others. [[S|allocate fixed-size structures in shared memory]]
+- the {shared-buffers|buffer pool}: copies of table and index pages, [[L|PG_SHMEM_SUBSYSTEM(BufferManagerShmemCallbacks)]] [[G|The largest part of shared memory is known as shared buffers and is used to mirror part of data files, organized into pages.]]
+- the **WAL buffers**: log records on their way to disk. See {wal}. [[C|The amount of shared memory used for WAL data that has not yet been written to disk]]
+- the **lock table**. See {heavyweight-locks}. [[L|PG_SHMEM_SUBSYSTEM(LockManagerShmemCallbacks)]] [[M|There are two main methods for recording locks in shared memory.]]
+- the **process array**: who is running, with which transaction. {snapshots} are made from it. [[L|PG_SHMEM_SUBSYSTEM(ProcArrayShmemCallbacks)]] [[P|This module maintains arrays of PGPROC substructures, as well as associated arrays in ProcGlobal, for all active backends.]] [[P|the principal one is as a means of determining the set of currently running transactions.]]
+- small caches for {commit-log|transaction states} and {multixacts}, plus {monitoring|statistics}. [[L|PG_SHMEM_SUBSYSTEM(CLOGShmemCallbacks)]] [[L|PG_SHMEM_SUBSYSTEM(MultiXactShmemCallbacks)]] [[L|PG_SHMEM_SUBSYSTEM(StatsShmemCallbacks)]] [[U|We use a simple least-recently-used scheme to manage a pool of shared page buffers]] [[U|(such as commit status, parent transaction ID, commit timestamp), as well as storage for multixacts]] [[O|Each individual server process flushes out accumulated statistics to shared memory just before going idle]]
+Memory for one query, such as a sort, is not in here. See {local-memory}. [[C|the total memory used could be many times the value of work_mem]]
+# ops
+- **`shared_buffers`: start with 25% of the memory** on a machine that only runs the database. More than 40% rarely helps, because PostgreSQL also uses the cache of the operating system. See {page-cache}. [[C|a reasonable starting value for shared_buffers is 25% of the memory in your system]] [[C|it is unlikely that an allocation of more than 40% of RAM to shared_buffers will work better than a smaller amount]]
+- **Changing it needs a restart.** [[C@shared_buffers|This parameter can only be set at server start.]]
+- **Use huge pages** when `shared_buffers` is large. The processor then needs smaller tables to find the memory. Ask the server how many it needs with `postgres -C shared_memory_size_in_huge_pages`. [[C|The use of huge pages results in smaller page tables and less CPU time spent on memory management]] [[R|reports the number of huge pages required]]
+- **Turn off transparent huge pages.** They are something else, and they have slowed PostgreSQL down for some users. [[C|has been known to cause performance degradation with PostgreSQL for some users on some Linux versions]]
+- **See what is inside** with the view `pg_shmem_allocations`. [[V|shows allocations made from the server's main shared memory segment]]
+# dev
+- **How a part gets its space.** Each subsystem registers a request function and an init function. The list is `subsystemlist.h`. [[S|you need to register a set of callback functions which handle the lifecycle of the allocation]]
+- **It never grows and is never freed.** Memory from `shmem.c` stays allocated until the server ends. [[S|can never be freed, once allocated]] [[S|the allowance is quite small and there is no guarantee that any memory is available after startup.]] [[S|Shared memory areas should usually not be allocated after postmaster startup]]
+- **Dynamic shared memory** is a second kind. Parallel queries use it. It can appear at different addresses in different processes, so it uses offsets instead of pointers. [[S|you must use offsets or DSA pointers instead]] [[D|provides dynamic shared memory areas which are built on top of DSM segments]] [[C|for use by parallel queries]]
+- **It is an anonymous `mmap`.** A small System V segment exists next to it, only to count the attached processes. [[Y|The real shared memory block is allocated using mmap()]] [[Y|which we need for interlocking purposes]]
+- **WAL buffers** take 1/32 of `shared_buffers`, but no more than one log file, usually 16 MB. [[C|selects a size equal to 1/32nd (about 3%) of shared_buffers, but not less than 64kB nor more than the size of one WAL segment, typically 16MB]]
+# scene
+rows: ["b1 b2 b3", "buf", "wal lk pa", "os"]
+nodes:
+  b1: {t: "Backend 1", k: actor}
+  b2: {t: "Backend 2", k: actor}
+  b3: {t: "check-pointer", k: actor}
+  buf: {t: "Buffer pool: 8 kB pages", k: strip, cells: ".|.|.|.|.|."}
+  wal: {t: "WAL buffers", s: "log not written yet", c: ghost}
+  lk: {t: "Lock table", s: "empty", c: ghost}
+  pa: {t: "Process array", s: "nobody", c: ghost}
+  os: {t: "Memory of the machine", k: gauge, v: 0, max: 64, tone: mem, m: {16: "16 GB shared_buffers", 64: "64 GB"}}
+steps:
+- {t: "At the start, the postmaster reserves the whole block. With 64 GB of memory, 16 GB is a reasonable first value for the pool. [[S|The shared memory is created by a postmaster]] [[C|a reasonable starting value for shared_buffers is 25% of the memory]]", on: "os buf", set: {os: {v: 16}}}
+- {t: "Backend 1 begins a transaction. It becomes visible in the process array. [[L|PG_SHMEM_SUBSYSTEM(ProcArrayShmemCallbacks)]] [[P|the principal one is as a means of determining the set of currently running transactions.]]", on: "b1 pa", fl: "b1>pa", set: {pa: {s: "transaction 501", c: mem}}}
+- {t: "It locks a table and reads a page. Both steps are visible to all processes. [[L|PG_SHMEM_SUBSYSTEM(LockManagerShmemCallbacks)]] [[L|PG_SHMEM_SUBSYSTEM(BufferManagerShmemCallbacks)]] [[M|A LOCK object exists for each lockable object that currently has locks held or requested on it.]] [[B|find or create a buffer holding the requested page, and pin it so that no one can destroy it while this process is using it.]]", on: "b1 lk buf", fl: "b1>lk b1>buf", set: {lk: {s: "orders: 501", c: mem}, buf: {cells: "p7^|.|.|.|.|."}}}
+- {t: "It changes the page and puts a log record into the WAL buffers. [[C|WAL data that has not yet been written to disk]]", on: "b1 buf wal", fl: "b1>wal", set: {buf: {cells: "p7*|.|.|.|.|."}, wal: {c: dirty}}}
+- {t: "Backend 2 needs the same page. It uses the copy that is already there. [[S|for things like variables shared between all backend processes]] [[E|A hit means that a read was avoided because the block was found already in cache when needed.]]", on: "b2 buf", fl: "buf>b2"}
+
+@ shared-buffers | The buffer pool | Memory
+sum: **PostgreSQL normally does not work on the table files directly. It copies a page into the buffer pool, works on the copy, and writes it back later.** One slot holds one page of 8 kB. (Only a few jobs that build a whole new file, such as `CREATE INDEX`, write past the pool.) [[B|one must "hold a pin on" a buffer (increment its reference count) before being allowed to do anything at all with it]] [[P|a fixed size (usually 8 kB]] [[U|We bypass the buffer manager to avoid the locking overhead, and call smgrextend() directly.]] [[M|The disk write is delayed until buffer replacement or checkpoint.]]
+src: B=r:storage/buffer H=s:storage/buf_internals.h M=s:storage/buffer/bufmgr.c W=s:storage/lwlock.h C=d:config P=d:storage X=d:pgbuffercache E=d:ref/explain w=d:pgprewarm L=s:storage/buffer/localbuf.c U=s:storage/smgr/bulk_write.c
+rel: buffer-replacement, writing-pages, page-cache, page-layout, aio, wal
+par: shared_buffers, temp_buffers
+# plain
+Think of a desk and an archive. You fetch a folder, work on it at the desk, and put it back when you need the space. The next colleague who needs the same folder finds it on the desk. [[B|To look up whether a buffer exists for a tag]]
+For each slot, PostgreSQL notes which page is in it, how many processes use it at the moment, and how often it was used lately. It also notes whether the page was changed. A changed page is called **dirty**. [[H|combines various flags, the buffer's refcount and usage count]] [[C|writes of "dirty" (new or modified) shared buffers]]
+A process that uses a page puts a **pin** on it. A pinned page cannot be thrown out. To read or change the content, it also takes a short **content lock**. [[B|An unpinned buffer is subject to being reclaimed and reused for a different page at any instant]] [[B|To scan a page for tuples, one must hold a pin and at least a share lock]] [[B|one must hold a pin and an exclusive content lock on the containing buffer]]
+# ops
+- **Hits and reads.** `EXPLAIN (ANALYZE, BUFFERS)` shows `shared hit` for pages found in the pool and `read` for pages that had to be fetched. A `read` can still come from the {page-cache|cache of the operating system}. [[E|the number of shared blocks hit, read, dirtied, and written]] [[E|A hit means that a read was avoided because the block was found already in cache when needed]]
+- **Look inside** with the extension `pg_buffercache`. The function `pg_buffercache_summary()` is much cheaper than the full view. [[X|pg_buffercache_summary() is significantly cheaper]]
+- **After a restart the pool is empty.** The extension `pg_prewarm` can write down which pages were in it and load them again. [[w|periodically records the contents of shared buffers in a file called autoprewarm.blocks]] [[w|reload those same blocks after a restart]] [[w|prewarming is typically most useful at startup, when caches are largely empty.]]
+- **Temporary tables do not use the pool.** Each session has its own small area for them, set by `temp_buffers`. [[L|Fast buffer manager for temporary tables, which never need to be WAL-logged or checkpointed]] [[L|Every backend has its own temporary buffers]] [[C|Sets the maximum amount of memory used for temporary buffers within each database session.]]
+# dev
+- **Finding a page.** A hash table leads from the page identity to the slot. It is divided into 128 parts with one lock each, so that lookups rarely wait. [[B|has been split into NUM_BUFFER_PARTITIONS separate locks]] [[W|#define NUM_BUFFER_PARTITIONS 128]]
+- **One 64-bit number** holds the flags, the pin count, the usage count and the content lock. Common operations change it with a single atomic step. [[H|The state variable combines various flags, the buffer's refcount and usage count]] [[H|implemented as part of the buffer state]] [[H|Buffer state is a single 64-bit variable where following data is combined.]] [[H|This layout allow us to do some operations in a single atomic operation, without actually acquiring and releasing the spinlock]]
+- **Three lock modes.** Many may hold *shared*. One may hold *share-exclusive* next to them, for small hints and for writing the page out. *Exclusive* shuts out everybody. [[B|there are three kinds of buffer lock, shared, share-exclusive and exclusive]] [[B|To write out a buffer, a share-exclusive lock needs to be held]] [[B|may be modified while holding only a share-exclusive lock and pin on the page]]
+- **The clean-up lock.** To remove rows from a page, a process needs the exclusive lock *and* must be the only one with a pin. Others may still hold pointers into the page. See {pruning}. [[B|that the buffer's shared reference count is one (ie, no other backend holds a pin)]] [[B|no other backend can be holding a reference to an existing tuple]]
+- **The README and the code differ.** The README still calls the content lock an LWLock. In the code of version 19 it is part of the buffer state. [[B|Each buffer header also contains an LWLock, the "buffer content lock"]] [[H|We used to use an LWLock to implement the content lock]]
+# scene
+rows: ["b1 b2", "h", "pool", "disk"]
+nodes:
+  b1: {t: "Backend 1", s: "needs page 42", k: actor}
+  b2: {t: "Backend 2", k: actor}
+  h: {t: "Hash table: which page is where", k: strip, cells: "17 → slot 2|9 → slot 4"}
+  pool: {t: "Buffer pool", k: strip, cells: ".|17|.|9|."}
+  disk: {t: "Table file on disk", k: strip, c: disk, cells: "9|17|42|43"}
+steps:
+- {t: "Backend 1 asks the hash table for page 42. It is not there. [[B|To look up whether a buffer exists for a tag, it is sufficient to obtain share lock on the BufMappingLock]]", on: "b1 h", fl: "b1>h"}
+- {t: "A free slot gets the page, and the hash table is updated. [[B|The only common operation that needs exclusive lock is reading in a page that was not in shared buffers already]]", on: "h pool disk", fl: "disk>pool", set: {h: {cells: "17 → slot 2|9 → slot 4|42 → slot 1^"}, pool: {cells: "42^|17|.|9|."}, disk: {cells: "9|17|42^|43"}}}
+- {t: "Backend 1 pins the slot, takes the exclusive lock and changes a row. The page is now dirty: newer than the disk. [[B|To add a tuple or change the xmin/xmax fields of an existing tuple, one must hold a pin and an exclusive content lock]]", on: "b1 pool", fl: "b1>pool", set: {pool: {cells: "42*|17|.|9|."}, disk: {cells: "9|17|42|43"}}}
+- {t: "Backend 2 needs page 42 too. It finds it in the pool. No disk read is needed. [[E|A hit means that a read was avoided]]", on: "b2 h pool", fl: "b2>h pool>b2"}
+- {t: "Some time later the page is written back. Until then only the log on disk knows the change. [[C|issue writes of \"dirty\" (new or modified) shared buffers]] [[M|we can redo the changes from WAL]]", on: "pool disk", fl: "pool>disk", set: {pool: {cells: "42+|17|.|9|."}, disk: {cells: "9|17|42+|43"}}}
+
+@ buffer-replacement | Which page has to leave? | Memory
+sum: **When the pool is full, a clock hand walks around it and takes the first page that nobody used lately.** Each use gives a page more credit, and each pass of the hand takes one credit away. [[B|we use a simple clock-sweep algorithm]] [[B|incremented (up to a small limit value) whenever the buffer is pinned]] [[B|Decrement its usage count (if nonzero)]]
+src: N=s:access/heap/heapam.c B=r:storage/buffer H=s:storage/buf_internals.h F=s:storage/buffer/freelist.c M=s:storage/buffer/bufmgr.c C=d:config T=d:monitoring X=d:pgbuffercache P=s:utils/misc/postgresql.conf.sample
+rel: shared-buffers, writing-pages, vacuum, scans, page-cache
+par: shared_buffers, vacuum_buffer_usage_limit, synchronize_seqscans
+# plain
+Imagine a round table with plates and one waiter who walks in circles. Every plate has up to five tokens. If you touch your plate, it gets a token. When the waiter passes, he takes one token. A plate without tokens is cleared. [[H|#define BM_MAX_USAGE_COUNT 5]] [[B|If the selected buffer is pinned or has a nonzero usage count, it cannot be used]]
+So a page that is used all the time stays. A page that was read once disappears after a while. The method is quicker than an exact list of who was used last, but less exact. [[H|represents a tradeoff between accuracy and speed]] [[H|would approximate LRU semantics]] [[H|The maximum allowed value of usage_count represents a tradeoff between accuracy and speed of the clock-sweep buffer management algorithm.]]
+One big table scan could still flush everything else out. So large scans get only a tiny part of the pool, a **ring** of a few slots that they use again and again. [[B|instead of running the normal clock-sweep algorithm and blowing out the entire buffer cache, a small ring of buffers is allocated]]
+# ops
+- **Large scans do not fill the pool.** Do not be surprised if a table is still read from outside the pool after a full scan. Tables larger than a quarter of `shared_buffers` are read through a ring. [[N|If the table is large relative to NBuffers, use a bulk-read access strategy]] [[N|scan->rs_nblocks > NBuffers / 4]] [[B|those buffers are reused for the whole scan]]
+- **`VACUUM` has its own ring** of 2 MB. A larger one makes it faster but pushes out more. You can set it for one run with `BUFFER_USAGE_LIMIT`. [[C|The default value is 2MB]] [[C|It can be overridden for VACUUM and ANALYZE when passing the BUFFER_USAGE_LIMIT option]] [[C|Higher settings can allow VACUUM and ANALYZE to run more quickly, but having too large a setting may cause too many other useful pages to be evicted from shared buffers]]
+- **Is the pool too small?** With `pg_buffercache_usage_counts()` you see how the credits are spread. [[X|each row describing the number of buffers with a given usage count]]
+- **Evictions** are counted in `pg_stat_io`. [[T|Number of times a block has been written out from a shared or local buffer in order to make it available for another use]]
+# dev
+- **The clock hand** is one atomic counter, `nextVictimBuffer`. No list has to be kept in order. (The README still says that a lock protects the counter.) [[B|moves circularly through all the available buffers]] [[F|Move the clock hand one buffer ahead of its current position]] [[F|Atomically move hand ahead one buffer]] [[F|pg_atomic_uint32 nextVictimBuffer;]]
+- **In the worst case** the hand needs six rounds: five to take all credits, one to pick. [[H|it can take as many as BM_MAX_USAGE_COUNT+1 complete cycles of the clock-sweep hand to find a free buffer]]
+- **A dirty victim** must be written out before the slot can be used. And before that, the log must be on disk up to the last change of the page. [[B|if the selected buffer is dirty, we will have to write it out before we can recycle it]] [[M|log updates must hit disk before any of the data-file changes they describe do]]
+- **Ring sizes.** 16 MB for `COPY` into a table and `CREATE TABLE AS`, but never more than 1/8 of `shared_buffers`. For large scans the ring starts at 256 kB, and room for the reads that may run at the same time is added: with the default settings a little more than 2 MB in all. (The README still names 256 kB only.) [[B|For sequential scans, a 256KB ring is used]] [[B|For bulk writes we use a ring size of 16MB (but not more than 1/8th of shared_buffers)]] [[B|Currently this applies only to COPY IN and CREATE TABLE AS SELECT]] [[F|ring_max_kb = Max(ring_size_kb, ring_max_kb)]] [[F|We would like the ring to additionally have space for the configured degree of IO concurrency.]] [[F|Each IO can be up to io_combine_limit blocks large, and we want to start up to effective_io_concurrency IOs.]] [[F|Thus we start out a minimal size and increase the size further if appropriate.]] [[P|#effective_io_concurrency = 16]] [[P|#io_combine_limit = 128kB]]
+- **Scans that travel together.** If a second large scan of the same table starts, it joins at the position of the first one. Both then use the same pages. [[C|This allows sequential scans of large tables to synchronize with each other, so that concurrent scans read the same block at about the same time]]
+# scene
+rows: ["b", "hand", "pool", "use"]
+nodes:
+  b: {t: "Backend", s: "needs a slot for page 99", k: actor}
+  hand: {t: "Clock hand", s: "points at slot 1"}
+  pool: {t: "Page in the slot", k: strip, cells: "A^|B|C|D|E"}
+  use: {t: "Credit of the slot", k: strip, cells: "2|1|pinned|0|5"}
+steps:
+- {t: "The pool is full. The hand points at slot 1. Page A has a credit of 2, so it stays and loses one. [[B|Decrement its usage count (if nonzero)]]", on: "hand pool use", set: {use: {cells: "1*|1|pinned|0|5"}}}
+- {t: "Slot 2: page B has a credit of 1. It stays, too, and loses its last one. [[B|return to step 3 to examine the next buffer]]", on: "hand pool use", set: {hand: {s: "points at slot 2"}, pool: {cells: "A|B^|C|D|E"}, use: {cells: "1|0*|pinned|0|5"}}}
+- {t: "Slot 3 is pinned. Somebody is using it right now, so it is skipped. [[B|If the selected buffer is pinned or has a nonzero usage count, it cannot be used]]", on: "hand pool use", set: {hand: {s: "points at slot 3"}, pool: {cells: "A|B|C^|D|E"}, use: {cells: "1|0|pinned|0|5"}}}
+- {t: "Slot 4: nobody uses page D and it has no credit left. This is the victim. If it is dirty, it is written out first. [[B|if the selected buffer is dirty, we will have to write it out before we can recycle it]]", on: "hand pool use", set: {hand: {s: "points at slot 4"}, pool: {cells: "A|B|C|D~|E"}, use: {cells: "1|0|pinned|0*|5"}}}
+- {t: "Page 99 moves in and gets its first credit. [[M|the buffer's usage_count is incremented when we first pin it]]", on: "b pool use", fl: "b>pool", set: {hand: {s: "points at slot 5"}, pool: {cells: "A|B|C|99^|E"}, use: {cells: "1|0|pinned|1|5"}}}
+
+@ writing-pages | Who writes the changed pages? | Memory
+sum: **Three kinds of processes write dirty pages, and only two of them should have to.** The checkpointer writes all pages that are dirty at a checkpoint, spread over time. The background writer clears slots in advance. If both are too slow, the query itself has to write, and gets slower. [[W|keep regular backends from having to write out dirty shared buffers]] [[W|regular backends are still empowered to issue writes if the bgwriter fails to maintain enough clean shared buffers]] [[P|It handles all checkpoints]] [[A|At checkpoint time, all dirty data pages are flushed to disk and a special checkpoint record is written to the WAL file.]] [[T|client backends should be able to rely on auxiliary processes like the checkpointer and the background writer to write out dirty data]]
+src: W=s:postmaster/bgwriter.c P=s:postmaster/checkpointer.c C=d:config B=r:storage/buffer M=s:storage/buffer/bufmgr.c T=d:monitoring A=d:wal
+rel: checkpoints, buffer-replacement, wal, fsync, monitoring
+par: bgwriter_delay, bgwriter_lru_maxpages, bgwriter_lru_multiplier, bgwriter_flush_after, checkpoint_completion_target, checkpoint_flush_after, backend_flush_after
+# plain
+A change to a row only touches the copy of the page in memory. The log makes it safe. The page itself can be written much later, together with many other changes to it. [[A|changes to data files (where tables and indexes reside) must be written only after those changes have been logged]] [[C|a repeatedly-dirtied page might otherwise be written only once per checkpoint interval]]
+- **The checkpointer** writes all dirty pages from time to time and spreads this over minutes. See {checkpoints}. [[A|writing dirty buffers during a checkpoint is spread over a period of time]]
+- **The background writer** runs ahead of the clock hand. It writes dirty pages that will be thrown out soon. [[B|designed to write out pages that are likely to be recycled soon]]
+- **A backend** writes a page itself if it needs a slot and the only candidate is dirty. [[W|when needing to free a shared buffer to read in another page]]
+# ops
+- **Look at `pg_stat_io`.** Many writes by `client backend` in the context `normal` mean that queries write pages themselves. The manual sees that as a sign that the pool or the checkpointer is not set up well. [[T|Large numbers of writes by client backends could indicate a misconfiguration of shared buffers or of the checkpointer]]
+- **More background writing.** Raise `bgwriter_lru_maxpages` (default 100 pages per round) if the background writer often stops at this limit. The column `maxwritten_clean` counts that. [[C|no more than this many buffers will be written by the background writer]] [[T|Number of times the background writer stopped a cleaning scan because it had written too many buffers]] [[C|The default value is 100 buffers.]]
+- **It is not free.** A page that is changed again and again may be written several times between two checkpoints. [[C|the background writer does cause a net overall increase in I/O load]]
+- **Large loads write by themselves.** `COPY` and `VACUUM` use a ring of buffers, so they do much of their own writing. That is on purpose. [[B|much of the write traffic caused by such a statement will be done by the backend itself and not pushed off onto other processes]]
+# dev
+- **How the background writer decides.** It estimates how many slots will be needed next, from the last rounds, times `bgwriter_lru_multiplier`. Then it writes until that many clean slots lie ahead. [[C|The average recent need is multiplied by bgwriter_lru_multiplier]] [[C|Dirty buffers are written until there are that many clean, reusable buffers available]]
+- **`FlushBuffer()`** first makes sure that the log is on disk up to the last change of the page. Then it hands the page to the kernel. [[M|log updates must hit disk before any of the data-file changes they describe do]]
+- **Written is not yet safe.** After `FlushBuffer()` the page may still be in the kernel only. The `fsync` comes later, at the checkpoint. See {fsync}. [[M|we will need to force the changes to disk via fsync before we can checkpoint WAL]]
+- **Early hints to the kernel.** After every 512 kB (background writer) or 256 kB (checkpointer), PostgreSQL asks Linux to start writing. That keeps the final `fsync` short. [[C|The default is 512kB on Linux, 0 elsewhere]] [[C|The default is 256kB on Linux, 0 elsewhere]] [[C|reducing the likelihood of stalls when an fsync is issued at the end of a checkpoint]]
+# scene
+rows: ["q", "pool", "bw ck", "os", "disk"]
+nodes:
+  q: {t: "Backend", s: "changes and reads pages", k: actor}
+  pool: {t: "Buffer pool, clock hand comes from the left", k: strip, cells: "1*|2|3*|4*|5|6*"}
+  bw: {t: "Background writer", c: idle}
+  ck: {t: "Checkpointer", c: idle}
+  os: {t: "Kernel cache", k: strip, cells: ".|.|.|.|.|."}
+  disk: {t: "Disk", k: strip, cells: ".|.|.|.|.|."}
+steps:
+- {t: "Four pages are dirty. The background writer looks at the slots that the clock hand reaches next and writes the dirty ones. [[B|it scans forward circularly from the current position of nextVictimBuffer]]", on: "bw pool os", fl: "pool>bw bw>os", set: {pool: {cells: "1|2|3|4*|5|6*"}, os: {cells: "1*|.|3*|.|.|."}}}
+- {t: "A query needs slot 1. It is clean, so the query can take it at once. [[C|This reduces the likelihood that server processes handling user queries will be unable to find clean buffers]]", on: "q pool", fl: "q>pool", set: {pool: {cells: "9^|2|3|4*|5|6*"}}}
+- {t: "A checkpoint begins. The checkpointer writes all other dirty pages. [[A|all dirty data pages are flushed to disk]]", on: "ck pool os", fl: "pool>ck ck>os", set: {pool: {cells: "9|2|3|4|5|6"}, os: {cells: "1*|.|3*|4*|.|6*"}}}
+- {t: "Some of this may still be only in the kernel's memory. At the end of the checkpoint, fsync forces it to the disk. [[M|force the changes to disk via fsync]] [[M|this actually just passes the buffer contents to the kernel; the real write to disk won't happen until the kernel feels like it.]] [[C@bgwriter_flush_after|Doing so will limit the amount of dirty data in the kernel's page cache]]", on: "os disk", fl: "os>disk", set: {os: {cells: "1|.|3|4|.|6"}, disk: {cells: "1+|.|3+|4+|.|6+"}}}
+
+@ local-memory | Memory that belongs to one query | Memory
+sum: **Sorting and hashing use private memory, and the limit counts per step, not per query.** `work_mem` is 4 MB by default. One complex query can use it several times over, and so can every other session. [[C|with each operation generally being allowed to use as much memory as this value specifies]] [[C|The default value is four megabytes (4MB)]] [[C|the total memory used could be many times the value of work_mem]]
+src: C=d:config M=r:utils/mmgr A=s:utils/mmgr/aset.c F=d:func/func-admin T=s:utils/sort/tuplesort.c D=s:storage/file/fd.c
+rel: shared-memory, sorting-hashing, parallel-query, processes, vacuum
+par: work_mem, hash_mem_multiplier, maintenance_work_mem, autovacuum_work_mem, logical_decoding_work_mem, temp_file_limit, log_temp_files, temp_buffers
+# plain
+If a query has to sort a million rows, it needs a place to do that. It gets `work_mem`. If that is not enough, it continues with temporary files on disk. The result is the same, but it takes longer. See {sorting-hashing}. [[C|before writing to temporary disk files]]
+Private memory is organised in **memory contexts**. Think of boxes inside boxes: a big one for the session, in it one for the transaction and one for each query, and in the box of the query one for the current row. When a query ends, its box is thrown away with everything in it. Nobody has to collect the pieces one by one. [[M|per-transaction, per-statement, per-scan, per-tuple]] [[M|the entire contents of a memory context can be freed easily, without having to request freeing of each individual chunk within it]] [[M|The executor's top context is a child of PortalContext, that is, the per-portal context of the portal that represents the query's execution.]] [[M|This is kept separate from per-transaction and per-portal contexts]] [[M|every other context is a direct or indirect child of this one.]]
+# ops
+- **Do the sum before you raise `work_mem`.** 100 sessions × 2 sorts × 64 MB is 12.5 GB. Raise it for one session or role instead of for all. [[C|several running sessions could be doing such operations concurrently]]
+- **Hash steps may use twice as much,** because `hash_mem_multiplier` is 2.0. [[C|makes hash-based operations use twice the usual work_mem base amount]]
+- **Parallel workers count separately.** A query with four workers may use up to five times the memory. [[C|may consume very substantially more resources than non-parallel queries]] [[C|a parallel query using 4 workers may use up to 5 times as much CPU time, memory, I/O bandwidth, and so forth]]
+- **Find the queries that write temporary files** with `log_temp_files`, and stop runaway ones with `temp_file_limit`. [[C|a log entry is emitted for each temporary file]] [[C|Specifies the maximum amount of disk space that a process can use for temporary files]]
+- **`maintenance_work_mem`** (64 MB) is for `VACUUM` and `CREATE INDEX`. It can be much larger, because few of these run at the same time. [[C|it's safe to set this value significantly larger than work_mem]] [[C|It defaults to 64 megabytes (64MB)]]
+- **Which session uses so much?** `pg_log_backend_memory_contexts(pid)` writes its memory contexts to the server log. [[F|can be used to log the memory contexts of a backend process]]
+# dev
+- **`palloc()`** takes memory from the current context. During execution, that is usually one that is emptied after every row. [[M|palloc() implicitly allocates space in that context]] [[M|it usually points to a context that gets reset after each tuple]]
+- **A tree.** All contexts hang below `TopMemoryContext`. Deleting one deletes all below it. That is also how an error cleans up: the transaction's context goes, and its leaks go with it. [[M|in current practice there is only one top context, TopMemoryContext]] [[M|Deleting a context deletes all its direct and indirect children as well]] [[M|by resetting all the active contexts of transaction or shorter lifespan, we can reclaim all transient memory]]
+- **Blocks that double.** A context asks `malloc()` for a block and cuts pieces from it. Each new block is twice as large as the last, up to a limit. [[A|Each time we have to allocate another block, we double the block size]]
+# scene
+rows: ["q", "s h", "tmp"]
+nodes:
+  q: {t: "Query with ORDER BY and a hash join", k: actor}
+  s: {t: "Sort, limit 4 MB", k: gauge, v: 0, max: 8, tone: mem, m: {4: "4 MB"}}
+  h: {t: "Hash, limit 8 MB", k: gauge, v: 0, max: 8, tone: mem, m: {8: "8 MB"}}
+  tmp: {t: "Temporary files", k: strip, cells: ".|.|."}
+steps:
+- {t: "The hash join builds its table. It may use work_mem times hash_mem_multiplier: 8 MB. [[C|The final limit is determined by multiplying work_mem by hash_mem_multiplier]]", on: "q h", fl: "q>h", set: {h: {v: 6}}}
+- {t: "At the same time the sort collects rows in its own memory. [[C|a complex query might perform several sort and hash operations at the same time]]", on: "q s", fl: "q>s", set: {s: {v: 4}}}
+- {t: "The sort reaches its limit. It writes a sorted part to a temporary file and starts again. [[C|before it starts to write data into temporary files]] [[T|If we do exceed workMem, we begin to emit tuples into sorted runs in temporary tapes.]]", on: "s tmp", fl: "s>tmp", set: {s: {v: 1, tone: dirty}, tmp: {cells: "part 1+|.|."}}}
+- {t: "This repeats. In the end the sorted parts are merged. [[T|dump out remaining tuples in memory into a final run, then merge the runs]]", on: "s tmp", fl: "tmp>s", set: {tmp: {cells: "part 1^|part 2^|part 3^"}}}
+- {t: "The query ends. Its memory is given back in one go, and the files are deleted. [[M|we can reclaim all transient memory]] [[M|will normally run in a context that is created by ExecutorStart and destroyed by ExecutorEnd]] [[D|A File opened with OpenTemporaryFile is automatically deleted when the File is closed, either explicitly or implicitly at end of transaction or process exit.]]", on: "q s h tmp", set: {s: {v: 0}, h: {v: 0}, tmp: {cells: ".|.|."}}}

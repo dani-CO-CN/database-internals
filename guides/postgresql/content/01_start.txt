@@ -1,0 +1,154 @@
+@ big-picture | The big picture | Start here
+sum: **PostgreSQL keeps tables in files, works on copies of them in memory, and writes every change to a log first.** An UPDATE never overwrites a row, it adds a new version. These four ideas explain almost everything else in this guide. [[W|changes to data files (where tables and indexes reside) must be written only after those changes have been logged]] [[M|an UPDATE or DELETE of a row does not immediately remove the old version of the row]]
+src: W=d:wal M=d:maintenance A=d:arch-dev V=d:mvcc S=d:storage C=d:config R=d:release-19 U=d:runtime P=d:parallel F=s:storage/buffer/bufmgr.c E=r:storage/buffer
+rel: life-of-a-write, life-of-a-read, shared-buffers, wal, mvcc, vacuum, first-settings
+par: shared_buffers, max_wal_size, autovacuum
+# plain
+Picture a workshop with a large archive in the cellar. [[S|stored together within the cluster's data directory]]
+- **The archive** is on disk: folders full of pages with 8 kB each. These are the tables and indexes. [[S|Every table and index is stored as an array of pages of a fixed size (usually 8 kB, although a different page size can be selected when compiling the server)]]
+- **The table in the middle** is the shared memory, {shared-buffers}. Pages that are needed lie there, and everybody works on them. [[C|Sets the amount of memory the database server uses for shared memory buffers]]
+- **The staff:** for each customer one person, for each connection one {processes|process}. Some more do the background work. [[A|it spawns a new backend process]]
+- **The notebook** at the door: whoever changes something writes it there first. This is the {wal|write-ahead log}. If the light goes out, everything can be repeated from it. [[W|WAL records describing the changes have been flushed to permanent storage]]
+- **The rule of the house:** nobody erases anything. A correction is written on a new line next to the old one. So a reader is never disturbed by a writer. [[V|reading never blocks writing and writing never blocks reading]]
+- **The cleaner:** {vacuum} removes the lines that nobody needs any more. [[M|To recover or reuse disk space occupied by updated or deleted rows]]
+# ops
+- **Three things deserve most of your attention:** enough memory ({shared-buffers}), checkpoints that do not come too often ({checkpoints}), and a vacuum that keeps up ({autovacuum}). The page {first-settings} lists where to start. [[W|It is therefore wise to set the checkpointing parameters high enough so that checkpoints don't happen too often]] [[M|The "autovacuum daemon" actually consists of multiple processes]]
+- **Common causes of trouble:** transactions that stay open ({mvcc}), too many connections ({connections}), a full disk under `pg_wal` ({wal-segments}). [[M|End long-running open transactions]] [[W|old WAL files will accumulate in pg_wal until the situation is resolved]] [[U|In other cases, the problem may be caused by allowing too many connections to the database server itself.]]
+# dev
+- **One query, one process.** Your connection has its own process for its whole life. It plans, reads and calculates. Only for large jobs does it get helpers ({parallel-query}). [[A|The backend process parses the query, creates an execution plan, executes the plan, and returns the retrieved rows to the client]] [[P|the process that is implementing the user's session will request a number of background worker processes]] [[C|Sets the minimum amount of table data that must be scanned in order for a parallel scan to be considered.]]
+- **Two layers of cache.** Under the shared memory of PostgreSQL lies the {page-cache|page cache} of Linux, and under that a {file-systems|file system}. A write is only safe after an {fsync}. [[C|PostgreSQL also relies on the operating system cache]] [[W|flushed to permanent storage]]
+- **This guide** follows PostgreSQL 19.0. Where another version differs, the text says so if it is known. [[R|Release 19]]
+# scene
+rows: ["c", "b", "m w", "d l"]
+nodes:
+  c: {t: "Your application", k: actor}
+  b: {t: "Server process", s: "one per connection", k: actor}
+  m: {t: "Shared memory, pages", c: mem, k: strip, cells: ".|p7+|."}
+  w: {t: "Log in memory", c: mem, k: strip, cells: "1+|2+|."}
+  d: {t: "Tables and indexes on disk", c: disk, k: strip, cells: "p6|p7|p8|p9"}
+  l: {t: "Log on disk", c: disk, k: strip, cells: "1+|2+|."}
+steps:
+- {t: "Your application talks to a process of its own. [[A|spawns a new backend process]]", on: "c b", fl: "c>b"}
+- {t: "Pages that are needed are fetched from disk into the shared memory. [[A|The executor makes use of the storage system while scanning relations]] [[F|find or create a buffer holding the requested page, and pin it so that no one can destroy it while this process is using it.]] [[E|reading in a page that was not in shared buffers already, which will require at least a kernel call and usually a wait for I/O]]", on: "b m d", fl: "d>m m>b", set: {m: {cells: ".|p7+|p8+"}}}
+- {t: "A change is made only in memory. In addition it is written to the log. [[W|XLogInsertRecord is used to place a new record into the WAL buffers in shared memory]]", on: "b m w", fl: "b>m b>w", set: {m: {cells: ".|p7+|p8*"}, w: {cells: "1+|2+|3*"}}}
+- {t: "At COMMIT the log goes to disk. That is enough. [[W|only the WAL file needs to be flushed to disk to guarantee that a transaction is committed]]", on: "w l", fl: "w>l", set: {w: {cells: "1+|2+|3+"}, l: {cells: "1+|2+|3+"}}}
+- {t: "The changed page follows later, at a checkpoint. [[W|At checkpoint time, all dirty data pages are flushed to disk]]", on: "m d", fl: "m>d", set: {m: {cells: ".|p7+|p8+"}, d: {cells: "p6|p7|p8+|p9"}}}
+
+@ life-of-a-write | The life of an UPDATE | Start here
+sum: **An UPDATE adds a new version of the row in memory, writes the change to the log and is done when the log is on disk.** The table file is usually changed later, often minutes later. [[W|only the WAL file needs to be flushed to disk to guarantee that a transaction is committed, rather than every data file changed by the transaction]] [[W|The default settings are 5 minutes and 1 GB, respectively.]] [[B|The disk write is delayed until buffer replacement or checkpoint.]]
+src: W=d:wal H=r:access/heap/README.HOT A=r:access/transam T=r:access/heap/README.tuplock M=d:maintenance P=d:arch-dev X=s:access/transam/xact.c E=s:utils/activity/wait_event_names.txt S=d:storage B=s:storage/buffer/bufmgr.c
+rel: life-of-a-read, mvcc, row-locks, hot-updates, wal, commit, checkpoints, vacuum
+par: synchronous_commit, checkpoint_timeout, full_page_writes
+# plain
+Follow one command through the whole server: [[P|The backend process parses the query, creates an execution plan, executes the plan]]
+```sql
+UPDATE accounts SET balance = 90 WHERE id = 42;
+```
+Each of the steps below has its own page in this guide. [[P|The backend process parses the query, creates an execution plan, executes the plan, and returns the retrieved rows to the client]]
+What is surprising at first: when the answer "UPDATE 1" and later "COMMIT" arrives, the table on disk is usually still the old one. And after the page has finally been written, the old row is normally still in the file, too, until it is cleaned up. [[W|we do not need to flush data pages to disk on every transaction commit]] [[M|an UPDATE or DELETE of a row does not immediately remove the old version of the row]] [[B|The disk write is delayed until buffer replacement or checkpoint.]]
+# ops
+- **What do you wait for?** Usually for two things: reading the page, if it is not in memory, and `fsync` at COMMIT. The wait events show it: `IO:DataFileRead`, `IO:WalSync`. See {monitoring}. [[E|Waiting for a read from a relation data file]] [[E|Waiting for a WAL file to reach durable storage]]
+- **Put many changes into one transaction.** Then you wait for the disk once, not a thousand times. [[W|the server waits for the transaction's WAL records to be flushed to permanent storage]]
+- **Every index costs.** Without a {hot-updates|HOT update} each index gets a new entry. [[H|Without HOT, every version of a row in an update chain has its own index entries, even if all indexed columns are the same]]
+# dev
+1. **Plan and find.** The planner chooses the index, the executor goes to the page. If it is not in {shared-buffers|memory}, it is read. [[P|creates an execution plan]]
+2. **Lock the row.** The process writes its transaction number into the row (`xmax`). If somebody else is changing it, wait. See {row-locks}. [[T|a tuple is marked as locked by setting the current transaction's XID as its XMAX]]
+3. **New version.** It goes to the same page if there is room, otherwise to another one. The old one gets a pointer to it. See {mvcc} and {hot-updates}. [[H|a new tuple placed on the same page]] [[S|current TID of this or newer row version]]
+4. **Log record.** Lock the page, change it, mark it dirty, write the record, note the LSN on the page. If it is the first change since the last checkpoint, the whole page goes into the log. See {wal} and {torn-pages}. [[A|update the page's LSN using the returned XLOG location]] [[A|The first WAL record affecting a given page after a checkpoint is made to contain a copy of the entire page]]
+5. **Indexes.** A new entry in each index, if it was not a HOT update. See {btree}. [[H|the new tuple is inserted into all indexes of the table]]
+6. **COMMIT.** The commit record is written, the log is flushed, the transaction is noted as committed and disappears from the list of running ones. See {commit}. [[X|Insert the commit XLOG record]] [[X|Now we may update the CLOG, if we wrote a COMMIT record above]] [[X|Let others know about no transaction in progress by me.]]
+7. **Later:** the page goes to disk ({checkpoints|checkpoint} or {writing-pages|background writer}). [[W|At checkpoint time, all dirty data pages are flushed to disk]]
+8. **Even later:** {vacuum} removes the old version. [[M|To recover or reuse disk space occupied by updated or deleted rows]]
+# scene
+rows: ["u", "m", "w", "l d"]
+nodes:
+  u: {t: "Session", s: "UPDATE balance = 90", k: actor}
+  m: {t: "Page in memory", c: mem, k: strip, cells: "id 42: 100+|.|."}
+  w: {t: "Log in memory", c: mem, k: strip, cells: ".|."}
+  l: {t: "Log on disk", c: disk, k: strip, cells: ".|."}
+  d: {t: "Table on disk", c: disk, k: strip, cells: "id 42: 100|.|."}
+steps:
+- {t: "The page is in memory. The row is found and locked. [[T|a tuple is marked as locked]]", on: "u m", fl: "u>m", set: {m: {cells: "id 42: 100^|.|."}}}
+- {t: "The new version goes next to the old one. Nothing is overwritten. [[H|a new tuple placed on the same page]]", on: "m", set: {m: {cells: "id 42: 100+|id 42: 90*|."}}}
+- {t: "The change is written to the log, for now in memory. [[W|place a new record into the WAL buffers in shared memory]]", on: "u w", fl: "u>w", set: {w: {cells: "change*|."}}}
+- {t: "COMMIT. The log is written to disk and confirmed. [[W|flushed to permanent storage before returning a success indication to the client]]", on: "u w l", fl: "w>l", set: {u: {s: "COMMIT"}, w: {cells: "change+|commit+"}, l: {cells: "change+|commit+"}}}
+- {t: "Minutes later a checkpoint writes the page. [[W|A checkpoint is begun every checkpoint_timeout seconds]]", on: "m d", fl: "m>d", set: {u: {s: "done long ago"}, m: {cells: "id 42: 100+|id 42: 90+|."}, d: {cells: "id 42: 100|id 42: 90+|."}}}
+- {t: "Once nobody can see the old version any more, it is removed. [[M|But eventually, an outdated or deleted row version is no longer of interest to any transaction]]", on: "m", set: {m: {cells: "~|id 42: 90+|."}}}
+
+@ life-of-a-read | The life of a SELECT | Start here
+sum: **A SELECT is planned, fetches pages through two caches, and checks for every row version whether it may see it.** It does not lock out anyone who writes. [[V|reading never blocks writing and writing never blocks reading]]
+src: P=d:arch-dev V=d:mvcc B=r:storage/buffer H=s:access/heap/heapam_visibility.c I=d:indices C=d:config O=d:storage S=d:perform X=d:ref/explain M=d:monitoring G=d:pgprewarm N=d:indexam W=d:wal D=d:ddl
+rel: life-of-a-write, query-lifecycle, planner, scans, shared-buffers, snapshots, page-cache, toast
+par: shared_buffers, effective_cache_size, track_io_timing
+# plain
+```sql
+SELECT balance FROM accounts WHERE id = 42;
+```
+You ask in the archive for the file of customer 42. The assistant thinks about the best way first: go through all shelves, or look in the card index? [[P|The task of the planner/optimizer is to create an optimal execution plan]] The card index says: shelf 7, place 2. The folder may already lie on the table. If not, it is fetched from the cellar. [[C|Sets the amount of memory the database server uses for shared memory buffers]]
+In the folder there are perhaps three versions of the sheet. The assistant looks at the date of your question and hands you the version that was valid then, even if somebody has written a new one in the meantime. [[V|each SQL statement sees a snapshot of data (a database version) as it was some time ago, regardless of the current state of the underlying data]]
+# ops
+- **How to see all of this:** `EXPLAIN (ANALYZE) SELECT …`. `shared hit` are pages from the memory of PostgreSQL, `read` came from Linux or from the disk. See {explain}. [[S|EXPLAIN has a BUFFERS option which provides additional detail about I/O operations performed during the planning and execution of the given query]] [[X|A hit means that a read was avoided because the block was found already in cache when needed.]] [[M|they do not differentiate between data which had to be fetched from disk and that which already resided in the kernel page cache.]]
+- **From memory or from disk?** PostgreSQL itself cannot tell whether Linux had the page. With `track_io_timing = on` you see it from the time. [[C|Enables timing of database I/O waits]] [[M|they do not differentiate between data which had to be fetched from disk and that which already resided in the kernel page cache.]]
+- **The second time it is often much quicker,** because the pages are in memory then. Never measure only the first run. [[C|PostgreSQL also relies on the operating system cache]] [[G|prewarming is typically most useful at startup, when caches are largely empty.]]
+# dev
+1. **Understand and plan.** See {query-lifecycle} and {planner}. [[P|the cheapest path is chosen]]
+2. **Take a {snapshots|snapshot}.** A note which transactions count for you. [[V|a SELECT query sees a snapshot of the database as of the instant the query begins to run]]
+3. **Go through the {btree|index}.** Only a few pages from the root to the leaf. There is the address: page 7, place 2. [[I|it might only have to walk a few levels deep into a search tree]] [[I|For instance, it might only have to walk a few levels deep into a search tree.]] [[N|A TID consists of a block number and an item number within that block]]
+4. **Fetch the page.** Look in the table of shared memory. If it is not there, find a free place, read 8 kB from Linux, check the {checksums|checksum}. [[B|To look up whether a buffer exists for a tag, it is sufficient to obtain share lock on the BufMappingLock]] [[B|reading in a page that was not in shared buffers already, which will require at least a kernel call and usually a wait for I/O]] [[W|When enabled, each data page includes a checksum that is updated when the page is written and verified each time the page is read.]]
+5. **Hold it, but only briefly.** A pin says "do not throw this page away", a shared lock says "do not change it now". The lock is given back after looking at the rows. [[B|before being allowed to do anything at all with it]] [[B|scans hold a pin on the current page until done processing all the tuples on the page]] [[B|one may drop the content lock, yet continue to access the tuple's data for as long as one holds the buffer pin.]] [[B|These locks are intended to be short-term: they should not be held for long.]]
+6. **Check visibility.** `xmin` and `xmax` of the row are compared with the snapshot. See {mvcc}. [[H|True iff heap tuple is valid for the given MVCC snapshot]] [[H|xmin is committed, but maybe not according to our snapshot]] [[D|The identity (transaction ID) of the inserting transaction for this row version.]] [[D|The identity (transaction ID) of the deleting transaction, or zero for an undeleted row version.]]
+7. **Fetch large values** from the {toast} table, if they are needed. [[O|will only be pulled out (if selected at all) at the time the result set is sent to the client]]
+8. **Send the row.** [[P|only needs to send each row returned by the query plan tree off to the client]]
+# scene
+rows: ["q", "i", "b", "o", "d"]
+nodes:
+  q: {t: "SELECT id = 42", s: "snapshot taken", k: actor}
+  i: {t: "Index", k: strip, cells: "41: p3|42: p7|43: p3"}
+  b: {t: "Shared memory", c: mem, k: strip, cells: "p1+|p3+|."}
+  o: {t: "Page cache of Linux", c: mem, k: strip, cells: "p1|p6|p7"}
+  d: {t: "Disk", c: disk, k: strip, cells: "p5|p6|p7|p8"}
+steps:
+- {t: "The index says: the row is on page 7. [[I|flip to the appropriate page(s)]] [[N|An index is effectively a mapping from some data key values to tuple identifiers, or TIDs, of row versions (tuples) in the index's parent table.]] [[N|A TID consists of a block number and an item number within that block]]", on: "q i", fl: "q>i", set: {i: {cells: "41: p3|42: p7^|43: p3"}}}
+- {t: "Page 7 is not in shared memory. [[B|To look up whether a buffer exists for a tag]]", on: "i b", fl: "i>b"}
+- {t: "PostgreSQL asks Linux. This time Linux still has the page, the disk is not needed. [[C|operating system cache]]", on: "o b", fl: "o>b", set: {o: {cells: "p1|p6|p7^"}, b: {cells: "p1+|p3+|p7+"}}}
+- {t: "On the page there are two versions of row 42. The snapshot decides which one counts. [[V|each SQL statement sees a snapshot of data (a database version) as it was some time ago]]", on: "b q", fl: "b>q", set: {q: {s: "sees the version valid for it"}}}
+
+@ first-settings | Where to start with the settings | Start here
+sum: **PostgreSQL has a great many settings. The ones on this page are a good place to start.** Some defaults are small for a dedicated server, for example 128 MB for `shared_buffers`. [[C|If you have a dedicated database server with 1GB or more of RAM, a reasonable starting value for shared_buffers is 25% of the memory in your system]] [[C|There are many configuration parameters that affect the behavior of the database system.]] [[C|The default is typically 128 megabytes (128MB), but might be less if your kernel settings will not support it]]
+src: C=d:config W=d:wal M=d:maintenance P=d:perform R=d:runtime G=d:pgstatstatements E=d:ref/set
+rel: shared-buffers, checkpoints, autovacuum, sorting-hashing, planner, connections, monitoring
+par: shared_buffers, work_mem, maintenance_work_mem, effective_cache_size, max_wal_size, max_connections, random_page_cost, log_min_duration_statement
+# plain
+A new bicycle is adjusted once: saddle, handlebar, brakes. After that you ride it. Nobody turns all the screws. For PostgreSQL the "saddle" is the memory, the "brakes" are checkpoints and vacuum. Everything else can wait until a measurement shows a reason. [[P|Query performance can be affected by many things]]
+# ops
+- **`shared_buffers`: a quarter of the memory** as a start. More than 40% rarely helps, because Linux keeps files in memory too. Needs a restart. [[C|a reasonable starting value for shared_buffers is 25% of the memory in your system]] [[C|it is unlikely that an allocation of more than 40% of RAM to shared_buffers will work better than a smaller amount]] [[C@shared_buffers|This parameter can only be set at server start.]]
+- **`effective_cache_size`: all memory that can hold pages, `shared_buffers` plus the page cache of Linux.** It reserves nothing, it only helps the {planner} to estimate. [[C|it is used only for estimation purposes]] [[C|you should consider both PostgreSQL's shared buffers and the portion of the kernel's disk cache that will be used for PostgreSQL data files]]
+- **`work_mem`: small in general, large for single reports.** It applies per sort, per hash table and per session. See {sorting-hashing}. [[C|Therefore, the total memory used could be many times the value of work_mem]]
+- **`maintenance_work_mem`: larger,** for example 1 GB, for building indexes and vacuum. [[C|Larger settings might improve performance for vacuuming and for restoring database dumps]] [[C|Specifies the maximum amount of memory to be used by maintenance operations, such as VACUUM, CREATE INDEX, and ALTER TABLE ADD FOREIGN KEY.]]
+- **`max_wal_size`: larger,** so that {checkpoints} come from the clock. [[W|if it appears often then the checkpoint control parameters should be increased]]
+- **`random_page_cost`: lower** if nearly all data is in memory. See {planner}. [[C|decreasing random_page_cost might be appropriate]]
+- **`max_connections`: do not raise it thoughtlessly.** Better use a pooler. See {connections}. [[C|Determines the maximum number of concurrent connections to the database server]] [[R|it may be better to reduce max_connections and instead make use of external connection-pooling software.]] [[C|Increasing its value leads to higher allocation of those resources, including shared memory.]]
+- **Autovacuum: never switch it off.** For very large tables let it start earlier. See {autovacuum}. [[C|Note that even when this parameter is disabled, the system will launch autovacuum processes if necessary to prevent transaction ID wraparound]] [[C|Specifies a fraction of the table size to add to autovacuum_vacuum_threshold when deciding whether to trigger a VACUUM.]] [[M|it is possible to override them (and many other autovacuum control parameters) on a per-table basis]]
+- **Look at the slow queries:** `log_min_duration_statement = '1s'` and the extension `pg_stat_statements`. [[C|if you set it to 250ms then all SQL statements that run 250ms or longer will be logged]] [[G|The pg_stat_statements module provides a means for tracking planning and execution statistics of all SQL statements executed by a server.]]
+- **Leave these alone:** `fsync` and `full_page_writes` stay on. [[C|this can result in unrecoverable data corruption in the event of a power failure or system crash]] [[C|Turning this parameter off speeds normal operation, but might lead to either unrecoverable data corruption, or silent data corruption, after a system failure.]]
+```sql
+SELECT name, setting, unit, source FROM pg_settings WHERE source <> 'default';
+```
+# dev
+- **Three kinds of change.** Some settings take effect at once in your session, some after a reload, some only after a restart. The list of all settings in this guide says which. [[C|This parameter can only be set at server start]] [[C|This parameter can only be set in the postgresql.conf file or on the server command line]] [[C|command allows modification of the current value of those parameters that can be set locally to a session; it has no effect on other sessions.]]
+- **`ALTER SYSTEM`** writes to `postgresql.auto.conf`. This file wins over `postgresql.conf`. [[C|Settings in postgresql.auto.conf override those in postgresql.conf]]
+- **From weak to strong:** file, database, role, session, transaction. [[C|The ALTER DATABASE command allows global settings to be overridden on a per-database basis]] [[C|The ALTER ROLE command allows both global and per-database settings to be overridden with user-specific values]] [[C|They override values obtained from the configuration files or server command line, and constitute defaults for the rest of the session.]] [[E|The effects of SET LOCAL last only till the end of the current transaction, whether committed or not.]]
+# scene
+rows: ["r", "a b", "c d", "n"]
+nodes:
+  r: {t: "Server with 32 GB of memory", k: actor}
+  a: {t: "shared_buffers", k: gauge, v: 0, max: 32, s: "0 GB"}
+  b: {t: "100 sessions", k: gauge, v: 0, max: 32, s: "0 GB"}
+  c: {t: "Maintenance", k: gauge, v: 0, max: 32, s: "0 GB"}
+  d: {t: "Left for Linux", k: gauge, v: 32, max: 32, s: "32 GB"}
+  n: {t: "Example", s: "the numbers only show the idea"}
+steps:
+- {t: "A quarter goes to shared_buffers. [[C|25% of the memory in your system]]", on: "r a d", set: {a: {v: 8, s: "8 GB"}, d: {v: 24, s: "24 GB"}}}
+- {t: "Suppose 100 sessions each need 30 MB, including one sort of 16 MB. [[C|several running sessions could be doing such operations concurrently]]", on: "b d", set: {b: {v: 3, s: "3 GB"}, d: {v: 21, s: "21 GB"}}}
+- {t: "Three autovacuum workers with 1 GB each. [[C|Specifies the maximum number of autovacuum processes (other than the autovacuum launcher) that may be running at any one time]]", on: "c d", set: {c: {v: 3, s: "3 GB"}, d: {v: 18, s: "18 GB"}}}
+- {t: "18 GB are left for the page cache. So effective_cache_size is about 8 + 18 = 26 GB. [[C|both PostgreSQL's shared buffers and the portion of the kernel's disk cache that will be used for PostgreSQL data files]]", on: "d a", set: {n: {t: "effective_cache_size", s: "26 GB"}}}

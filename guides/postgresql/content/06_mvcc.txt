@@ -1,0 +1,452 @@
+@ mvcc | Several versions of one row | Transactions and MVCC
+sum: **An UPDATE does not overwrite a row. It writes a new version and leaves the old one where it is.** So readers never wait for writers, and writers never wait for readers. [[M|reading never blocks writing and writing never blocks reading]] [[V|an UPDATE or DELETE of a row does not immediately remove the old version of the row]] [[G|Overwriting violates both MVCC and transactional safety, so the uses of this function in Postgres are extremely limited.]] [[S|updates require new versions of rows to be added to tables]]
+src: M=d:mvcc V=d:maintenance H=s:access/htup_details.h D=d:ddl S=d:storage P=s:utils/snapshot.h G=s:access/index/genam.c L=d:glossary C=d:config R=s:storage/ipc/procarray.c E=s:access/heap/heapam_visibility.c I=d:indices
+rel: snapshots, row-format, vacuum, hot-updates, isolation, commit-log
+par: default_transaction_isolation, idle_in_transaction_session_timeout
+# plain
+Think of a file with versions. Somebody writes version 2 of a letter, but version 1 stays in the folder. Whoever started reading before still reads version 1. Whoever comes later gets version 2. This idea is called **MVCC**, multiversion concurrency control. [[M|data consistency is maintained by using a multiversion model (Multiversion Concurrency Control, MVCC)]] [[M|each SQL statement sees a snapshot of data (a database version) as it was some time ago]]
+Each row version carries two numbers: [[D|every table has several system columns that are implicitly defined by the system]]
+- `xmin`: the transaction that created it, [[D|The identity (transaction ID) of the inserting transaction for this row version]]
+- `xmax`: the transaction that deleted or replaced it, or 0. [[D|The identity (transaction ID) of the deleting transaction, or zero for an undeleted row version]]
+From these two numbers, its own {snapshots|snapshot} and the {commit-log|list of committed transactions}, each query works out which version it may see. [[P|all XID < xmin are visible to me]] [[P|A tuple is visible iff the tuple is valid for the given MVCC snapshot.]] [[P|all transactions committed as of the time of the given snapshot]]
+The price: old versions pile up. Somebody has to clean up, and that is the job of {vacuum}. [[V|the space it occupies must then be reclaimed for reuse by new rows, to avoid unbounded growth of disk space requirements]]
+# ops
+- **An UPDATE leaves an old version behind, like a DELETE, and writes a new one, like an INSERT.** Often it needs new index entries too. A table with many updates grows if vacuum does not keep up. This is called bloat. [[V|an UPDATE or DELETE of a row does not immediately remove the old version of the row]] [[V|avoid unbounded growth of disk space requirements]] [[S|This can also require new index entries for each updated row, and removal of old versions of rows and their index entries can be expensive.]] [[L|Space in data pages which does not contain current row versions, such as unused (free) space or outdated row versions.]]
+- **Close your transactions.** One forgotten open transaction can keep vacuum from removing newer dead rows, in all tables of the database, because it might still need them. `idle_in_transaction_session_timeout` ends such sessions. [[V|the row version must not be deleted while it is still potentially visible to other transactions]] [[M|may be used to automatically disconnect lingering sessions]] [[C|an open transaction prevents vacuuming away recently-dead tuples that may be visible only to this transaction]] [[R|since only backends in my own database could ever see the tuples in them]]
+- **Undo is quick.** After a ROLLBACK nothing has to be put back in place. The transaction counts as aborted, and its new versions are never visible to others. They only take up space until they are cleaned up. [[P|all transactions committed as of the time of the given snapshot]] [[E|If the inserting transaction aborted, then the tuple was never visible to any other transaction, so we can delete it immediately.]]
+- **Look at the numbers** with `SELECT xmin, xmax, ctid, * FROM orders`. [[D|every table has several system columns that are implicitly defined by the system]]
+# dev
+- **The chain of versions.** The old version points to the new one with `t_ctid`. The newest points to itself. [[H|its t_ctid is changed to point to the replacement version of the tuple]] [[H|One can follow the chain of t_ctid links to find the newest version of the row]]
+- **xmax has a second use.** It also marks a row that is only locked. See {row-locks}. [[H|if XMAX is valid, the tuple is either locked or deleted]]
+- **Within one transaction,** `cmin` and `cmax` count the commands, so that a command does not see its own changes. They share one field. [[H|Cmin, Cmax and Xvac share a field]] [[P|in my xact, CID < curcid are visible]]
+- **Indexes do not know what is visible.** An index entry only points to a place, and several versions of a row can have their own entries. Whether the row there is visible is decided in the table. That is why the {visibility-map} exists. [[M|each SQL statement sees a snapshot of data]] [[S|known to be visible to all]] [[I|Visibility information is not stored in index entries, only in heap entries]]
+# scene
+rows: ["r w", "v1 v2", "vac"]
+nodes:
+  r: {t: "Reader", s: "started before the update", k: actor}
+  w: {t: "Writer, transaction 105", k: actor}
+  v1: {t: "price = 10", s: "xmin 90, xmax 0", c: disk}
+  v2: {t: "price = 12", s: "", c: ghost}
+  vac: {t: "Vacuum", k: actor}
+steps:
+- {t: "One version of the row exists. Transaction 90 created it. [[D|The identity (transaction ID) of the inserting transaction for this row version]]", on: "v1"}
+- {t: "Transaction 105 updates the price. It writes a second version and puts its number into xmax of the first. [[V|an UPDATE or DELETE of a row does not immediately remove the old version of the row]] [[D|The identity (transaction ID) of the deleting transaction]]", on: "w v1 v2", fl: "w>v2", set: {v1: {s: "xmin 90, xmax 105"}, v2: {s: "xmin 105, xmax 0", c: dirty}}}
+- {t: "The reader began earlier. It still sees the price 10 and waits for nobody. [[M|reading never blocks writing and writing never blocks reading]]", on: "r v1", fl: "v1>r", set: {r: {s: "reads 10"}}}
+- {t: "Transaction 105 commits. New queries see 12. [[M|sees only data committed before the query began]]", on: "w v2", fl: "v2>r", set: {w: {s: "committed"}, r: {s: "new query, reads 12"}, v2: {c: disk}}}
+- {t: "When nobody can need the old version any more, vacuum gives its space free. [[V|an outdated or deleted row version is no longer of interest to any transaction]]", on: "vac v1", fl: "vac>v1", set: {v1: {t: "free space", s: "", c: ghost}}}
+
+@ snapshots | Snapshots: what a query can see | Transactions and MVCC
+sum: **A snapshot is a short list: which transactions were finished at this moment, and which were still running.** With it, a query decides for each row version whether it may see it. [[P|this contains the all xact IDs that are in progress]] [[M|a SELECT query sees a snapshot of the database as of the instant the query begins to run]]
+src: P=s:utils/snapshot.h M=d:mvcc A=s:storage/ipc/procarray.c F=d:func/func-info T=d:maintenance
+rel: mvcc, isolation, commit-log, vacuum, subtransactions, connections
+par: default_transaction_isolation, idle_in_transaction_session_timeout, max_connections
+# plain
+Picture a class photo. It shows who was in the room at that moment. Whoever comes later is not on it. A snapshot is such a photo of all transactions. It has three parts: [[F|stores information about transaction ID visibility at a particular moment in time]]
+- `xmin`: everything below this number is finished, [[F|All transaction IDs less than xmin are either committed and visible, or rolled back and dead]]
+- `xmax`: nothing from this number on was finished, so all of it is invisible, [[P|all XID >= xmax are invisible to me]] [[F|All transaction IDs greater than or equal to xmax had not yet completed as of the time of the snapshot, and thus are invisible.]]
+- a list of the transactions in between that are still running. [[P|this contains the all xact IDs that are in progress]]
+Example: `10:20:10,14,15` means that 10, 14 and 15 were running, and nothing from 20 on had finished. Number 12 was finished, so its rows are visible if it was committed. [[F|For example 10:20:10,14,15 means xmin=10, xmax=20, xip_list=10, 14, 15]] [[F|and thus is either visible or dead according to its commit status]] [[F|One past the highest completed transaction ID.]]
+# ops
+- **When is the photo taken?** In the normal level Read Committed, for each statement anew. In Repeatable Read, once per transaction. See {isolation}. [[M|Read Committed mode starts each command with a new snapshot]] [[M|sees a snapshot as of the start of the first non-transaction-control statement in the transaction]]
+- **An old snapshot holds up {vacuum}.** Row versions that it could still see must stay, in all tables of the database. Look for old `backend_xmin` values in `pg_stat_activity`. [[T|the row version must not be deleted while it is still potentially visible to other transactions]] [[T|You can find these by checking pg_stat_activity for rows where age(backend_xid) or age(backend_xmin) is large.]] [[A|since only backends in my own database could ever see the tuples in them]]
+- **See your own:** `SELECT pg_current_snapshot()`. [[F|pg_current_snapshot () pg_snapshot]]
+# dev
+- **How it is made.** `GetSnapshotData` goes through the array of running transactions in shared memory. The more connections, the longer that takes. If no transaction has finished since the last time, the old snapshot is used again. [[A|All running top-level XIDs are included in the snapshot, except for lazy VACUUM processes]] [[P|Allows to avoid re-computing static snapshots when no transactions completed since the last GetSnapshotData()]] [[A|for (int pgxactoff = 0; pgxactoff < numProcs; pgxactoff++)]]
+- **Lock.** Whoever takes a snapshot and whoever ends a transaction must not do so at the same instant. `ProcArrayLock` takes care of that. [[A|We must lock ProcArrayLock while clearing our advertised XID, so that we do not exit the set of "running" transactions while someone else is taking a snapshot]]
+- **The horizon.** The oldest number that some snapshot may still need decides what vacuum may remove. It is not worked out exactly for each snapshot, because that would be slow. [[A|we don't calculate a precise cutoff XID while building a snapshot]]
+- **Subtransactions** are included too, but only as long as they fit. See {subtransactions}. [[A|since PGPROC has only a limited cache area for subxact XIDs, full information may not be available]]
+# scene
+rows: ["tx", "snap", "r1 r2 r3"]
+nodes:
+  tx: {t: "Transactions 11 to 15", k: strip, cells: "11+|12*|13+|14*|15+"}
+  snap: {t: "Snapshot", s: "", c: ghost}
+  r1: {t: "Row from 11"}
+  r2: {t: "Row from 12"}
+  r3: {t: "Row from 16"}
+steps:
+- {t: "Numbers 11, 13 and 15 have committed. Numbers 12 and 14 are still running. [[P|all xact IDs that are in progress]] [[F|One past the highest completed transaction ID.]]", on: "tx"}
+- {t: "A query begins and takes a snapshot: xmin is 12, xmax is 16, running are 12 and 14. [[A|xmax is always latestCompletedXid + 1]] [[A|If the XID is >= xmax, we can skip it; such transactions will be treated as running anyway]]", on: "tx snap", fl: "tx>snap", set: {snap: {s: "12:16:12,14", c: mem}}}
+- {t: "The row from 11 is below xmin and committed. It is visible. [[F|All transaction IDs less than xmin are either committed and visible, or rolled back and dead]]", on: "snap r1", fl: "snap>r1", set: {r1: {s: "visible", c: disk}}}
+- {t: "The row from 12 is on the list. It is not visible, even if 12 commits a moment later. [[A|the set of transactions seen as \"running\" by the current xact will not change after it takes the snapshot]]", on: "snap r2", fl: "snap>r2", set: {tx: {cells: "11+|12+|13+|14*|15+"}, r2: {s: "not visible", c: ghost}}}
+- {t: "The row from 16 lies in the future of this snapshot. [[P|all XID >= xmax are invisible to me]]", on: "snap r3", fl: "snap>r3", set: {r3: {s: "not visible", c: ghost}}}
+
+@ transaction-ids | Transaction numbers run in a circle | Transactions and MVCC
+sum: **Each writing transaction gets a number of 32 bits, and after 4 billion the numbers start again.** Old rows must be marked as "frozen" before that, or they would seem to come from the future. [[X|The internal transaction ID type xid is 32 bits wide and wraps around every 4 billion transactions]] [[T|If the row version still exists after more than two billion transactions, it will suddenly appear to be in the future]]
+src: X=d:xact T=d:maintenance V=s:access/transam/varsup.c C=d:config D=d:ddl
+rel: freezing, mvcc, autovacuum, vacuum, multixacts, commit-log
+par: autovacuum_freeze_max_age, vacuum_freeze_min_age, vacuum_failsafe_age, max_prepared_transactions
+# plain
+Think of a clock face. Is 11 before 2 or after it? On a clock you say: whatever lies less than half a round behind me is the past. PostgreSQL does the same with its numbers. For each number, two billion are older and two billion are newer. [[T|the normal XID space is circular with no endpoint]] [[T|for every normal XID, there are two billion XIDs that are "older" and two billion that are "newer"]]
+A row that is written once and never touched stays the same, but the clock goes on. After two billion further transactions the row would jump from the past into the future and become invisible. This is called **wraparound**. [[T|transactions that were in the past appear to be in the future - which means their output become invisible]]
+The way out: vacuum marks old rows as **frozen**. A frozen row counts as past for everybody, for ever. See {freezing}. [[T|they will appear to be "in the past" to all normal transactions regardless of wraparound issues]]
+# ops
+- **Watch the age.** `SELECT datname, age(datfrozenxid) FROM pg_database`. If the value climbs far above `autovacuum_freeze_max_age` (200 million), something is holding vacuum up. [[T|autovacuum is invoked on any table that might contain unfrozen rows with XIDs older than the age specified by the configuration parameter autovacuum_freeze_max_age]] [[C|the default is a relatively low 200 million transactions]]
+- **What happens near the end.** At 100 million transactions before the limit, warnings appear. At 3 million, the server refuses new transaction numbers. Reading still works. [[T|when the database's oldest XIDs reach one hundred million transactions from the wraparound point]] [[T|the system will refuse to assign new XIDs once there are fewer than three million transactions left until wraparound]] [[T|Any transactions already in progress can continue, but only read-only transactions can be started]]
+- **The way back.** End old prepared transactions and transactions that have been open for a long time, drop old {replication-slots|replication slots}, then run a plain `VACUUM` in that database. Not `VACUUM FULL`. [[T|Resolve old prepared transactions]] [[T|Drop any old replication slots]] [[T|Do not use VACUUM FULL in this scenario]] [[T|End long-running open transactions.]] [[T|Execute VACUUM in the target database.]]
+- **A restart in single-user mode** is not needed, and it is riskier. [[T|it disables transaction ID wraparound safeguards]] [[T|it is not necessary or desirable to stop the postmaster or enter single user-mode in order to restore normal operation]]
+# dev
+- **Only writers get a number.** A transaction that only reads has just a virtual number, made of its process and a counter. [[X|This assignment happens when a transaction first writes to the database]] [[X|Read-only transactions will have virtualxids but NULL transactionids]] [[X|is comprised of a backend's process number (or procNumber) and a sequentially-assigned number local to each backend, known as localXID]]
+- **One counter for the whole server,** not one per database. [[X|assigned sequentially to transactions from a global counter used by all databases within the PostgreSQL cluster]]
+- **64 bits exist too.** The type `xid8` adds a count of the rounds (epoch) and never wraps. The row header has room for 32 bits only. [[X|There is also a 64-bit type xid8 which includes this epoch and therefore does not wrap around during the life of an installation]] [[D|Transaction identifiers are also 32-bit quantities.]]
+- **The limits** are worked out in `SetTransactionIdLimit`. [[V|Determine the last safe XID to allocate using the currently oldest datfrozenxid]]
+# scene
+rows: ["ck", "row", "vac"]
+nodes:
+  ck: {t: "Distance from the row to today", k: gauge, v: 5, tone: mem, m: {50: "half a round: 2 billion"}}
+  row: {t: "Row written by transaction 100", s: "visible", c: disk}
+  vac: {t: "Vacuum", k: actor}
+steps:
+- {t: "Transaction 100 writes a row. For everyone after it, the row lies in the past. [[T|the row version will appear to be \"in the past\" for the next two billion transactions]]", on: "row ck"}
+- {t: "A billion transactions later nothing has changed: the row is still in the past. [[T|two billion XIDs that are \"older\"]]", on: "ck", set: {ck: {v: 25}}}
+- {t: "Without vacuum, the limit of two billion comes close. PostgreSQL warns and in the end refuses new numbers. [[T|the system will refuse to assign new XIDs]]", on: "ck", set: {ck: {v: 49, tone: dirty}}}
+- {t: "Vacuum marks the row as frozen. From now on its age does not matter. [[T|such row versions will be valid until deleted, no matter how long that is]]", on: "vac row ck", fl: "vac>row", set: {row: {s: "frozen, visible for all", c: idle}, ck: {v: 5, tone: mem}}}
+
+@ commit-log | Who has committed? Two bits per transaction | Transactions and MVCC
+sum: **A commit does not touch the rows. It sets a note of two bits in a small table called `pg_xact`.** The first reader who asks then writes the answer onto the row itself, as a hint. [[T|The commit status uses two bits per transaction]] [[H|we see that the inserting or deleting transaction has now committed or aborted]] [[L|#define TRANSACTION_STATUS_COMMITTED 0x01]]
+src: T=d:maintenance H=s:access/heap/heapam_visibility.c C=s:access/transam/clog.c B=r:storage/buffer D=d:storage X=d:xact G=d:config R=r:access/transam L=s:access/clog.h
+rel: mvcc, commit, snapshots, checksums, torn-pages, transaction-ids
+par: transaction_buffers, wal_log_hints, synchronous_commit
+# plain
+Suppose a transaction has changed a million rows. If the commit had to mark each row, it would take ages. Instead there is a list on the wall: number 4711: done. Whoever finds a row from 4711 looks at the list. [[X|When a top-level transaction with a (non-virtual) xid commits, it is marked as committed in the pg_xact directory]]
+Walking to the list each time is slow too. So the first visitor writes a small note on the row: "is committed, no need to look". These notes are called **hint bits**. [[B|they cache the results of transaction status lookups in pg_xact]]
+This explains a surprise: the first `SELECT` after a big load can write to the disk. It leaves notes, and so it makes pages dirty. [[H|If the hint bits are changed, MarkBufferDirtyHint is called on the passed-in buffer]]
+# ops
+- **After a big load,** run `VACUUM`. It sets hint bits and the {visibility-map} once, so that queries do not have to. [[H|all the HeapTupleSatisfies routines will update the tuple's "hint" status bits]] [[T|Vacuum maintains a visibility map for each table to keep track of which pages contain only tuples that are known to be visible]]
+- **Hint bits and the log.** With {checksums}, the first hint on a page after a checkpoint puts a copy of the whole page into the log. [[G|If data checksums are enabled, hint bit updates are always WAL-logged]] [[G@wal_log_hints|writes the entire content of each disk page to WAL during the first modification of that page after a checkpoint]]
+- **Never delete files in `pg_xact`.** Without them, nobody knows which rows are valid. Vacuum removes old ones by itself. [[D|Subdirectory containing transaction commit status data]] [[G|Vacuum also allows removal of old files from the pg_xact subdirectory]]
+- **Its size** is small: half a gigabyte for two billion transactions. [[T|pg_xact can be expected to grow to about half a gigabyte]]
+# dev
+- **Four states:** running, committed, aborted, and sub-committed for {subtransactions}. [[C|set sub-committed all subxids that are not on the same page as the main xid]] [[L|#define TRANSACTION_STATUS_IN_PROGRESS 0x00]] [[L|#define TRANSACTION_STATUS_COMMITTED 0x01]] [[L|#define TRANSACTION_STATUS_ABORTED 0x02]] [[L|#define TRANSACTION_STATUS_SUB_COMMITTED 0x03]]
+- **Order matters.** The status is written into `pg_xact` before the transaction disappears from the list of running ones. So a reader checks the list first and `pg_xact` after. [[H|xact.c is careful to record commit/abort in pg_xact before it unsets MyProc->xid in the PGPROC array]] [[H|do not check pg_xact until after deciding that the xact is no longer in progress]]
+- **Hints may get lost.** They are only a copy, so nothing bad happens. But a hint "committed" must not reach the disk before the commit record does. [[B|no great harm is done if they get reset to zero by conflicting updates]] [[R|We must not set a transaction-committed hint bit on a relation page and have that record make it to disk prior to the WAL record of the commit]]
+- **Many commits at once.** If several processes want to write to the same page of the list, one of them does it for all. [[C|a single leader process will perform transaction status updates for multiple backends]]
+- **A crash needs no clean-up.** A transaction that was running then has no mark, is not running, and so counts as aborted. [[H|We determine that transactions aborted/crashed through process of elimination instead]]
+# scene
+rows: ["t q", "clog", "pg"]
+nodes:
+  t: {t: "Transaction 7", s: "changes 3 rows", k: actor}
+  q: {t: "Later query", k: actor}
+  clog: {t: "pg_xact, transactions 5 to 8", k: strip, cells: "5 yes|6 yes|7 ?|8 ?"}
+  pg: {t: "Table page, rows from 7", k: strip, cells: "a|b|c"}
+steps:
+- {t: "Transaction 7 has written three rows. Its state is still open. [[X|it is marked as committed in the pg_xact directory]]", on: "t pg clog"}
+- {t: "It commits. Only its note in pg_xact changes. The rows are not touched. [[T|The commit status uses two bits per transaction]] [[X|When a top-level transaction with a (non-virtual) xid commits, it is marked as committed in the pg_xact directory.]]", on: "t clog", fl: "t>clog", set: {clog: {cells: "5 yes|6 yes|7 yes*|8 ?"}, t: {s: "committed"}}}
+- {t: "A query finds row a. It has no hint, so the query looks into pg_xact. [[B|the results of transaction status lookups in pg_xact]]", on: "q pg clog", fl: "pg>q clog>q", set: {pg: {cells: "a^|b|c"}}}
+- {t: "It writes a hint on the rows. The page is dirty now, although the query only read. [[H|If the hint bits are changed, MarkBufferDirtyHint is called on the passed-in buffer]]", on: "q pg", fl: "q>pg", set: {pg: {cells: "a ok*|b ok*|c ok*"}}}
+- {t: "The next query sees the hint and does not need pg_xact. [[B|they cache the results of transaction status lookups in pg_xact]]", on: "q pg", fl: "pg>q", set: {pg: {cells: "a ok|b ok|c ok"}}}
+
+@ isolation | Isolation levels | Transactions and MVCC
+sum: **The level decides how old the view of a transaction may be.** The default, Read Committed, takes a new view for each statement. Repeatable Read keeps one view and can end with an error that you have to handle. [[M|Read Committed is the default isolation level in PostgreSQL]] [[M|successive SELECT commands within a single transaction see the same data]] [[M|Applications using this level must be prepared to retry transactions due to serialization failures]]
+src: M=d:mvcc
+rel: snapshots, serializable, mvcc, row-locks, deadlocks
+par: default_transaction_isolation, default_transaction_read_only
+# plain
+Two people work with the same account at the same time. What does each of them see of the other? SQL has names for four levels. PostgreSQL really has three, because Read Uncommitted behaves like Read Committed. [[M|you can request any of the four standard transaction isolation levels, but internally only three distinct isolation levels are implemented]] [[M|PostgreSQL's Read Uncommitted mode behaves like Read Committed]]
+- **Read Committed:** each statement sees what was committed when it began. Two equal queries in one transaction can give different answers. [[M|two successive SELECT commands can see different data, even though they are within a single transaction]]
+- **Repeatable Read:** the whole transaction sees one fixed state. [[M|only sees data committed before the transaction began]]
+- **Serializable:** as Repeatable Read, plus a guarantee that the result is as if one had worked after the other. See {serializable}. [[M|as if transactions had been executed one after another, serially, rather than concurrently]]
+You never see changes that are not committed, at any level. [[M|it never sees either uncommitted data]]
+# ops
+- **Read Committed is enough** for simple changes to known rows. `UPDATE accounts SET balance = balance - 100` is safe: if somebody else was quicker, PostgreSQL waits and then calculates with the new value. [[M|this mode is fast and simple to use]] [[M|it will attempt to apply its operation to the updated version of the row]]
+- **The trap:** read a value into your program, calculate, write it back. In between somebody else can have changed it. Use `SELECT … FOR UPDATE` or a higher level. [[M|to ensure the current validity of a row and protect it against concurrent updates one must use SELECT FOR UPDATE]]
+- **Repeatable Read for reports.** All queries of the report see the same state, and read-only transactions never fail for this reason. [[M|each transaction sees a completely stable view of the database]] [[M|read-only transactions will never have serialization conflicts]]
+- **Retry on error 40001.** From Repeatable Read on, your program must be able to repeat the whole transaction. [[M|it should abort the current transaction and retry the whole transaction from the beginning]] [[M|which always return with an SQLSTATE value of '40001']]
+- **Sequences ignore all this.** Numbers from a sequence are not given back after a rollback, so gaps are normal. [[M|are immediately visible to all other transactions and are not rolled back if the transaction that made the changes aborts]]
+# dev
+- **What happens when two update one row** in Read Committed: the second waits. If the first commits, the `WHERE` condition is checked again on the new version. [[M|the would-be updater will wait for the first updating transaction to commit or roll back]] [[M|The search condition of the command (the WHERE clause) is re-evaluated to see if the updated version of the row still matches the search condition]]
+- **A strange result is possible.** The statement then sees the new version of this row, but the old state of all others. The manual has an example in which a DELETE finds nothing, although a matching row exists before and after. [[M|it is possible for an updating command to see an inconsistent snapshot]] [[M|The DELETE will have no effect even though there is a website.hits = 10 row before and after the UPDATE]]
+- **In Repeatable Read** the same situation ends with an error. [[M|could not serialize access due to concurrent update]]
+- **No phantoms.** Repeatable Read is stricter here than the standard demands. Its technical name is snapshot isolation. [[M|PostgreSQL's Repeatable Read implementation does not allow phantom reads]] [[M|is implemented using a technique known in academic database literature and in some other database products as Snapshot Isolation]]
+# scene
+rows: ["a b", "row", "rc rr"]
+nodes:
+  a: {t: "Session A", s: "UPDATE stock = 9", k: actor}
+  b: {t: "Session B", s: "BEGIN, reads stock", k: actor}
+  row: {t: "stock = 10", c: disk}
+  rc: {t: "B in Read Committed", s: "sees 10"}
+  rr: {t: "B in Repeatable Read", s: "sees 10"}
+steps:
+- {t: "Session B starts a transaction and reads the stock: 10, at both levels. [[M|sees only data committed before the query began]]", on: "b row rc rr", fl: "row>rc row>rr"}
+- {t: "Session A sets the stock to 9 and commits. [[M|if other transactions commit changes after the first SELECT starts and before the second SELECT starts]]", on: "a row", fl: "a>row", set: {row: {t: "stock = 9"}}}
+- {t: "B reads again in the same transaction. In Read Committed it now sees 9. [[M|Read Committed mode starts each command with a new snapshot]]", on: "row rc", fl: "row>rc", set: {rc: {s: "sees 9"}}}
+- {t: "In Repeatable Read it still sees 10. [[M|successive SELECT commands within a single transaction see the same data]]", on: "rr", set: {rr: {s: "still sees 10"}}}
+- {t: "Now B wants to change the row. In Read Committed that works with the new value. In Repeatable Read it ends with an error. [[M|could not serialize access due to concurrent update]]", on: "rc rr", set: {rc: {s: "updates 9 to 8", c: mem}, rr: {s: "error, try again", c: dirty}}}
+
+@ serializable | Serializable: as if one after the other | Transactions and MVCC
+sum: **Serializable lets transactions run side by side and watches for patterns that would not be possible one after the other.** If it finds one, it ends a transaction with an error. Nobody has to wait more than before. [[M|This monitoring does not introduce any blocking beyond that present in repeatable read]] [[M|detection of the conditions which could cause a serialization anomaly will trigger a serialization failure]]
+src: M=d:mvcc S=r:storage/lmgr/README-SSI
+rel: isolation, snapshots, heavyweight-locks, index-types
+par: max_pred_locks_per_transaction, max_pred_locks_per_relation, max_pred_locks_per_page, default_transaction_isolation, default_transaction_deferrable
+# plain
+Two doctors are on duty. The rule: at least one must stay. Both look at the same moment: "two are there, so I can go". Both sign off. Now nobody is there. Each transaction was right on its own, but together they broke the rule. [[S|well known anomalies which can allow data corruption or inconsistent views of the data during concurrent transactions]]
+In Repeatable Read this can happen, because each of them changed a different row. In Serializable, PostgreSQL notices that each has read what the other has changed. One of the two gets an error and tries again. On the second try it sees that only one is left. [[M|one transaction to commit and will roll the other back with this message]] [[M|could not serialize access due to read/write dependencies among transactions]]
+The advantage: if a transaction is right when it runs alone, it is right in every mix. You do not have to think about each combination. [[M|you can have confidence that it will do the right thing in any mix of Serializable transactions]]
+# ops
+- **All or nothing.** The guarantee holds only among transactions that are Serializable too. Best set it as the default. [[S|If you want to enforce business rules through SSI, all transactions should be run at the SERIALIZABLE transaction isolation level]]
+- **Repeat on 40001.** Have one common place in your program that repeats failed transactions. [[M|have a generalized way of handling serialization failures]]
+- **Mark readers as `READ ONLY`,** keep transactions short, and do not let them hang open. [[M|Declare transactions as READ ONLY when possible]] [[M|Don't put more into a single transaction than needed for integrity purposes]] [[M|Don't leave connections dangling "idle in transaction" longer than necessary]]
+- **False alarms are possible.** They get more if whole tables are watched instead of single rows, for example with sequential scans. More memory for these notes helps. [[M|A sequential scan will always necessitate a relation-level predicate lock]] [[M|You can avoid this by increasing max_pred_locks_per_transaction]] [[M|This can result in an increased rate of serialization failures.]]
+- **Not on replicas.** The guarantee does not reach read queries on a {hot-standby|standby}. [[M|does not yet extend to hot standby mode]]
+# dev
+- **Name and origin.** The method is called Serializable Snapshot Isolation (SSI) and comes from work by Cahill and others in 2008. [[S|are implemented using Serializable Snapshot Isolation (SSI), based on the work of Cahill et al]] [[S|Cahill, Uwe Röhm, and Alan D. Fekete. 2008.]]
+- **What it looks for.** Two dependencies in a row, in which a transaction reads something that another one, running at the same time, changes. Such a pair is part of each anomaly. [[S|a cycle that contains a "dangerous structure" of two adjacent rw-conflict edges]]
+- **It is not exact.** Not every such pair is a real problem. That keeps the cost low and causes the false alarms. [[S|not every dangerous structure is embedded in an actual cycle]] [[S|the number of false positives is low in practice]]
+- **SIREAD locks** note what was read. They block nobody. They can cover a row, a page or a table, and they often live longer than the transaction. [[M|these locks do not cause any blocking and therefore can not play any part in causing a deadlock]] [[M|SIRead locks often need to be kept past transaction commit, until overlapping read write transactions complete]] [[M|multiple finer-grained locks (e.g., tuple locks) may be combined into fewer coarser-grained locks]]
+- **Who is stopped?** The choice is made so that an immediate retry does not fail for the same reason. [[S|an immediate retry of the transaction will not fail due to conflicts with exactly the same transactions]]
+# scene
+rows: ["a b", "ra rb", "chk"]
+nodes:
+  a: {t: "Transaction A", s: "wants to sign off Ada", k: actor}
+  b: {t: "Transaction B", s: "wants to sign off Ben", k: actor}
+  ra: {t: "Ada: on duty", c: disk}
+  rb: {t: "Ben: on duty", c: disk}
+  chk: {t: "Watcher (SSI)", s: "no conflict"}
+steps:
+- {t: "Both transactions count who is on duty: two. [[M|sees a snapshot as of the start of the first non-transaction-control statement in the transaction]]", on: "a b ra rb", fl: "ra>a rb>a ra>b rb>b", set: {a: {s: "counted 2"}, b: {s: "counted 2"}}}
+- {t: "A signs off Ada. B has read this row, so the watcher notes a dependency. [[S|when one transaction attempts to read data which is not visible to it because the transaction which wrote it (or will later write it) is concurrent]]", on: "a ra chk", fl: "a>ra", set: {ra: {t: "Ada: off", c: dirty}, chk: {s: "B read what A changed"}}}
+- {t: "B signs off Ben. A has read that row: the second dependency. Now there is a circle. [[S|Anomalies occur when a cycle is created in the graph of dependencies]]", on: "b rb chk", fl: "b>rb", set: {rb: {t: "Ben: off", c: dirty}, chk: {s: "circle: A and B", c: dirty}}}
+- {t: "A commits. B gets an error, and its change is gone. [[M|could not serialize access due to read/write dependencies among transactions]]", on: "a b rb", set: {a: {s: "committed", c: disk}, b: {s: "error 40001", c: dirty}, ra: {c: disk}, rb: {t: "Ben: on duty", c: disk}}}
+- {t: "B tries again, counts one, and must stay. The rule holds. [[M|they should retry the transaction until it succeeds]]", on: "b rb", set: {b: {s: "counted 1, stays", c: disk}, chk: {s: "no conflict", c: mem}}}
+
+@ row-locks | Row locks live in the row | Transactions and MVCC
+sum: **PostgreSQL stores a row lock in the row itself, not in memory.** So one transaction can lock any number of rows, but locking a row makes its page dirty. [[M|PostgreSQL doesn't remember any information about modified rows in memory, so there is no limit on the number of rows locked at one time]] [[M|SELECT FOR UPDATE modifies selected rows to mark them locked, and so will result in disk writes]]
+src: M=d:mvcc T=r:access/heap/README.tuplock S=d:ref/select V=d:system-views C=d:config H=s:access/heap/heapam_visibility.c
+rel: multixacts, heavyweight-locks, deadlocks, mvcc, row-format
+par: lock_timeout, log_lock_waits, deadlock_timeout
+# plain
+In many libraries there is a list at the desk: who has which book. If someone borrows a million books, the list gets very long. PostgreSQL does it differently: it puts a slip of paper into the book. The slip says "locked by transaction 4711". [[T|it's not possible to keep the locks objects in shared memory]] [[T|a tuple is marked as locked by setting the current transaction's XID as its XMAX]]
+Whoever wants to change the row finds the slip and waits until 4711 is finished. Readers do not care about the slip. [[M|Row-level locks do not affect data querying; they block only writers and lockers to the same row]]
+There are four strengths, from strong to weak: [[T|We provide four levels of tuple locking strength]]
+- `FOR UPDATE`: nobody may change, delete or lock the row. [[T|obtains an exclusive lock which prevents any kind of modification of the tuple]]
+- `FOR NO KEY UPDATE`: what a normal UPDATE takes. [[T|This is the lock that is implicitly taken by UPDATE operations which leave all key fields unchanged]]
+- `FOR SHARE`: several may hold it, and nobody may change the row. [[T|SELECT FOR SHARE obtains a shared lock which prevents any kind of tuple modification]]
+- `FOR KEY SHARE`: only the key must stay. Foreign keys use it. [[T|This lock level is just strong enough to implement RI checks]]
+# ops
+- **A queue table** works well with `FOR UPDATE SKIP LOCKED`: each worker takes a row that nobody else has. [[S|can be used to avoid lock contention with multiple consumers accessing a queue-like table]]
+- **Do not want to wait?** Use `NOWAIT` or set `lock_timeout` in the session. [[S|the statement reports an error, rather than waiting, if a selected row cannot be locked immediately]] [[C|Setting lock_timeout in postgresql.conf is not recommended because it would affect all sessions]]
+- **Who blocks me?** `pg_locks` normally does not show row locks. It shows that you wait for the transaction number of the holder. `pg_blocking_pids()` gives the process. [[V|it will usually appear in the view as waiting for the permanent transaction ID of the current holder of that row lock]] [[V|It is better to use the pg_blocking_pids() function]] [[V|information about row-level locks is stored on disk, not in memory, and therefore row-level locks normally do not appear in this view]]
+- **Changing a key costs more.** An UPDATE of a column that a foreign key can point to takes the strongest lock. [[M|the set of columns considered for the UPDATE case are those that have a unique index on them that can be used in a foreign key]]
+# dev
+- **Two levels.** The slip in the row says who holds the lock. If several wait, a real lock in memory decides who is next, so that nobody waits for ever. [[T|To work around this limitation, we use a two-level mechanism]] [[T|When there are multiple waiters, arbitration of who is to get the lock next is provided by LockTuple()]]
+- **How the wait works.** The waiter asks for a lock on the transaction number of the holder. Each transaction holds that lock until it ends. [[T|the basic delay is provided by XactLockTableWait or MultiXactIdWait on the contents of the tuple's XMAX]] [[V|it does so by attempting to acquire share lock on the other transaction's ID]]
+- **No clean-up at the end.** After a commit, the old slip stays in the row. Everybody can see that its transaction is over. [[T|HEAP_XMAX_LOCK_ONLY This bit is set when the XMAX is a locker only]] [[H|If the locker is gone, then there is nothing of interest left in this Xmax]]
+- **More than one holder?** Then a {multixacts|MultiXact} takes the place of the number. [[T|When multiple transactions concurrently lock a tuple, a MultiXact is used]]
+# scene
+rows: ["a b c", "row", "lk"]
+nodes:
+  a: {t: "Transaction 50", s: "FOR UPDATE", k: actor}
+  b: {t: "Transaction 51", s: "UPDATE", k: actor}
+  c: {t: "Reader", s: "SELECT", k: actor}
+  row: {t: "Row 1", s: "xmax: 0", c: disk}
+  lk: {t: "Lock table in memory", s: "empty"}
+steps:
+- {t: "Transaction 50 locks the row. It writes its number into the row. [[T|by setting the current transaction's XID as its XMAX]]", on: "a row", fl: "a>row", set: {row: {s: "xmax: 50, only locked", c: dirty}}}
+- {t: "A plain reader is not held up. [[M|Row-level locks do not affect data querying]]", on: "c row", fl: "row>c", set: {c: {s: "reads the row"}}}
+- {t: "Transaction 51 wants to change the row, finds number 50 and waits for that transaction. [[V|waiting for the permanent transaction ID of the current holder of that row lock]]", on: "b row lk", fl: "b>row b>lk", set: {b: {s: "waits for 50"}, lk: {s: "51 waits for 50"}}}
+- {t: "Transaction 50 commits. Number 51 wakes up and changes the row. [[M|Row-level locks are released at transaction end]]", on: "a b row lk", fl: "b>row", set: {a: {s: "committed"}, b: {s: "UPDATE done"}, row: {s: "xmax: 51, replaced"}, lk: {s: "empty"}}}
+
+@ multixacts | When several lock one row | Transactions and MVCC
+sum: **A row has room for one transaction number only. If several transactions lock it, PostgreSQL writes the number of a group instead.** Such a group is called a MultiXact. [[T|there is only limited space in a tuple header to store lock information]] [[R|Whenever we need to store more than one lock, we replace the first locker's Xid with a new MultiXactId]]
+src: T=d:maintenance R=r:access/heap/README.tuplock C=d:config X=s:access/transam/multixact.c
+rel: row-locks, transaction-ids, freezing, autovacuum, data-directory
+par: autovacuum_multixact_freeze_max_age, vacuum_multixact_freeze_min_age, vacuum_multixact_failsafe_age, multixact_member_buffers, multixact_offset_buffers
+# plain
+A sign on a door has room for one name. If three people use the room, you write "group 12" on the door and keep a list elsewhere: group 12 is Ann, Ben and Cem. [[R|it comprises an array of Xids plus some flags bits for each one]]
+This often happens with foreign keys. If many orders for one customer are entered at the same time, each transaction locks the row of the customer a little, so that nobody deletes it meanwhile. [[R|it ensures that tuples do not go away from under a check]] [[T|running UPDATE statements with foreign key checks, concurrent SELECT FOR SHARE operations, or frequent use of savepoints causing lock contention]]
+The numbers of the groups run in a circle too, like the {transaction-ids}, and have to be cleaned up by vacuum. [[T|Like transaction IDs, multixact IDs are implemented as a 32-bit counter]]
+# ops
+- **Know the second circle.** Look at `mxid_age(relminmxid)` beside `age(relfrozenxid)`. Vacuum is forced at 400 million by default. [[C|which is why the default is a relatively low 400 million multixacts]] [[T|For each table, pg_class.relminmxid stores the oldest possible multixact ID still appearing in any tuple of that table]]
+- **The lists can get big.** From about 2 billion entries, or 10 GB, vacuum works more often. `pg_get_multixact_stats()` shows the state. [[T|if the number of multixact member entries created exceeds approximately 2 billion entries (occupying roughly 10GB in the pg_multixact/members directory), aggressive vacuum scans will occur more often]] [[T|provides a way to monitor multixact allocation and usage patterns in real time]]
+- **Many waits on MultiXact buffers?** Then raise `multixact_member_buffers` and `multixact_offset_buffers`. [[C|Specifies the amount of shared memory to use to cache the contents of pg_multixact/members]]
+# dev
+- **A group never changes.** If somebody joins, a new group is made with the members that still matter plus the new one. Transactions that only held a lock and have ended are left out. [[X|we do NOT actually modify the membership of a pre-existing MultiXactId; instead we create a new one]] [[X|Determine which of the members of the MultiXactId are still of interest.]]
+- **Each member has a strength,** and one of them may even be the one that updates the row. [[R|a MultiXact may contain an update or delete Xid]] [[R|store the locking strength of each member transaction]]
+- **That is why groups must survive a crash.** A later reader has to find out whether the update in the group was committed. [[R|they must persist across crashes and restarts: a future reader of the tuple needs to figure out whether the update committed or aborted]]
+- **Two directories:** `offsets` says where a list starts, `members` holds the lists. [[C|pg_multixact/members and pg_multixact/offsets subdirectories]] [[X|We use two SLRU areas, one for storing the offsets at which the data starts for each MultiXactId in the other one.]]
+# scene
+rows: ["a b c", "row", "mx"]
+nodes:
+  a: {t: "Order 1", s: "transaction 60", k: actor}
+  b: {t: "Order 2", s: "transaction 61", k: actor}
+  c: {t: "Order 3", s: "transaction 62", k: actor}
+  row: {t: "Customer 9", s: "xmax: 0", c: disk}
+  mx: {t: "pg_multixact", k: strip, cells: ".|."}
+steps:
+- {t: "The first order locks the customer. One number fits into the row. [[R|When there is a single locker in a tuple, we can just store the locking info in the tuple itself]]", on: "a row", fl: "a>row", set: {row: {s: "xmax: 60", c: dirty}}}
+- {t: "The second one arrives at the same time. Now a group is needed. [[R|Whenever we need to store more than one lock, we replace the first locker's Xid with a new MultiXactId]]", on: "b row mx", fl: "b>row b>mx", set: {row: {s: "xmax: group 1"}, mx: {cells: "1: 60 61*|."}}}
+- {t: "The third makes a new group with all three. The old one is not changed. [[X|we do NOT actually modify the membership of a pre-existing MultiXactId; instead we create a new one]]", on: "c row mx", fl: "c>row c>mx", set: {row: {s: "xmax: group 2"}, mx: {cells: "1: 60 61|2: 60 61 62*"}}}
+- {t: "Later, vacuum removes the numbers of old groups, and the lists can be deleted. [[T|on-disk storage for older multixacts can be removed]]", on: "row mx", set: {row: {s: "xmax: 0", c: disk}, mx: {cells: ".|."}}}
+
+@ heavyweight-locks | Locks on tables | Transactions and MVCC
+sum: **Every statement locks the tables that it uses, but most of these locks get along with each other.** Trouble starts with commands such as `ALTER TABLE`, which want the table for themselves. [[M|most PostgreSQL commands automatically acquire locks of appropriate modes]] [[M|This mode guarantees that the holder is the only transaction accessing the table in any way]]
+src: M=d:mvcc L=r:storage/lmgr C=d:config V=d:system-views P=s:storage/lmgr/proc.c I=d:ref/create_index O=s:storage/lockdefs.h
+rel: deadlocks, row-locks, lwlocks, index-builds, rewriting, partitioning
+par: lock_timeout, max_locks_per_transaction, deadlock_timeout, log_lock_waits
+# plain
+There are eight kinds of table locks. You only need to remember three: [[M|The only real difference between one lock mode and another is the set of lock modes with which each conflicts]] [[O|#define MaxLockMode 8 /* highest standard lock mode */]]
+- `SELECT` takes the weakest. Only one other kind disturbs it. [[M|Conflicts with the ACCESS EXCLUSIVE lock mode only]]
+- `INSERT`, `UPDATE` and `DELETE` get along with each other and with `SELECT`. [[M|The commands UPDATE, DELETE, INSERT, and MERGE acquire this lock mode on the target table]] [[M|Conflicts with the SHARE, SHARE ROW EXCLUSIVE, EXCLUSIVE, and ACCESS EXCLUSIVE lock modes.]]
+- `ACCESS EXCLUSIVE` gets along with nothing. `DROP TABLE`, `TRUNCATE`, `VACUUM FULL` and many forms of `ALTER TABLE` take it. [[M|Conflicts with locks of all modes]] [[M|Acquired by the DROP TABLE, TRUNCATE, REINDEX, CLUSTER, VACUUM FULL]] [[M|Many forms of ALTER INDEX and ALTER TABLE also acquire a lock at this level]]
+**The dangerous queue.** A long report reads a table. You start a quick `ALTER TABLE`, which has to wait for the report. Now everybody who only wants to read has to wait behind you. A change of a millisecond can stop a whole shop. [[L|its request does not conflict with the requests of prior un-wakable waiters]] [[M|Only an ACCESS EXCLUSIVE lock blocks a SELECT]]
+# ops
+- **Set `lock_timeout` before each change of a table,** for example 2 seconds, and try again later if it fails. [[C|Abort any statement that waits longer than the specified amount of time while attempting to acquire a lock on a table, index, row, or other database object]]
+- **Use the gentle forms.** `CREATE INDEX CONCURRENTLY` lets writers go on. See {index-builds}. [[I|without taking any locks that prevent concurrent inserts, updates, or deletes on the table]]
+- **Locks are held until the end of the transaction.** So do not put an `ALTER TABLE` in front of slow work in one transaction. [[M|Once acquired, a lock is normally held until the end of the transaction]]
+- **See who waits.** `log_lock_waits` is on by default and writes a line after one second (the value of `deadlock_timeout`). `pg_blocking_pids()` names the one in front. [[C|Controls whether a log message is produced when a session waits longer than deadlock_timeout to acquire a lock]] [[V|It is better to use the pg_blocking_pids() function]] [[C|The default is one second (1s), which is probably about the smallest value you would want in practice.]] [[C@log_lock_waits|The default is on.]]
+- **"Out of shared memory" with many partitions.** The lock table has room for `max_locks_per_transaction` objects per process on average. Raise it if a statement touches thousands of partitions. [[C|The shared lock table has space for max_locks_per_transaction objects (e.g., tables) per server process or prepared transaction]]
+```sql
+SET lock_timeout = '2s';
+ALTER TABLE orders ADD COLUMN note text;
+```
+# dev
+- **Two tables in memory.** One entry for each locked object (LOCK), one for each pair of object and process (PROCLOCK). [[L|A LOCK object exists for each lockable object that currently has locks held or requested on it]] [[L|A PROCLOCK struct exists for each backend that is holding or requesting lock(s) on each LOCK object]]
+- **The fast path.** Weak locks almost never collide. A process notes a limited number of them in its own small area and does not touch the shared table. [[L|designed to reduce the overhead of taking and releasing certain types of locks which are taken and released very frequently but rarely conflict]] [[L|each backend is permitted to record a limited number of locks on unshared relations in an array within its PGPROC structure]]
+- **When a strong lock comes,** it first moves the matching fast-path notes of all others into the shared table. [[L|any which are found must be transferred to the primary lock table before attempting to acquire the lock]]
+- **Advisory locks** use the same machine for numbers that your program chooses. [[M|locks that have application-defined meanings]] [[M|it is up to the application to use them correctly]] [[M|Both advisory locks and regular locks are stored in a shared memory pool]] [[V|Advisory locks can be acquired on keys consisting of either a single bigint value or two integer values.]]
+- **Row mode, table lock.** Names such as ROW EXCLUSIVE are history. They are all locks on tables. [[M|all of these lock modes are table-level locks, even if the name contains the word "row"]]
+# scene
+rows: ["r a s", "tb", "q"]
+nodes:
+  r: {t: "Long report", s: "SELECT, 10 minutes", k: actor}
+  a: {t: "ALTER TABLE", s: "", k: actor}
+  s: {t: "Shop queries", s: "SELECT, 1 ms each", k: actor}
+  tb: {t: "Table orders", s: "free", c: disk}
+  q: {t: "Queue for the lock", k: strip, cells: ".|.|.|."}
+steps:
+- {t: "The report reads the table. The queries of the shop read too. Their locks get along. [[M|an ACCESS SHARE lock can be held by multiple transactions]]", on: "r s tb", fl: "r>tb s>tb", set: {tb: {s: "read by many"}}}
+- {t: "ALTER TABLE wants the table for itself. It must wait for the report. [[M|Conflicts with locks of all modes]]", on: "a tb q", fl: "a>q", set: {a: {s: "waits", c: dirty}, q: {cells: "ALTER*|.|.|."}}}
+- {t: "New queries of the shop would get along with the report, but not with the waiting ALTER. They queue up behind it. [[P|Normally I should go at the end of the queue]]", on: "s q", fl: "s>q", set: {s: {s: "all wait", c: dirty}, q: {cells: "ALTER*|shop|shop|shop"}}}
+- {t: "With lock_timeout, ALTER gives up after 2 seconds, and the queue is gone. Try again when the report is done. [[C|Abort any statement that waits longer than the specified amount of time while attempting to acquire a lock]]", on: "a q s", fl: "s>tb", set: {a: {s: "gave up", c: idle}, s: {s: "running", c: mem}, q: {cells: ".|.|.|."}}}
+
+@ deadlocks | Deadlocks | Transactions and MVCC
+sum: **If two transactions wait for each other, neither can go on. PostgreSQL notices this after one second by default and ends one of them.** [[M|two (or more) transactions each hold locks that the other wants]] [[M|automatically detects deadlock situations and resolves them by aborting one of the transactions involved]] [[C|The default is one second (1s), which is probably about the smallest value you would want in practice.]]
+src: M=d:mvcc L=r:storage/lmgr C=d:config D=s:storage/lmgr/deadlock.c
+rel: heavyweight-locks, row-locks, isolation, lwlocks
+par: deadlock_timeout, log_lock_waits, lock_timeout
+# plain
+Two cars meet on a narrow bridge from both sides. Neither can move until the other backs up. In a database it looks like this: A has changed row 1 and wants row 2. B has changed row 2 and wants row 1. [[M|transaction one is blocked on transaction two, and transaction two is blocked on transaction one: a deadlock condition]]
+PostgreSQL does not look for this all the time, because it is rare and the search costs work. Whoever waits sets an alarm of one second. Only when it rings does the search begin. [[L|if a process cannot acquire the lock it wants immediately, it goes to sleep without any deadlock check]] [[L|with a delay of DeadlockTimeout milliseconds (typically set to one second)]]
+# ops
+- **Always lock in the same order,** for example by ascending number, and take the strongest lock that you need first. This is the best protection. [[M|acquire locks on multiple objects in a consistent order]] [[M|One should also ensure that the first lock acquired on an object in a transaction is the most restrictive mode that will be needed]]
+- **Be ready to repeat.** The transaction that was ended gets an error and can simply run again. [[M|deadlocks can be handled on-the-fly by retrying transactions that abort due to deadlocks]]
+- **Read the log.** It names the processes and statements involved. Fix the order in your program instead of the setting. [[M|The best defense against deadlocks is generally to avoid them]] [[D|Process %d waits for %s on %s; blocked by process %d.]] [[D|and add info about query strings]]
+- **Do not set `deadlock_timeout` below 1 second.** A smaller value reports deadlocks sooner, but the search runs more often for nothing. On a heavily loaded server a higher value can be better. [[C|Increasing this value reduces the amount of time wasted in needless deadlock checks]] [[C|On a heavily loaded server you might want to raise it.]]
+- **Do not rely on who is ended.** [[M|Exactly which transaction will be aborted is difficult to predict and should not be relied upon]]
+# dev
+- **A graph of who waits for whom.** Processes are points, waits are arrows. A circle in it is a deadlock. [[L|viewing the various processes as nodes in a directed graph (the waits-for graph or WFG)]] [[L|There is a deadlock condition if and only if the WFG contains a cycle]]
+- **Usually the finder ends itself.** The process that runs the search gives up its own request. [[L|usually by aborting the detecting process' transaction]]
+- **Sometimes a new order is enough.** Some circles exist only because of the order in the queue. Then the search sorts the queue anew, and nobody has to stop. [[L|the deadlock detection code will re-order the wait queue when necessary]]
+- **All parts at once.** The search locks all parts of the lock table. That is one more reason to do it rarely. [[L|we just make it lock all the partitions in partition-number order]]
+# scene
+rows: ["a b", "r1 r2", "tm"]
+nodes:
+  a: {t: "Transaction A", s: "", k: actor}
+  b: {t: "Transaction B", s: "", k: actor}
+  r1: {t: "Row 1", s: "free"}
+  r2: {t: "Row 2", s: "free"}
+  tm: {t: "Time of waiting", k: gauge, v: 0, tone: mem, m: {100: "1 second"}}
+steps:
+- {t: "A changes row 1, B changes row 2. Each has a lock now. [[M|This acquires a row-level lock on the row]]", on: "a b r1 r2", fl: "a>r1 b>r2", set: {r1: {s: "locked by A", c: dirty}, r2: {s: "locked by B", c: dirty}}}
+- {t: "B wants row 1 and must wait for A. This is normal. [[M|Transaction two is now waiting on transaction one to complete before it continues execution]]", on: "b r1", fl: "b>r1", set: {b: {s: "waits for A"}, tm: {v: 30}}}
+- {t: "A wants row 2 and must wait for B. Now both wait, and nobody can help. [[M|a deadlock condition]]", on: "a r2", fl: "a>r2", set: {a: {s: "waits for B"}, tm: {v: 70}}}
+- {t: "After one second, a waiting process looks for a circle and finds it. It ends its own transaction. [[L|If the delay expires before the process is granted the lock it wants, it runs the deadlock detection/breaking code]] [[L|usually by aborting the detecting process' transaction]] [[L|with a delay of DeadlockTimeout milliseconds (typically set to one second)]]", on: "b tm r2", set: {b: {s: "error: deadlock detected", c: dirty}, tm: {v: 100, tone: dirty}, r2: {s: "free", c: idle}}}
+- {t: "A gets row 2 and goes on. B can start again. [[M|allowing the other(s) to complete]]", on: "a r2", fl: "a>r2", set: {a: {s: "goes on", c: disk}, r2: {s: "locked by A", c: dirty}, tm: {v: 0, tone: mem}}}
+
+@ lwlocks | Light locks and spinlocks | Transactions and MVCC
+sum: **Beside the locks on tables there are very short locks that protect the shared memory itself.** You see them only when many processes want the same thing at once. [[W|intended primarily to provide mutual exclusion of access to shared-memory data structures]] [[L|Postgres uses four types of interprocess locks]]
+src: L=r:storage/lmgr W=s:storage/lmgr/lwlock.c B=r:storage/buffer S=d:monitoring E=s:utils/activity/wait_event_names.txt D=d:wal R=d:runtime
+rel: heavyweight-locks, shared-memory, buffer-replacement, monitoring, wal
+par: max_connections, shared_buffers, commit_delay
+# plain
+A lock on a table is like a booking: it holds for a whole meeting. A light lock is like taking the only pen on the desk for a second. [[L|These locks are typically used to interlock access to datastructures in shared memory]]
+There are four kinds: [[L|Postgres uses four types of interprocess locks]]
+- **Spinlocks** last a few dozen instructions. Whoever has to wait just keeps asking. [[L|These are intended for *very* short-term locks]] [[L|Waiting processes busy-loop until they can get the lock]] [[L|If a lock is to be held more than a few dozen instructions]]
+- **Light locks (LWLocks)** protect a part of the shared memory. Whoever waits goes to sleep. [[L|it blocks on a SysV semaphore so as to not consume CPU time]]
+- **Normal locks** are those on tables. See {heavyweight-locks}. [[L|Regular locks (a/k/a heavyweight locks)]]
+- **SIREAD locks** belong to {serializable}. [[L|SIReadLock predicate locks]]
+# ops
+- **Where to see them.** `pg_stat_activity` shows `wait_event_type = LWLock` and a name. One sighting means nothing. Many processes with the same name mean a bottleneck. [[S|The server process is waiting for a lightweight lock]]
+- **`WALWrite`:** many commits wait until the log is on disk. Look at the disk of the log and at {commit}. **`WALInsert`:** many processes put a lot of changes into the log at the same time. [[E|Waiting for WAL buffers to be written to disk]] [[E|Waiting to insert WAL data into a memory buffer]] [[D|Normally, WAL buffers should be written and flushed by an XLogFlush request, which is made, for the most part, at transaction commit time]] [[D|XLogInsertRecord is used on every database low level modification (for example, row insertion)]]
+- **`ProcArray`:** very many connections or snapshots. A connection pooler helps. [[E|typically, to get a snapshot or report a session's transaction ID]] [[R|In many cases, it may be better to reduce max_connections and instead make use of external connection-pooling software.]]
+- **`BufferMapping`:** many pages come and go. Look for a query that reads too much. [[E|Waiting to associate a data block with a buffer in the buffer pool]] [[B|The only common operation that needs exclusive lock is reading in a page that was not in shared buffers already]]
+# dev
+- **Shared or exclusive.** A light lock can be held by many readers or by one writer. [[L|LWLocks support both exclusive and shared lock modes]]
+- **One number in memory.** Taking a free lock is a single atomic step of the processor. Only waiting needs a queue. [[W|For lock acquisition we use an atomic compare-and-exchange on the lockcount variable]]
+- **Try, queue, try again.** Between the first try and going to sleep the lock may have become free. So the code tries once more after it has joined the queue. [[W|Unfortunately by the time we have finished queuing, the former locker very well might have already finished its work]] [[W|Try to grab the lock again, if we succeed, remove ourselves from the queue]]
+- **No search for deadlocks here.** The code itself must take these locks in a fixed order. After an error they are released automatically. [[L|There is no provision for deadlock detection, but the LWLock manager will automatically release held LWLocks during elog() recovery]] [[L|any backend needing to lock more than one partition at once must lock them in partition-number order]]
+- **Split into parts.** Big structures such as the buffer table have many locks instead of one. See {shared-buffers}. [[B|the BufMappingLock has been split into NUM_BUFFER_PARTITIONS separate locks]]
+# scene
+rows: ["p1 p2 p3", "lk", "mem"]
+nodes:
+  p1: {t: "Reader 1", k: actor}
+  p2: {t: "Reader 2", k: actor}
+  p3: {t: "Writer", k: actor}
+  lk: {t: "Light lock", s: "0 holders"}
+  mem: {t: "Part of shared memory", c: mem}
+steps:
+- {t: "Two readers take the lock in shared mode. A counter goes to 2. [[W|for shared locks we count the number of holders]]", on: "p1 p2 lk mem", fl: "p1>lk p2>lk", set: {lk: {s: "2 readers"}, p1: {s: "reads"}, p2: {s: "reads"}}}
+- {t: "A writer needs it alone. It tries, joins the queue, tries once more and goes to sleep. [[W|Sleep till wake-up]]", on: "p3 lk", fl: "p3>lk", set: {p3: {s: "sleeps, wait event LWLock", c: dirty}, lk: {s: "2 readers, 1 waits"}}}
+- {t: "The readers are done after a few microseconds. The last one wakes the writer. [[W|If the new value is zero (we get that atomically), we know we can/have to release waiters]]", on: "p1 p2 lk p3", fl: "lk>p3", set: {p1: {s: ""}, p2: {s: ""}, lk: {s: "0 holders"}}}
+- {t: "The writer has it alone. [[W|For exclusive lock we swap in a sentinel value (LW_VAL_EXCLUSIVE)]]", on: "p3 lk mem", fl: "p3>lk", set: {p3: {s: "writes", c: mem}, lk: {s: "1 writer"}, mem: {c: dirty}}}
+
+@ subtransactions | Savepoints and subtransactions | Transactions and MVCC
+sum: **A savepoint starts a small transaction inside the big one, so that a mistake does not cost everything.** A few are cheap. More than 64 in one transaction that wrote something and were not rolled back can slow down other sessions too. [[X|Subtransactions are started inside transactions, allowing large transactions to be broken into smaller units]] [[X|Up to 64 open subxids are cached in shared memory for each backend; after that point, the storage I/O overhead increases significantly]] [[P|Each backend advertises up to PGPROC_MAX_CACHED_SUBXIDS TransactionIds for non-aborted subtransactions of its current top transaction.]] [[X|Read-only subtransactions are not assigned subxids, but once they attempt to write, they will be assigned one.]]
+src: X=d:xact R=r:access/transam P=s:storage/proc.h A=s:storage/ipc/procarray.c L=d:plpgsql C=s:access/transam/clog.c M=d:monitoring E=s:utils/activity/wait_event_names.txt S=d:ref/psql-ref U=s:access/transam/subtrans.c
+rel: snapshots, commit-log, transaction-ids, lwlocks
+par: subtransaction_buffers
+# plain
+If you climb a wall, you put in a hook now and then. If you fall, you fall only to the last hook. A **savepoint** is such a hook. After an error you go back to it, and the work before it stays. [[X|Subtransactions can commit or abort without affecting their parent transactions]]
+Many programs use them without knowing it. In PL/pgSQL, each block with `EXCEPTION` is a subtransaction. `psql` can set a savepoint before each statement (`ON_ERROR_ROLLBACK`). [[X|such as PL/pgSQL's EXCEPTION clause]] [[S|The error rollback mode works by issuing an implicit SAVEPOINT for you, just before each command that is in a transaction block]]
+# ops
+- **Beware of `EXCEPTION` in a loop.** Each round that writes something uses a new transaction number. [[X|once they attempt to write, they will be assigned one]] [[L|A block containing an EXCEPTION clause is significantly more expensive to enter and exit than a block without one]]
+- **The limit of 64.** Each process shows the numbers of its subtransactions to the others, also of those that ended well, until the whole transaction is over. But there is room for 64 only. If there are more, others may have to look them up in `pg_subtrans`. That can slow down queries that have nothing to do with it. [[X|due to additional lookups of subxid entries in pg_subtrans]] [[P|Else we have to look at pg_subtrans]] [[P|Each backend advertises up to PGPROC_MAX_CACHED_SUBXIDS TransactionIds for non-aborted subtransactions of its current top transaction.]]
+- **How to notice.** `pg_stat_get_backend_subxact()` shows count and overflow. The wait event `SubtransSLRU` is another sign. [[M|pg_stat_get_backend_subxact]] [[E|Waiting to access the sub-transaction SLRU cache]] [[M|The fields returned are subxact_count, which is the number of subtransactions in the backend's subtransaction cache]] [[M|subxact_overflowed, which indicates whether the backend's subtransaction cache is overflowed or not]]
+# dev
+- **Numbers only when needed.** A subtransaction gets its own number when it writes. Its parents get one first, so parents always have the lower number. [[X|We ensure that a parent xid is always lower than any of its child subxids]] [[X|Read-only subtransactions are not assigned subxids, but once they attempt to write, they will be assigned one.]] [[X|This also causes all of a subxid's parents, up to and including the top-level transaction, to be assigned non-virtual transaction ids.]]
+- **`pg_subtrans`** holds only the direct parent for each number. To find the top, one walks up step by step. [[X|The immediate parent xid of each subxid is recorded in the pg_subtrans directory]] [[U|The tree can easily be walked from child to parent, but not in the opposite direction.]]
+- **Commit in one step.** At the end, all numbers must become valid together. If they are on different pages of `pg_xact`, the others are first marked as sub-committed. [[C|set sub-committed all subxids that are not on the same page as the main xid]] [[C|atomically set committed the main xid and the subxids on the same page]]
+- **ROLLBACK TO** ends all levels up to the savepoint and opens a new one with the same name. [[R|we abort all the subtransactions up through the one identified by the savepoint name, and then re-create that subtransaction level with the same name]]
+- **The snapshot is marked** as incomplete if somebody has too many. Then each check may need extra work. [[A|we have to mark the snapshot's subxid data as overflowed, and extra work *may* need to be done to determine what's running]]
+# scene
+rows: ["t", "own", "sub", "o"]
+nodes:
+  t: {t: "Transaction 100", s: "BEGIN", k: actor}
+  own: {t: "Visible to all: my subtransactions, room for 64", k: gauge, v: 0, tone: mem, m: {100: "64"}}
+  sub: {t: "pg_subtrans", s: "number and parent", c: idle}
+  o: {t: "Other sessions", s: "need no lookup", k: actor}
+steps:
+- {t: "A savepoint is set, and the first write after it gets number 101. [[X|once they attempt to write, they will be assigned one]]", on: "t own", set: {t: {s: "SAVEPOINT, INSERT"}, own: {v: 5}}}
+- {t: "Others see in shared memory that 101 is still running. [[P|Each backend advertises up to PGPROC_MAX_CACHED_SUBXIDS TransactionIds for non-aborted subtransactions]]", on: "own o", fl: "own>o"}
+- {t: "A loop with EXCEPTION creates more and more of them. The room is full. [[P|the transaction has generated at least one subtransaction that didn't fit in the cache]]", on: "t own", set: {t: {s: "100 rounds in a loop"}, own: {v: 100, tone: dirty}}}
+- {t: "Now others may have to look into pg_subtrans to find out what belongs to what. That can slow down many of them. [[X|the storage I/O overhead increases significantly due to additional lookups of subxid entries in pg_subtrans]] [[A|we have to mark the snapshot's subxid data as overflowed, and extra work *may* need to be done to determine what's running]]", on: "sub o", fl: "sub>o", set: {sub: {c: dirty}, o: {s: "look up each number", c: dirty}}}
+
+@ two-phase-commit | Prepared transactions | Transactions and MVCC
+sum: **`PREPARE TRANSACTION` finishes everything except the last word. The transaction then waits, without a session, for a yes or a no.** It is meant for programs that coordinate several databases. [[P|prepares the current transaction for two-phase commit]] [[P|Unless you're writing a transaction manager, you probably shouldn't be using PREPARE TRANSACTION]] [[P|After this command, the transaction is no longer associated with the current session]]
+src: P=d:ref/prepare_transaction X=d:xact T=s:access/transam/twophase.c C=d:config M=d:maintenance V=d:system-views O=d:ref/commit_prepared R=d:ref/prepare
+rel: commit, vacuum, heavyweight-locks, crash-recovery, logical-replication
+par: max_prepared_transactions
+# plain
+At a wedding, both are asked first: "do you want to?" Only when both have said yes does it count. With two databases it is the same. Each one is asked: "can you commit?" After its yes, it may not say no any more, not even after a crash. [[X|allows multiple distributed systems to work together in a transactional manner]] [[P|there is a very high probability that it can be committed successfully, even if a database crash occurs before the commit is requested]]
+Between the question and the last word the transaction belongs to nobody. It keeps its locks and waits. If the coordinator forgets it, it waits for ever. [[V|A prepared transaction can never be waiting for a lock, but it continues to hold the locks it acquired while running]] [[P|prepared transactions that might then be forgotten and eventually cause problems]]
+# ops
+- **Off by default.** `max_prepared_transactions` is 0. Leave it there if you have no transaction manager. [[P|it is best to keep the prepared-transaction feature disabled by setting max_prepared_transactions to zero]] [[C|Setting this parameter to zero (which is the default) disables the prepared-transaction feature.]]
+- **Forgotten ones are poison.** They hold locks, stop {vacuum} from cleaning, and survive a restart. Look into `pg_prepared_xacts`. [[P|It is unwise to leave transactions in the prepared state for a long time]] [[M|Resolve old prepared transactions]] [[P|All currently available prepared transactions are listed in the pg_prepared_xacts system view]] [[P|This will interfere with the ability of VACUUM to reclaim storage]] [[P|Keep in mind also that the transaction continues to hold whatever locks it held.]] [[T|All prepared transactions will be written prior to shutdown.]]
+- **End them** with `COMMIT PREPARED 'name'` or `ROLLBACK PREPARED 'name'`. Any session can do it, if it is in the same database and belongs to the same user or a superuser. [[P|a transaction can later be committed or rolled back with COMMIT PREPARED or ROLLBACK PREPARED]] [[O|To commit a prepared transaction, you must be either the same user that executed the transaction originally, or a superuser.]] [[T|Connect to the database where the transaction was prepared to finish it.]]
+- **Do not confuse** it with `PREPARE`, which stores a parsed query so that it can be run again and again. See {plan-cache}. [[P|PREPARE TRANSACTION is not intended for use in applications or interactive sessions]] [[R|When the PREPARE statement is executed, the specified statement is parsed, analyzed, and rewritten.]] [[R|When an EXECUTE command is subsequently issued, the prepared statement is planned and executed.]]
+# dev
+- **Where its state is.** First only in the {wal|write-ahead log}. If a {checkpoints|checkpoint} comes while it waits, the state moves to a file in `pg_twophase`. [[X|Short-lived prepared transactions are stored only in shared memory and WAL]] [[X|Transactions that span checkpoints are recorded in the pg_twophase directory]]
+- **It looks like a running process.** An entry in the array of processes keeps its number and locks alive. [[T|transferred all locks and other state to the prepared transaction]] [[T|A global transaction (gxact) also has dummy PGPROC; this is what keeps the XID considered running by TransactionIdIsInProgress.]] [[T|It is also convenient as a PGPROC to hook the gxact's locks to.]]
+- **Not everything can be prepared:** no temporary tables, no `NOTIFY`, no cursors `WITH HOLD`. [[P|It is not currently allowed to PREPARE a transaction that has executed any operations involving temporary tables]]
+# scene
+rows: ["co", "d1 d2", "s1 s2"]
+nodes:
+  co: {t: "Coordinator", k: actor}
+  d1: {t: "Database 1", s: "changes done"}
+  d2: {t: "Database 2", s: "changes done"}
+  s1: {t: "State on disk", c: ghost}
+  s2: {t: "State on disk", c: ghost}
+steps:
+- {t: "The coordinator asks both: prepare. Each writes its state into the log. [[T|On PREPARE TRANSACTION backend writes state data only to the WAL]]", on: "co d1 d2 s1 s2", fl: "co>d1 co>d2 d1>s1 d2>s2", set: {d1: {s: "prepared"}, d2: {s: "prepared"}, s1: {c: disk}, s2: {c: disk}}}
+- {t: "Both have said yes. Even a crash does not change that now. [[T|Information to recover prepared transactions in case of crash is now stored in WAL]]", on: "d1 d2 s1 s2"}
+- {t: "Then comes the last word: commit, for both. [[P|as soon as an external transaction manager has verified that other databases are also prepared to commit]]", on: "co d1 d2", fl: "co>d1 co>d2", set: {d1: {s: "committed", c: disk}, d2: {s: "committed", c: disk}, s1: {c: ghost}, s2: {c: ghost}}}
+- {t: "If the coordinator dies before that, the databases wait with their locks until a person decides. [[V|it continues to hold the locks it acquired while running]]", on: "co d1 d2", set: {co: {s: "gone", c: ghost}, d1: {s: "still prepared, holds locks", c: dirty}, d2: {s: "still prepared, holds locks", c: dirty}}}

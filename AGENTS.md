@@ -1,6 +1,6 @@
 # Instructions for coding agents
 
-This repository holds illustrated guides to how databases work inside, and the pipeline that publishes them to GitHub Pages. Today it covers MongoDB with WiredTiger, and Elasticsearch with Lucene. More databases will follow.
+This repository holds illustrated guides to how databases work inside, and the pipeline that publishes them to GitHub Pages. Today it covers MongoDB with WiredTiger, Elasticsearch with Lucene, and PostgreSQL. More databases will follow.
 
 ## The rule that matters most
 
@@ -39,7 +39,8 @@ Run `build_site.py` without `--fast` and then `check_site.py` before you finish.
 | `guides/ID/page.html` | The page of a guide: styles, diagram engine, simulation on its first screen | yes |
 | `guides/ID/srclib.py` | Pinned source versions, and how an alias becomes a file | yes |
 | `guides/ID/build.py` | Turns the content into `topics.json` and checks the quotes | rarely |
-| `guides/mongodb/params.json`, `guides/elasticsearch/settings.json` | Settings lists, written by `params.py` and `settings.py` | no |
+| `guides/mongodb/params.json`, `guides/*/settings.json` | Settings lists, written by `params.py` and `settings.py`. These need full checkouts of the sources, so run them only when a version changes | no |
+| `guides/postgresql/xrefs.json` | Titles of cross-references in the PostgreSQL manual, also written by `settings.py` | no |
 | `guides/mongodb/copied/` | Short passages from sites that a script cannot fetch, copied by hand | only to add a passage |
 | `site/` | Home page template, notices, fonts and their licenses | yes |
 | `tools/` | Download, build and check scripts | yes |
@@ -64,12 +65,13 @@ A paragraph in plain words. [[M|exact words from the source]]
 ```
 
 - The first line is the topic id, the title and the section. The order of the sections is `ORDER` in `build.py`.
-- `src:` gives a short name to each source file. The kinds (`m:`, `w:`, `r:` and so on) are listed at the top of `srclib.py`. In the Elasticsearch guide, a short name is one character, and `~` stands for a space in a path.
+- `src:` gives a short name to each source file. The kinds (`m:`, `w:`, `r:` and so on) are listed at the top of `srclib.py`. In the Elasticsearch and PostgreSQL guides, a short name is one character. In the Elasticsearch guide, `~` stands for a space in a path.
 - `[[M|exact words]]` cites a source. The words must be in one sentence of the source, after formatting marks are removed. To see how the script reads a file: `python3 guides/mongodb/srclib.py -gjournal m:core/journaling`.
 - `rel:` lists related topics. `par:` lists settings by name. They must exist in the settings list.
 - `{checkpoints}` links to a topic and prints its title. `{checkpoints|a checkpoint}` prints your own words.
 - MongoDB guide: every sentence needs a citation. `[[-]]` marks a sentence that claims nothing, such as a comparison, an example set-up or a pointer to another topic. Do not use it to get a claim past the check. Write `¦` for a `|` inside a quote.
-- Elasticsearch guide: every paragraph, bullet and diagram step needs at least one citation. Still cite every claim in it. A quote cannot contain `|`.
+- Elasticsearch and PostgreSQL guides: every paragraph, bullet and diagram step needs at least one citation. Still cite every claim in it. A quote cannot contain `|`.
+- PostgreSQL guide: `[[C@shared_buffers|exact words]]` names the entry of the manual that holds the sentence. Use it for sentences that occur many times, such as "This parameter can only be set at server start." A line that starts with two spaces and `- ` is a bullet of the second level.
 
 ### Diagrams
 

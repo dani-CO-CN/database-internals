@@ -23,13 +23,25 @@
       "settings": "settings.json",
       "settings_word": "settings",
       "settings_link": "#setting-{slug}"
+    },
+    {
+      "id": "postgresql",
+      "name": "PostgreSQL",
+      "brand": "PostgreSQL internals atlas",
+      "covers": "PostgreSQL 19 from the query planner to the write-ahead log, down to the file system.",
+      "color": "#86c8ff",
+      "ink": "#0d1b2a",
+      "scene": "wal",
+      "settings": "settings.json",
+      "settings_word": "settings",
+      "settings_link": "#setting-{slug}"
     }
   ],
   "elsewhere": [
     {
-      "name": "PostgreSQL",
+      "name": "DB Internals Atlas",
       "url": "https://dbinternals.dev/",
-      "text": "PostgreSQL already has a guide like this, by another author: DB Internals Atlas. It gave these guides the idea for their format."
+      "text": "Another guide to PostgreSQL, by another author. It gave these guides the idea for their format."
     }
   ]
 }
