@@ -7,6 +7,7 @@ Illustrated guides to how databases work inside. Every claim links to a quote fr
 | MongoDB | MongoDB 9.0.9 and WiredTiger | `guides/mongodb` |
 | Elasticsearch | Elasticsearch 9.6.0 and Lucene 10.5.2 | `guides/elasticsearch` |
 | PostgreSQL | PostgreSQL 19.0 | `guides/postgresql` |
+| Redis | Redis 8.12.2 | `guides/redis` |
 
 The site: https://dani-co-cn.github.io/database-internals/
 
@@ -35,6 +36,6 @@ Every push to `main` builds, checks and publishes the site through [GitHub Actio
 
 ## Licenses
 
-The guides quote documentation and source code that belong to other people. Two of the larger sources, the MongoDB manual and the Elastic documentation, allow non-commercial use only. `site/notices.html` lists the sources and their licenses, and the fonts.
+The guides quote documentation and source code that belong to other people. Three of the larger sources, the MongoDB manual, the Elastic documentation and the Redis documentation, allow non-commercial use only. `site/notices.html` lists the sources and their licenses, and the fonts.
 
 No license has been chosen yet for the text, drawings and code of this project itself.

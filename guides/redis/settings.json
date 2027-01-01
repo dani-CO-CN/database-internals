@@ -1,0 +1,2112 @@
+[
+{
+"n": "rdbchecksum",
+"d": "Since version 5 of RDB a CRC64 checksum is placed at the end of the file. This makes the format more resistant to corruption but there is a performance hit to pay (around 10%) when saving and loading RDB files, so you can disable it for maximum performances. RDB files created with checksum disabled have a checksum of zero that will tell the loading code to skip the check.",
+"df": "yes",
+"s": "start",
+"c": "Snapshotting",
+"f": "redis.conf",
+"l": 569,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L569"
+},
+{
+"n": "daemonize",
+"d": "By default Redis does not run as a daemon. Use 'yes' if you need it. Note that Redis will write a pid file in /var/run/redis.pid when daemonized. When Redis is supervised by upstart or systemd, this parameter has no impact.",
+"df": "no",
+"s": "start",
+"c": "General",
+"f": "redis.conf",
+"l": 404,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L404"
+},
+{
+"n": "always-show-logo",
+"d": "By default Redis shows an ASCII art logo only when started to log to the standard output and if the standard output is a TTY and syslog logging is disabled. Basically this means that normally a logo is displayed only in interactive sessions. However it is possible to force the pre-4.0 behavior and always show a ASCII art logo in startup logs by setting the following option to yes.",
+"df": "no",
+"s": "start",
+"c": "General",
+"f": "redis.conf",
+"l": 484,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L484"
+},
+{
+"n": "protected-mode",
+"d": "Protected mode is a layer of security protection, in order to avoid that Redis instances left open on the internet are accessed and exploited. When protected mode is on and the default user has no password, the server only accepts local connections from the IPv4 address (127.0.0.1), IPv6 address (::1) or Unix domain sockets. By default protected mode is enabled. You should disable it only if you are sure you want clients from other hosts to connect to Redis even if no authentication is configured.",
+"df": "yes",
+"s": "run",
+"c": "Network",
+"f": "redis.conf",
+"l": 112,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L112"
+},
+{
+"n": "rdbcompression",
+"d": "Compress string objects using LZF when dump .rdb databases? By default compression is enabled as it's almost always a win. If you want to save some CPU in the saving child set it to 'no' but the dataset will likely be bigger if you have compressible values or keys.",
+"df": "yes",
+"s": "run",
+"c": "Snapshotting",
+"f": "redis.conf",
+"l": 560,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L560"
+},
+{
+"n": "rdb-del-sync-files",
+"d": "Remove RDB files used by replication in instances without persistence enabled. By default this option is disabled, however there are environments where for regulations or other security concerns, RDB files persisted on disk by masters in order to feed replicas, or stored on disk by replicas in order to load them for the initial synchronization, should be deleted ASAP. Note that this option ONLY WORKS in instances that have both AOF and RDB persistence disabled, otherwise is completely ignored.",
+"df": "no",
+"s": "run",
+"c": "Snapshotting",
+"f": "redis.conf",
+"l": 600,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L600"
+},
+{
+"n": "activerehashing",
+"d": "Active rehashing uses 1 millisecond every 100 milliseconds of CPU time in order to help rehashing the main Redis hash table (the one mapping top-level keys to values). The hash table implementation Redis uses (see dict.c) performs a lazy rehashing: the more operation you run into a hash table that is rehashing, the more rehashing \"steps\" are performed, so if the server is idle the rehashing is never complete and some more memory is used by the hash table. The default is to use this millisecond 10 times every second in order to actively rehash the main dictionaries, freeing memory when possible.",
+"df": "yes",
+"s": "run",
+"c": "Advanced config",
+"f": "redis.conf",
+"l": 2524,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2524"
+},
+{
+"n": "stop-writes-on-bgsave-error",
+"d": "By default Redis will stop accepting writes if RDB snapshots are enabled (at least one save point) and the latest background save failed. This will make the user aware (in a hard way) that data is not persisting on disk properly, otherwise chances are that no one will notice and some disaster will happen. If the background saving process will start working again Redis will automatically allow writes again. However if you have setup your proper monitoring of the Redis server and persistence, you may want to disable this feature so that Redis will continue to work as usual even if there are problems with disk, permissions, and so forth.",
+"df": "yes",
+"s": "run",
+"c": "Snapshotting",
+"f": "redis.conf",
+"l": 554,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L554"
+},
+{
+"n": "set-proc-title",
+"d": "By default, Redis modifies the process title (as seen in 'top' and 'ps') to provide some runtime information. It is possible to disable this and leave the process name as executed by setting the following to no.",
+"df": "yes",
+"s": "start",
+"c": "General",
+"f": "redis.conf",
+"l": 494,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L494"
+},
+{
+"n": "dynamic-hz",
+"d": "Normally it is useful to have an HZ value which is proportional to the number of clients connected. This is useful in order, for instance, to avoid too many clients are processed for each background task invocation in order to avoid latency spikes. Since the default HZ value by default is conservatively set to 10, Redis offers, and enables by default, the ability to use an adaptive HZ value which will temporarily raise when there are many connected clients.",
+"df": "yes",
+"s": "run",
+"c": "Advanced config",
+"f": "redis.conf",
+"l": 2709,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2709"
+},
+{
+"n": "lazyfree-lazy-eviction",
+"d": "Redis has two primitives to delete keys. One is called DEL and is a blocking deletion of the object. It means that the server stops processing new commands in order to reclaim all the memory associated with an object in a synchronous way. If the key deleted is associated with a small object, the time needed in order to execute the DEL command is very small and comparable to most other O(1) or O(log_N) commands in Redis. However if the key is associated with an aggregated value containing millions of elements, the server can block for a long time (even seconds) in order to complete the operation.",
+"df": "no",
+"s": "run",
+"c": "Lazy freeing",
+"f": "redis.conf",
+"l": 1402,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1402"
+},
+{
+"n": "lazyfree-lazy-expire",
+"d": "Redis has two primitives to delete keys. One is called DEL and is a blocking deletion of the object. It means that the server stops processing new commands in order to reclaim all the memory associated with an object in a synchronous way. If the key deleted is associated with a small object, the time needed in order to execute the DEL command is very small and comparable to most other O(1) or O(log_N) commands in Redis. However if the key is associated with an aggregated value containing millions of elements, the server can block for a long time (even seconds) in order to complete the operation.",
+"df": "no",
+"s": "run",
+"c": "Lazy freeing",
+"f": "redis.conf",
+"l": 1403,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1403"
+},
+{
+"n": "lazyfree-lazy-server-del",
+"d": "Redis has two primitives to delete keys. One is called DEL and is a blocking deletion of the object. It means that the server stops processing new commands in order to reclaim all the memory associated with an object in a synchronous way. If the key deleted is associated with a small object, the time needed in order to execute the DEL command is very small and comparable to most other O(1) or O(log_N) commands in Redis. However if the key is associated with an aggregated value containing millions of elements, the server can block for a long time (even seconds) in order to complete the operation.",
+"df": "no",
+"s": "run",
+"c": "Lazy freeing",
+"f": "redis.conf",
+"l": 1404,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1404"
+},
+{
+"n": "lazyfree-lazy-user-del",
+"d": "It is also possible, for the case when to replace the user code DEL calls with UNLINK calls is not easy, to modify the default behavior of the DEL command to act exactly like UNLINK, using the following configuration directive:",
+"df": "no",
+"s": "run",
+"c": "Lazy freeing",
+"f": "redis.conf",
+"l": 1412,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1412"
+},
+{
+"n": "lazyfree-lazy-user-flush",
+"d": "FLUSHDB, FLUSHALL, SCRIPT FLUSH and FUNCTION FLUSH support both asynchronous and synchronous deletion, which can be controlled by passing the [SYNC|ASYNC] flags into the commands. When neither flag is passed, this directive will be used to determine if the data should be deleted asynchronously.",
+"df": "no",
+"s": "run",
+"c": "Lazy freeing",
+"f": "redis.conf",
+"l": 1419,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1419"
+},
+{
+"n": "repl-disable-tcp-nodelay",
+"d": "Disable TCP_NODELAY on the replica socket after SYNC? If you select \"yes\" Redis will use a smaller number of TCP packets and less bandwidth to send data to replicas. But this can add a delay for the data to appear on the replica side, up to 40 milliseconds with Linux kernels using a default configuration. If you select \"no\" the delay for data to appear on the replica side will be reduced but more bandwidth will be used for replication. By default we optimize for low latency, but in very high traffic conditions or when the master and replicas are many hops away, turning this to \"yes\" may be a good idea.",
+"df": "no",
+"s": "run",
+"c": "Replication",
+"f": "redis.conf",
+"l": 799,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L799"
+},
+{
+"n": "repl-diskless-sync",
+"d": "Replication SYNC strategy: disk or socket. New replicas and reconnecting replicas that are not able to continue the replication process just receiving differences, need to do what is called a \"full synchronization\". An RDB file is transmitted from the master to the replicas. The transmission can happen in two different ways: 1) Disk-backed: The Redis master creates a new process that writes the RDB file on disk. Later the file is transferred by the parent process to the replicas incrementally. 2) Diskless: The Redis master creates a new process that directly writes the RDB file to replica sockets, without touching the disk at all.",
+"df": "yes",
+"s": "run",
+"c": "Replication",
+"f": "redis.conf",
+"l": 712,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L712"
+},
+{
+"n": "aof-rewrite-incremental-fsync",
+"d": "When a child rewrites the AOF file, if the following option is enabled the file will be fsync-ed every 4 MB of data generated. This is useful in order to commit the file to the disk more incrementally and avoid big latency spikes.",
+"df": "yes",
+"s": "run",
+"c": "Advanced config",
+"f": "redis.conf",
+"l": 2715,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2715"
+},
+{
+"n": "no-appendfsync-on-rewrite",
+"d": "When the AOF fsync policy is set to always or everysec, and a background saving process (a background save or AOF log background rewriting) is performing a lot of I/O against the disk, in some Linux configurations Redis may block too long on the fsync() call. Note that there is no fix for this currently, as even performing fsync in a different thread will block our synchronous write(2) call. In order to mitigate this problem it's possible to use the following option that will prevent fsync() from being called in the main process while a BGSAVE or BGREWRITEAOF is in progress.",
+"df": "no",
+"s": "run",
+"c": "Append only mode",
+"f": "redis.conf",
+"l": 1632,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1632"
+},
+{
+"n": "cluster-require-full-coverage",
+"d": "By default Redis Cluster nodes stop accepting queries if they detect there is at least a hash slot uncovered (no available node is serving it). This way if the cluster is partially down (for example a range of hash slots are no longer covered) all the cluster becomes, eventually, unavailable. It automatically returns available as soon as all the slots are covered again. However sometimes you want the subset of the cluster which is working, to continue to accept queries for the part of the key space that is still covered. In order to do so, just set the cluster-require-full-coverage option to no.",
+"df": "yes",
+"s": "run",
+"c": "Redis cluster",
+"f": "redis.conf",
+"l": 1950,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1950"
+},
+{
+"n": "rdb-save-incremental-fsync",
+"d": "When redis saves RDB file, if the following option is enabled the file will be fsync-ed every 4 MB of data generated. This is useful in order to commit the file to the disk more incrementally and avoid big latency spikes.",
+"df": "yes",
+"s": "run",
+"c": "Advanced config",
+"f": "redis.conf",
+"l": 2721,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2721"
+},
+{
+"n": "aof-load-truncated",
+"d": "An AOF file may be found to be truncated at the end during the Redis startup process, when the AOF data gets loaded back into memory. This may happen when the system where Redis is running crashes, especially when an ext4 filesystem is mounted without the data=ordered option (however this can't happen when Redis itself crashes or aborts but the operating system still works correctly). Redis can either exit with an error when this happens, or load as much data as possible (the default now) and start if the AOF file is found to be truncated at the end. The following option controls this behavior.",
+"df": "yes",
+"s": "run",
+"c": "Append only mode",
+"f": "redis.conf",
+"l": 1676,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1676"
+},
+{
+"n": "aof-use-rdb-preamble",
+"d": "Redis can create append-only base files in either RDB or AOF formats. Using the RDB format is always faster and more efficient, and disabling it is only supported for backward compatibility purposes.",
+"df": "yes",
+"s": "run",
+"c": "Append only mode",
+"f": "redis.conf",
+"l": 1700,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1700"
+},
+{
+"n": "aof-timestamp-enabled",
+"d": "Redis supports recording timestamp annotations in the AOF to support restoring the data from a specific point-in-time. However, using this capability changes the AOF format in a way that may not be compatible with existing AOF parsers.",
+"df": "no",
+"s": "run",
+"c": "Append only mode",
+"f": "redis.conf",
+"l": 1705,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1705"
+},
+{
+"n": "cluster-replica-no-failover",
+"d": "This option, when set to yes, prevents replicas from trying to failover its master during master failures. However the replica can still perform a manual failover, if forced to do so. This is useful in different scenarios, especially in the case of multiple data center operations, where we want one side to never be promoted if not in the case of a total DC failure.",
+"df": "no",
+"s": "run",
+"c": "Redis cluster",
+"f": "redis.conf",
+"l": 1960,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1960"
+},
+{
+"n": "replica-lazy-flush",
+"d": "Redis has two primitives to delete keys. One is called DEL and is a blocking deletion of the object. It means that the server stops processing new commands in order to reclaim all the memory associated with an object in a synchronous way. If the key deleted is associated with a small object, the time needed in order to execute the DEL command is very small and comparable to most other O(1) or O(log_N) commands in Redis. However if the key is associated with an aggregated value containing millions of elements, the server can block for a long time (even seconds) in order to complete the operation.",
+"df": "no",
+"s": "run",
+"c": "Lazy freeing",
+"f": "redis.conf",
+"l": 1405,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1405"
+},
+{
+"n": "replica-serve-stale-data",
+"d": "When a replica loses its connection with the master, or when the replication is still in progress, the replica can act in two different ways: 1) if replica-serve-stale-data is set to 'yes' (the default) the replica will still reply to client requests, possibly with out of date data, or the data set may just be empty if this is the first synchronization.",
+"df": "yes",
+"s": "run",
+"c": "Replication",
+"f": "redis.conf",
+"l": 667,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L667"
+},
+{
+"n": "replica-read-only",
+"d": "You can configure a replica instance to accept writes or not. Writing against a replica instance may be useful to store some ephemeral data (because data written on a replica will be easily deleted after resync with the master) but may also cause problems if clients are writing to it because of a misconfiguration. Since Redis 2.6 by default replicas are read-only.",
+"df": "yes",
+"s": "run",
+"c": "Replication",
+"f": "redis.conf",
+"l": 683,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L683"
+},
+{
+"n": "replica-ignore-maxmemory",
+"d": "Starting from Redis 5, by default a replica will ignore its maxmemory setting (unless it is promoted to master after a failover or manually). It means that the eviction of keys will be just handled by the master, sending the DEL commands to the replica as keys evict in the master side. This behavior ensures that masters and replicas stay consistent, and is usually what you want, however if your replica is writable, or you want the replica to have a different memory setting, and you are sure all the writes performed to the replica are idempotent, then you may change this default (but be sure to understand what you are doing).",
+"df": "yes",
+"s": "run",
+"c": "Memory management",
+"f": "redis.conf",
+"l": 1339,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1339"
+},
+{
+"n": "jemalloc-bg-thread",
+"d": "Jemalloc background thread for purging will be enabled by default",
+"df": "yes",
+"s": "run",
+"c": "Active defragmentation",
+"f": "redis.conf",
+"l": 2861,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2861"
+},
+{
+"n": "activedefrag",
+"d": "Active defragmentation is disabled by default",
+"df": "no",
+"s": "run",
+"c": "Active defragmentation",
+"f": "redis.conf",
+"l": 2835,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2835"
+},
+{
+"n": "syslog-enabled",
+"d": "To enable logging to the system logger, just set 'syslog-enabled' to yes, and optionally update the other syslog parameters to suit your needs.",
+"df": "no",
+"s": "start",
+"c": "General",
+"f": "redis.conf",
+"l": 454,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L454"
+},
+{
+"n": "cluster-enabled",
+"d": "Normal Redis instances can't be part of a Redis Cluster; only nodes that are started as cluster nodes can. In order to start a Redis instance as a cluster node enable the cluster support uncommenting the following:",
+"df": "no",
+"s": "start",
+"c": "Redis cluster",
+"f": "redis.conf",
+"l": 1813,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1813"
+},
+{
+"n": "cluster-bus-port-protected-mode",
+"d": "The cluster bus port carries the internal cluster protocol and has no authentication of its own: any host that can reach the port can speak the cluster protocol and potentially threaten the whole cluster and its data - a MEET from an unknown host is enough to have it added as a node, with its gossip trusted.",
+"df": "yes",
+"s": "run",
+"c": "Redis cluster",
+"f": "redis.conf",
+"l": 1857,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1857"
+},
+{
+"n": "appendonly",
+"d": "By default Redis asynchronously dumps the dataset on disk. This mode is good enough in many applications, but an issue with the Redis process or a power outage may result into a few minutes of writes lost (depending on the configured save points). The Append Only File is an alternative persistence mode that provides much better durability. For instance using the default data fsync policy (see later in the config file) Redis can lose just one second of writes in a dramatic event like a server power outage, or a single write if something wrong with the Redis process itself happens, but the operating system is still running correctly.",
+"df": "no",
+"s": "run",
+"c": "Append only mode",
+"f": "redis.conf",
+"l": 1551,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1551"
+},
+{
+"n": "cluster-allow-reads-when-down",
+"d": "This option, when set to yes, allows nodes to serve read traffic while the cluster is in a down state, as long as it believes it owns the slots. This is useful for two cases. The first case is for when an application doesn't require consistency of data during node failures or network partitions. One example of this is a cache, where as long as the node has the data it should be able to serve it.",
+"df": "no",
+"s": "run",
+"c": "Redis cluster",
+"f": "redis.conf",
+"l": 1976,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1976"
+},
+{
+"n": "cluster-allow-pubsubshard-when-down",
+"d": "This option, when set to yes, allows nodes to serve pubsub shard traffic while the cluster is in a down state, as long as it believes it owns the slots. This is useful if the application would like to use the pubsub feature even when the cluster global stable state is not OK. If the application wants to make sure only one shard is serving a given channel, this feature should be kept as yes.",
+"df": "yes",
+"s": "run",
+"c": "Redis cluster",
+"f": "redis.conf",
+"l": 1985,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1985"
+},
+{
+"n": "crash-log-enabled",
+"d": "To disable the built in crash log, which will possibly produce cleaner core dumps when they are needed, uncomment the following:",
+"df": "yes",
+"s": "run",
+"c": "General",
+"f": "redis.conf",
+"l": 465,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L465"
+},
+{
+"n": "crash-memcheck-enabled",
+"d": "To disable the fast memory check that's run as part of the crash log, which will possibly let redis terminate sooner, uncomment the following:",
+"df": "yes",
+"s": "run",
+"c": "General",
+"f": "redis.conf",
+"l": 470,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L470"
+},
+{
+"n": "disable-thp",
+"d": "Usually the kernel Transparent Huge Pages control is set to \"madvise\" or \"never\" by default (/sys/kernel/mm/transparent_hugepage/enabled), in which case this config has no effect. On systems in which it is set to \"always\", redis will attempt to disable it specifically for the redis process in order to avoid latency problems specifically with fork(2) and CoW. If for some reason you prefer to keep it enabled, you can set this config to \"no\" and the kernel global to \"always\".",
+"df": "yes",
+"s": "start",
+"c": "Kernel transparent hugepage control",
+"f": "redis.conf",
+"l": 1525,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1525"
+},
+{
+"n": "cluster-allow-replica-migration",
+"d": "Turning off this option allows to use less automatic cluster configuration. It both disables migration to orphaned masters and migration from masters that became empty. Default is 'yes' (allow automatic migrations).",
+"df": "yes",
+"s": "run",
+"c": "Redis cluster",
+"f": "redis.conf",
+"l": 1937,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1937"
+},
+{
+"n": "replica-announced",
+"d": "By default, Redis Sentinel includes all replicas in its reports. A replica can be excluded from Redis Sentinel's announcements. An unannounced replica will be ignored by the 'sentinel replicas <master>' command and won't be exposed to Redis Sentinel's clients. This option does not change the behavior of replica-priority. Even with replica-announced set to 'no', the replica can be promoted to master. To prevent this behavior, set replica-priority to 0.",
+"df": "yes",
+"s": "run",
+"c": "Replication",
+"f": "redis.conf",
+"l": 895,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L895"
+},
+{
+"n": "latency-tracking",
+"d": "The Redis extended latency monitoring tracks the per command latencies and enables exporting the percentile distribution via the INFO latencystats command, and cumulative latency distributions (histograms) via the LATENCY command. By default, the extended latency monitoring is enabled since the overhead of keeping track of the command latency is very small.",
+"df": "yes",
+"s": "run",
+"c": "Latency tracking",
+"f": "redis.conf",
+"l": 2217,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2217"
+},
+{
+"n": "off-cpu-tracking",
+"d": "Off-CPU tracking samples the main thread's CPU time once per event-loop wakeup, to report commands (in the slowlog) and event-loop cycles that were off-CPU (starved or blocked) for at least 10 milliseconds: see the CPU time field of SLOWLOG GET, the \"off-CPU\" log lines and the INFO stats counters. The sample costs a few percent on workloads with a single request per wakeup (no pipelining); set to no to skip it.",
+"df": "yes",
+"s": "run",
+"c": "Slow log",
+"f": "redis.conf",
+"l": 2186,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2186"
+},
+{
+"n": "replica-ignore-disk-write-errors",
+"d": "Replica ignore disk write errors controls the behavior of a replica when it is unable to persist a write command received from its master to disk. By default, this configuration is set to 'no' and will crash the replica in this condition. It is not recommended to change this default, however in order to be compatible with older versions of Redis this config can be toggled to 'yes' which will just log a warning and execute the write command it got from the master.",
+"df": "no",
+"s": "run",
+"c": "Replication",
+"f": "redis.conf",
+"l": 883,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L883"
+},
+{
+"n": "hide-user-data-from-log",
+"d": "To avoid logging personal identifiable information (PII) into server log file, uncomment the following:",
+"df": "no",
+"s": "run",
+"c": "General",
+"f": "redis.conf",
+"l": 489,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L489"
+},
+{
+"n": "cluster-slot-stats-enabled",
+"d": "Clusters can be configured to track per-slot resource statistics, which are accessible by the CLUSTER SLOT-STATS command. By default, the 'cluster-slot-stats-enabled' is disabled, and only 'key-count' is captured. By enabling the 'cluster-slot-stats-enabled' config, the cluster will begin to capture advanced statistics. These statistics can be leveraged to assess general slot usage trends, identify hot / cold slots, migrate slots for a balanced cluster workload, and / or re-write application logic to better utilize slots.",
+"df": "no",
+"s": "run",
+"c": "Redis cluster",
+"f": "redis.conf",
+"l": 2066,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2066"
+},
+{
+"n": "key-memory-histograms",
+"d": "When enabled, 'key-memory-histograms' adds per-type memory allocation histograms (distrib_*_sizes fields in bytes) to INFO keysizes output, complementing the existing size/item histograms with actual memory usage data. This setting must be enabled at startup; later config changes have no effect. It is also implicitly enabled when 'cluster-slot-stats-enabled' is set.",
+"df": "no",
+"s": "run",
+"c": "Active defragmentation",
+"f": "redis.conf",
+"l": 2902,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2902"
+},
+{
+"n": "bitmap-default-roaring",
+"d": "Roaring bitmaps are a distinct, compressed bitmap type backed by 64-bit-capable Roaring internals. Their client-visible logical length is controlled by proto-max-bulk-len. TYPE reports Roaring bitmaps as \"bitmap\" and generic string commands return WRONGTYPE for them; all bitmap commands (SETBIT, GETBIT, BITCOUNT, BITPOS, BITOP, BITFIELD, BITFIELD_RO) work on both representations. Offset semantics across the two representations:",
+"df": "no",
+"s": "run",
+"c": "Advanced config",
+"f": "redis.conf",
+"l": 2676,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2676"
+},
+{
+"n": "stream-stats",
+"d": "When enabled, 'stream-stats' adds the INFO streams section: per-database base-2 histograms of consumer groups per stream, pending entries per group and consumers per group (stream_distrib_* fields), maintained incrementally by the stream commands. The section is reported only while enabled and is not part of INFO default.",
+"df": "no",
+"s": "run",
+"c": "Advanced config",
+"f": "redis.conf",
+"l": 2473,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2473"
+},
+{
+"n": "aclfile",
+"d": "Using an external ACL file Instead of configuring users here in this file, it is possible to use a stand-alone file just listing users. The two methods cannot be mixed: if you configure users here and at the same time you activate the external ACL file, the server will refuse to start. The format of the external ACL user file is exactly the same as the format that is used inside redis.conf to describe users.",
+"df": "\"\" (empty)",
+"s": "start",
+"c": "Security",
+"f": "redis.conf",
+"l": 1167,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1167"
+},
+{
+"n": "unixsocket",
+"d": "Unix socket. Specify the path for the Unix socket that will be used to listen for incoming connections. There is no default, so Redis will not listen on a unix socket when not specified.",
+"df": null,
+"s": "start",
+"c": "Network",
+"f": "redis.conf",
+"l": 156,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L156"
+},
+{
+"n": "pidfile",
+"d": "If a pid file is specified, Redis writes it where specified at startup and removes it at exit. When the server runs non daemonized, no pid file is created if none is specified in the configuration. When the server is daemonized, the pid file is used even if not specified, defaulting to \"/var/run/redis.pid\". Creating a pid file is best effort: if Redis is not able to create it nothing bad happens, the server will start and run normally. Note that on modern Linux systems \"/run/redis.pid\" is more conforming and should be used instead.",
+"df": null,
+"s": "start",
+"c": "General",
+"f": "redis.conf",
+"l": 436,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L436"
+},
+{
+"n": "replica-announce-ip",
+"d": "A Redis master is able to list the address and port of the attached replicas in different ways. For example the \"INFO replication\" section offers this information, which is used, among other tools, by Redis Sentinel in order to discover replica instances. Another place where this info is available is in the output of the \"ROLE\" command of a master. The listed IP address and port normally reported by a replica is obtained in the following way: IP: The address is auto detected by checking the peer address of the socket used by the replica to connect with the master.",
+"df": null,
+"s": "run",
+"c": "Replication",
+"f": "redis.conf",
+"l": 958,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L958"
+},
+{
+"n": "masteruser",
+"d": "However this is not enough if you are using Redis ACLs (for Redis version 6 or greater), and the default user is not capable of running the PSYNC command and/or other commands needed for replication. In this case it's better to configure a special user to use with replication, and specify the",
+"df": null,
+"s": "run",
+"c": "Replication",
+"f": "redis.conf",
+"l": 646,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L646"
+},
+{
+"n": "cluster-announce-ip",
+"d": "In certain deployments, Redis Cluster nodes address discovery fails, because addresses are NAT-ted or because ports are forwarded (the typical case is Docker and other containers). In order to make Redis Cluster working in such environments, a static configuration where each node knows its public address is needed. The following four options are used for this scope, and are: * cluster-announce-ip * cluster-announce-port * cluster-announce-tls-port * cluster-announce-bus-port",
+"df": null,
+"s": "run",
+"c": "Cluster docker/nat support",
+"f": "redis.conf",
+"l": 2140,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2140"
+},
+{
+"n": "cluster-config-file",
+"d": "Every cluster node has a cluster configuration file. This file is not intended to be edited by hand. It is created and updated by Redis nodes. Every Redis Cluster node requires a different cluster configuration file. Make sure that instances running in the same system do not have overlapping cluster configuration file names.",
+"df": "nodes.conf",
+"s": "start",
+"c": "Redis cluster",
+"f": "redis.conf",
+"l": 1821,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1821"
+},
+{
+"n": "cluster-announce-hostname",
+"d": "Clusters can configure their announced hostname using this config. This is a common use case for applications that need to use TLS Server Name Indication (SNI) or dealing with DNS based routing. By default this value is only shown as additional metadata in the CLUSTER SLOTS command, but can be changed using 'cluster-preferred-endpoint-type' config. This value is communicated along the clusterbus to all nodes, setting it to an empty string will remove the hostname and also propagate the removal.",
+"df": null,
+"s": "run",
+"c": "Redis cluster",
+"f": "redis.conf",
+"l": 2005,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2005"
+},
+{
+"n": "cluster-announce-human-nodename",
+"d": "Clusters can configure an optional nodename to be used in addition to the node ID for debugging and admin information. This name is broadcasted between nodes, so will be used in addition to the node ID when reporting cross node events such as node failures.",
+"df": null,
+"s": "run",
+"c": "Redis cluster",
+"f": "redis.conf",
+"l": 2010,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2010"
+},
+{
+"n": "syslog-ident",
+"d": "Specify the syslog identity.",
+"df": "redis",
+"s": "start",
+"c": "General",
+"f": "redis.conf",
+"l": 457,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L457"
+},
+{
+"n": "dbfilename",
+"d": "The filename where to dump the DB",
+"df": "dump.rdb",
+"s": "protected",
+"c": "Snapshotting",
+"f": "redis.conf",
+"l": 587,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L587"
+},
+{
+"n": "appendfilename",
+"d": "The base name of the append only file. Redis 7 and newer use a set of append-only files to persist the dataset and changes applied to it. There are two basic types of files in use: - Base files, which are a snapshot representing the complete state of the dataset at the time the file was created. Base files can be either in the form of RDB (binary serialized) or AOF (textual commands). - Incremental files, which contain additional commands that were applied to the dataset following the previous file. In addition, manifest files are used to track the files and the order in which they were created and should be applied.",
+"df": "appendonly.aof",
+"s": "start",
+"c": "Append only mode",
+"f": "redis.conf",
+"l": 1578,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1578"
+},
+{
+"n": "appenddirname",
+"d": "For convenience, Redis stores all persistent append-only files in a dedicated directory. The name of the directory is determined by the appenddirname configuration parameter.",
+"df": "appendonlydir",
+"s": "start",
+"c": "Append only mode",
+"f": "redis.conf",
+"l": 1584,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1584"
+},
+{
+"n": "backupdirname",
+"d": "BACKUP creates a restorable MP-AOF file set under the Redis working directory. The backup directory name is configured by backupdirname. It must be a directory name only, not an absolute path or a nested path. For example, with: dir /var/lib/redis backupdirname backupdir BACKUP writes its files under /var/lib/redis/backupdir. The directory must be empty when BACKUP START is called. After BACKUP SEAL, the directory contains the immutable BASE, INCR, and manifest files until BACKUP CLEANUP removes them. backupdirname is a startup-only setting and cannot be changed with CONFIG SET.",
+"df": "backupdir",
+"s": "start",
+"c": "Backup / restore",
+"f": "redis.conf",
+"l": 1722,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1722"
+},
+{
+"n": "preload-file",
+"d": "preload-file can load an RDB file, an AOF file, or an AOF manifest and its referenced files during server startup. The value is specified as <type>:<path>, where <type> is either rdb or aof. To restore a sealed backup created by BACKUP, specify its manifest:",
+"df": null,
+"s": "start",
+"c": "Backup / restore",
+"f": "redis.conf",
+"l": 1738,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1738"
+},
+{
+"n": "server-cpulist",
+"d": "It is possible to pin different threads and processes of Redis to specific CPUs in your system, in order to maximize the performances of the server. This is useful both in order to pin different Redis threads in different CPUs, but also in order to make sure that multiple Redis instances running in the same host will be pinned to different CPUs. Normally you can do this using the \"taskset\" command, however it is also possible to this via Redis configuration directly, both in Linux and FreeBSD. You can pin the server/IO threads, bio threads, aof rewrite child process, and the bgsave child process. The syntax to specify the cpu list is the same as the taskset command:",
+"df": null,
+"s": "start",
+"c": "Active defragmentation",
+"f": "redis.conf",
+"l": 2877,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2877"
+},
+{
+"n": "bio-cpulist",
+"d": "It is possible to pin different threads and processes of Redis to specific CPUs in your system, in order to maximize the performances of the server. This is useful both in order to pin different Redis threads in different CPUs, but also in order to make sure that multiple Redis instances running in the same host will be pinned to different CPUs. Normally you can do this using the \"taskset\" command, however it is also possible to this via Redis configuration directly, both in Linux and FreeBSD. You can pin the server/IO threads, bio threads, aof rewrite child process, and the bgsave child process. The syntax to specify the cpu list is the same as the taskset command:",
+"df": null,
+"s": "start",
+"c": "Active defragmentation",
+"f": "redis.conf",
+"l": 2880,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2880"
+},
+{
+"n": "aof-rewrite-cpulist",
+"d": "It is possible to pin different threads and processes of Redis to specific CPUs in your system, in order to maximize the performances of the server. This is useful both in order to pin different Redis threads in different CPUs, but also in order to make sure that multiple Redis instances running in the same host will be pinned to different CPUs. Normally you can do this using the \"taskset\" command, however it is also possible to this via Redis configuration directly, both in Linux and FreeBSD. You can pin the server/IO threads, bio threads, aof rewrite child process, and the bgsave child process. The syntax to specify the cpu list is the same as the taskset command:",
+"df": null,
+"s": "start",
+"c": "Active defragmentation",
+"f": "redis.conf",
+"l": 2883,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2883"
+},
+{
+"n": "bgsave-cpulist",
+"d": "It is possible to pin different threads and processes of Redis to specific CPUs in your system, in order to maximize the performances of the server. This is useful both in order to pin different Redis threads in different CPUs, but also in order to make sure that multiple Redis instances running in the same host will be pinned to different CPUs. Normally you can do this using the \"taskset\" command, however it is also possible to this via Redis configuration directly, both in Linux and FreeBSD. You can pin the server/IO threads, bio threads, aof rewrite child process, and the bgsave child process. The syntax to specify the cpu list is the same as the taskset command:",
+"df": null,
+"s": "start",
+"c": "Active defragmentation",
+"f": "redis.conf",
+"l": 2886,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2886"
+},
+{
+"n": "ignore-warnings",
+"d": "In some cases redis will emit warnings and even refuse to start if it detects that the system is in bad state, it is possible to suppress these warnings by setting the following config which takes a space delimited list of warnings to suppress",
+"df": "\"\" (empty)",
+"s": "run",
+"c": "Active defragmentation",
+"f": "redis.conf",
+"l": 2893,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2893"
+},
+{
+"n": "proc-title-template",
+"d": "When changing the process title, Redis uses the following template to construct the modified title. Template variables are specified in curly brackets. The following variables are supported: {title} Name of process as executed if parent, or type of child process. {listen-addr} Bind address or '*' followed by TCP or TLS port listening on, or Unix socket if only that's available. {server-mode} Special mode, i.e. \"[sentinel]\" or \"[cluster]\". {port} TCP port listening on, or 0. {tls-port} TLS port listening on, or 0. {unixsocket} Unix domain socket listening on, or \"\". {config-file} Name of configuration file used.",
+"df": "{title} {listen-addr} {server-mode}",
+"s": "run",
+"c": "General",
+"f": "redis.conf",
+"l": 511,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L511"
+},
+{
+"n": "bind-source-addr",
+"d": "By default, outgoing connections (from replica to master, from Sentinel to instances, cluster bus, etc.) are not bound to a specific local address. In most cases, this means the operating system will handle that based on routing and the interface through which the connection goes out. Using bind-source-addr it is possible to configure a specific address to bind to, which may also affect how the connection gets routed. Example:",
+"df": null,
+"s": "run",
+"c": "Network",
+"f": "redis.conf",
+"l": 100,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L100"
+},
+{
+"n": "logfile",
+"d": "Specify the log file name. Also the empty string can be used to force Redis to log on the standard output. Note that if you use standard output for logging but daemonize, logs will be sent to /dev/null",
+"df": "\"\" (empty)",
+"s": "start",
+"c": "General",
+"f": "redis.conf",
+"l": 450,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L450"
+},
+{
+"n": "locale-collate",
+"d": "Set the local environment which is used for string comparison operations, and also affect the performance of Lua scripts. Empty String indicates the locale is derived from the environment variables.",
+"df": "\"\" (empty)",
+"s": "run",
+"c": "General",
+"f": "redis.conf",
+"l": 516,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L516"
+},
+{
+"n": "masterauth",
+"d": "If the master is password protected (using the \"requirepass\" configuration directive below) it is possible to tell the replica to authenticate before starting the replication synchronization process, otherwise the master will refuse the replica request.",
+"df": null,
+"s": "run",
+"c": "Replication",
+"f": "redis.conf",
+"l": 640,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L640"
+},
+{
+"n": "requirepass",
+"d": "IMPORTANT NOTE: starting with Redis 6 \"requirepass\" is just a compatibility layer on top of the new ACL system. The option effect will be just setting the password for the default user. Clients will still authenticate using AUTH <password> as usually, or more explicitly with AUTH default <password> if they follow the new protocol: both will work. The requirepass is not compatible with aclfile option and the ACL LOAD command, these will cause requirepass to be ignored.",
+"df": null,
+"s": "run",
+"c": "Security",
+"f": "redis.conf",
+"l": 1178,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1178"
+},
+{
+"n": "supervised",
+"d": "If you run Redis from upstart or systemd, Redis can interact with your supervision tree. Options: supervised no - no supervision interaction supervised upstart - signal upstart by putting Redis into SIGSTOP mode requires \"expect stop\" in your upstart job config supervised systemd - signal systemd by writing READY=1 to $NOTIFY_SOCKET on startup, and updating Redis status on a regular basis. supervised auto - detect upstart or systemd method based on UPSTART_JOB or NOTIFY_SOCKET environment variables Note: these supervision methods only signal \"process is ready.\" They do not enable continuous pings back to your supervisor.",
+"df": "no",
+"s": "start",
+"c": "General",
+"f": "redis.conf",
+"l": 422,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L422"
+},
+{
+"n": "syslog-facility",
+"d": "Specify the syslog facility. Must be USER or between LOCAL0-LOCAL7.",
+"df": "local0",
+"s": "start",
+"c": "General",
+"f": "redis.conf",
+"l": 460,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L460"
+},
+{
+"n": "repl-diskless-load",
+"d": "WARNING: Since in this setup the replica does not immediately store an RDB on disk, it may cause data loss during failovers. RDB diskless load + Redis modules not handling I/O reads may cause Redis to abort in case of I/O errors during the initial synchronization stage with the master. Replica can load the RDB it reads from the replication link directly from the socket, or store the RDB to a file and read that file after it was completely received from the master.",
+"df": "disabled",
+"s": "run",
+"c": "Replication",
+"f": "redis.conf",
+"l": 765,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L765"
+},
+{
+"n": "loglevel",
+"d": "Specify the server verbosity level. This can be one of: debug (a lot of information, useful for development/testing) verbose (many rarely useful info, but not a mess like the debug level) notice (moderately verbose, what you want in production probably) warning (only very important / critical messages are logged) nothing (nothing is logged)",
+"df": "notice",
+"s": "run",
+"c": "General",
+"f": "redis.conf",
+"l": 445,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L445"
+},
+{
+"n": "maxmemory-policy",
+"d": "MAXMEMORY POLICY: how Redis will select what to remove when maxmemory is reached. You can select one from the following behaviors:",
+"df": "noeviction",
+"s": "run",
+"c": "Memory management",
+"f": "redis.conf",
+"l": 1299,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1299"
+},
+{
+"n": "appendfsync",
+"d": "The fsync() call tells the Operating System to actually write data on disk instead of waiting for more data in the output buffer. Some OS will really flush data on disk, some other OS will just try to do it ASAP. Redis supports three different modes: no: don't fsync, just let the OS flush the data when it wants. Faster. always: fsync after every write to the append only log. Slow, Safest. everysec: fsync only one time every second. Compromise.",
+"df": "everysec",
+"s": "run",
+"c": "Append only mode",
+"f": "redis.conf",
+"l": 1610,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1610"
+},
+{
+"n": "oom-score-adj",
+"d": "On Linux, it is possible to hint the kernel OOM killer on what processes should be killed first when out of memory. Enabling this feature makes Redis actively control the oom_score_adj value for all its processes, depending on their role. The default scores will attempt to have background child processes killed before all others, and replicas killed before masters. Redis supports these options:",
+"df": "no",
+"s": "run",
+"c": "Kernel oom control",
+"f": "redis.conf",
+"l": 1502,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1502"
+},
+{
+"n": "acl-pubsub-default",
+"d": "New users are initialized with restrictive permissions by default, via the equivalent of this ACL rule 'off resetkeys -@all'. Starting with Redis 6.2, it is possible to manage access to Pub/Sub channels with ACL rules as well. The default Pub/Sub channels permission if new users is controlled by the acl-pubsub-default configuration directive, which accepts one of these values: allchannels: grants access to all Pub/Sub channels resetchannels: revokes access to all Pub/Sub channels From Redis 7.0, acl-pubsub-default defaults to 'resetchannels' permission.",
+"df": "resetchannels",
+"s": "run",
+"c": "Security",
+"f": "redis.conf",
+"l": 1191,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1191"
+},
+{
+"n": "sanitize-dump-payload",
+"d": "Enables or disables full sanitization checks for ziplist and listpack etc when loading an RDB or RESTORE payload. This reduces the chances of a assertion or crash later on while processing commands. Options: no - Never perform full sanitization yes - Always perform full sanitization clients - Perform full sanitization only for user connections. Excludes: RDB files, RESTORE commands received from the master connection, and client connections which have the skip-sanitize-payload ACL flag. The default should be 'clients' but since it currently affects cluster resharding via MIGRATE, it is temporarily set to 'no' by default.",
+"df": "no",
+"s": "run",
+"c": "Snapshotting",
+"f": "redis.conf",
+"l": 584,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L584"
+},
+{
+"n": "enable-protected-configs",
+"d": "Redis uses default hardened security configuration directives to reduce the attack surface on innocent users. Therefore, several sensitive configuration directives are immutable, and some potentially-dangerous commands are blocked. Configuration directives that control files that Redis writes to (e.g., 'dir' and 'dbfilename') and that aren't usually modified during runtime are protected by making them immutable. Commands that can increase the attack surface of Redis and that aren't usually called by users are blocked by default. These can be exposed to either all connections or just local ones by setting each of the configs listed below to either of these values:",
+"df": "no",
+"s": "start",
+"c": "Network",
+"f": "redis.conf",
+"l": 133,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L133"
+},
+{
+"n": "enable-debug-command",
+"d": "Redis uses default hardened security configuration directives to reduce the attack surface on innocent users. Therefore, several sensitive configuration directives are immutable, and some potentially-dangerous commands are blocked. Configuration directives that control files that Redis writes to (e.g., 'dir' and 'dbfilename') and that aren't usually modified during runtime are protected by making them immutable. Commands that can increase the attack surface of Redis and that aren't usually called by users are blocked by default. These can be exposed to either all connections or just local ones by setting each of the configs listed below to either of these values:",
+"df": "no",
+"s": "start",
+"c": "Network",
+"f": "redis.conf",
+"l": 134,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L134"
+},
+{
+"n": "enable-module-command",
+"d": "Redis uses default hardened security configuration directives to reduce the attack surface on innocent users. Therefore, several sensitive configuration directives are immutable, and some potentially-dangerous commands are blocked. Configuration directives that control files that Redis writes to (e.g., 'dir' and 'dbfilename') and that aren't usually modified during runtime are protected by making them immutable. Commands that can increase the attack surface of Redis and that aren't usually called by users are blocked by default. These can be exposed to either all connections or just local ones by setting each of the configs listed below to either of these values:",
+"df": "no",
+"s": "start",
+"c": "Network",
+"f": "redis.conf",
+"l": 135,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L135"
+},
+{
+"n": "cluster-preferred-endpoint-type",
+"d": "Clusters can advertise how clients should connect to them using either their IP address, a user defined hostname, or by declaring they have no endpoint. Which endpoint is shown as the preferred endpoint is set by using the cluster-preferred-endpoint-type config with values 'ip', 'hostname', or 'unknown-endpoint'. This value controls how the endpoint returned for MOVED/ASKING requests as well as the first field of CLUSTER SLOTS. If the preferred endpoint type is set to hostname, but no announced hostname is set, a '?' will be returned instead.",
+"df": "ip",
+"s": "run",
+"c": "Redis cluster",
+"f": "redis.conf",
+"l": 2027,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2027"
+},
+{
+"n": "propagation-error-behavior",
+"d": "The propagation error behavior controls how Redis will behave when it is unable to handle a command being processed in the replication stream from a master or processed while reading from an AOF file. Errors that occur during propagation are unexpected, and can cause data inconsistency. However, there are edge cases in earlier versions of Redis where it was possible for the server to replicate or persist commands that would fail on future versions. For this reason the default behavior is to ignore such errors and continue processing commands.",
+"df": "ignore",
+"s": "run",
+"c": "Replication",
+"f": "redis.conf",
+"l": 874,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L874"
+},
+{
+"n": "shutdown-on-sigint",
+"d": "When Redis receives a SIGINT or SIGTERM, shutdown is initiated and by default an RDB snapshot is written to disk in a blocking operation if save points are configured. The options used on signaled shutdown can include the following values: default: Saves RDB snapshot only if save points are configured. Waits for lagging replicas to catch up. save: Forces a DB saving operation even if no save points are configured. nosave: Prevents DB saving operation even if one or more save points are configured. now: Skips waiting for lagging replicas. force: Ignores any errors that would normally prevent the server from exiting.",
+"df": "default",
+"s": "run",
+"c": "Shutdown",
+"f": "redis.conf",
+"l": 1780,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1780"
+},
+{
+"n": "shutdown-on-sigterm",
+"d": "When Redis receives a SIGINT or SIGTERM, shutdown is initiated and by default an RDB snapshot is written to disk in a blocking operation if save points are configured. The options used on signaled shutdown can include the following values: default: Saves RDB snapshot only if save points are configured. Waits for lagging replicas to catch up. save: Forces a DB saving operation even if no save points are configured. nosave: Prevents DB saving operation even if one or more save points are configured. now: Skips waiting for lagging replicas. force: Ignores any errors that would normally prevent the server from exiting.",
+"df": "default",
+"s": "run",
+"c": "Shutdown",
+"f": "redis.conf",
+"l": 1781,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1781"
+},
+{
+"n": "io-threads-client-types",
+"d": "Select the client types eligible for I/O threads. Multiple values can be combined. Other clients remain on the main thread. Replication connections must also satisfy the usual synchronization and safety requirements. normal Ordinary client connections. replica Downstream replica connections, compressed or not. master Upstream master connections, compressed or not. replication Both replica and master. replica-compressed Compressed downstream replica connections. master-compressed Compressed upstream master connections. replication-compressed Both replica-compressed and master-compressed. all All of the above (the default).",
+"df": "all",
+"s": "start",
+"c": "Threaded i/o",
+"f": "redis.conf",
+"l": 1479,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1479"
+},
+{
+"n": "databases",
+"d": "Set the number of databases. The default database is DB 0, you can select a different one on a per-connection basis using SELECT <dbid> where dbid is a number between 0 and 'databases'-1",
+"df": "16",
+"s": "start",
+"c": "General",
+"f": "redis.conf",
+"l": 475,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L475"
+},
+{
+"n": "port",
+"d": "Accept connections on the specified port, default is 6379 (IANA #815344). If port 0 is specified Redis will not listen on a TCP socket.",
+"df": "6379",
+"s": "run",
+"c": "Network",
+"f": "redis.conf",
+"l": 139,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L139"
+},
+{
+"n": "io-threads",
+"d": "Redis is mostly single threaded, however there are certain threaded operations such as UNLINK, slow I/O accesses and other things that are performed on side threads. Now it is also possible to handle Redis clients socket reads and writes in different I/O threads. Since especially writing is so slow, normally Redis users use pipelining in order to speed up the Redis performances per core, and spawn multiple instances in order to scale more. Using I/O threads it is possible to easily speedup several times Redis without resorting to pipelining nor sharding of the instance.",
+"df": "1",
+"s": "start",
+"c": "Threaded i/o",
+"f": "redis.conf",
+"l": 1444,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1444"
+},
+{
+"n": "auto-aof-rewrite-percentage",
+"d": "Automatic rewrite of the append only file. Redis is able to automatically rewrite the log file implicitly calling BGREWRITEAOF when the AOF log size grows by the specified percentage. This is how it works: Redis remembers the size of the AOF file after the latest rewrite (if no rewrite has happened since the restart, the size of the AOF at startup is used). This base size is compared to the current size. If the current size is bigger than the specified percentage, the rewrite is triggered. Also you need to specify a minimal size for the AOF file to be rewritten, this is useful to avoid rewriting the AOF file even if the percentage increase is reached but it is still pretty small.",
+"df": "100",
+"s": "run",
+"c": "Append only mode",
+"f": "redis.conf",
+"l": 1651,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1651"
+},
+{
+"n": "cluster-replica-validity-factor",
+"d": "A replica of a failing master will avoid to start a failover if its data looks too old. There is no simple way for a replica to actually have an exact measure of its \"data age\", so the following two checks are performed: 1) If there are multiple replicas able to failover, they exchange messages in order to try to give an advantage to the replica with the best replication offset (more data from the master processed). Replicas will try to get their rank by offset, and apply to the start of the failover a delay proportional to their rank.",
+"df": "10",
+"s": "run",
+"c": "Redis cluster",
+"f": "redis.conf",
+"l": 1909,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1909"
+},
+{
+"n": "list-max-listpack-size",
+"d": "Lists are also encoded in a special way to save a lot of space. The number of entries allowed per internal list node can be specified as a fixed maximum size or a maximum number of elements. For a fixed maximum size, use -5 through -1, meaning: -5: max size: 64 Kb <-- not recommended for normal workloads -4: max size: 32 Kb <-- not recommended -3: max size: 16 Kb <-- probably not recommended -2: max size: 8 Kb <-- good -1: max size: 4 Kb <-- good Positive numbers mean store up to _exactly_ that number of elements per list node. The highest performing option is usually -2 (8 Kb size) or -1 (4 Kb size), but if your use case is unique, adjust the settings as necessary.",
+"df": "-2",
+"s": "run",
+"c": "Advanced config",
+"f": "redis.conf",
+"l": 2372,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2372"
+},
+{
+"n": "tcp-keepalive",
+"d": "TCP keepalive. If non-zero, use SO_KEEPALIVE to send TCP ACKs to clients in absence of communication. This is useful for two reasons: 1) Detect dead peers. 2) Force network equipment in the middle to consider the connection to be alive. On Linux, the specified value (in seconds) is the period used to send ACKs. Note that to close the connection the double of the time is needed. On other kernels the period depends on the kernel configuration. A reasonable value for this option is 300 seconds, which is the new Redis default starting with Redis 3.2.1.",
+"df": "300",
+"s": "run",
+"c": "Network",
+"f": "redis.conf",
+"l": 177,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L177"
+},
+{
+"n": "cluster-migration-barrier",
+"d": "Cluster replicas are able to migrate to orphaned masters, that are masters that are left without working replicas. This improves the cluster ability to resist to failures as otherwise an orphaned master can't be failed over in case of failure if it has no working replicas. Replicas migrate to orphaned masters only if there are still at least a given number of other working replicas for their old master. This number is the \"migration barrier\". A migration barrier of 1 means that a replica will migrate only if there is at least 1 other working replica for its master and so forth. It usually reflects the number of replicas you want for every master in your cluster.",
+"df": "1",
+"s": "run",
+"c": "Redis cluster",
+"f": "redis.conf",
+"l": 1929,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1929"
+},
+{
+"n": "active-defrag-cycle-min",
+"d": "Minimal effort for defrag in CPU percentage, to be used when the lower threshold is reached",
+"df": "1",
+"s": "run",
+"c": "Active defragmentation",
+"f": "redis.conf",
+"l": 2850,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2850"
+},
+{
+"n": "active-defrag-cycle-max",
+"d": "Maximal effort for defrag in CPU percentage, to be used when the upper threshold is reached",
+"df": "25",
+"s": "run",
+"c": "Active defragmentation",
+"f": "redis.conf",
+"l": 2854,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2854"
+},
+{
+"n": "active-defrag-threshold-lower",
+"d": "Minimum percentage of fragmentation to start active defrag. This value should be less than active-defrag-threshold-upper. Otherwise, active defrag will use the maximum CPU effort once this threshold is reached.",
+"df": "10",
+"s": "run",
+"c": "Active defragmentation",
+"f": "redis.conf",
+"l": 2843,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2843"
+},
+{
+"n": "active-defrag-threshold-upper",
+"d": "Maximum percentage of fragmentation at which we use maximum effort",
+"df": "100",
+"s": "run",
+"c": "Active defragmentation",
+"f": "redis.conf",
+"l": 2846,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2846"
+},
+{
+"n": "lfu-log-factor",
+"d": "Redis LFU eviction (see maxmemory setting) can be tuned. However it is a good idea to start with the default settings and only change them after investigating how to improve the performances and how the keys LFU change over time, which is possible to inspect via the OBJECT FREQ command. There are two tunable parameters in the Redis LFU implementation: the counter logarithm factor and the counter decay time. It is important to understand what the two parameters mean before changing them.",
+"df": "10",
+"s": "run",
+"c": "Advanced config",
+"f": "redis.conf",
+"l": 2771,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2771"
+},
+{
+"n": "lfu-decay-time",
+"d": "Redis LFU eviction (see maxmemory setting) can be tuned. However it is a good idea to start with the default settings and only change them after investigating how to improve the performances and how the keys LFU change over time, which is possible to inspect via the OBJECT FREQ command. There are two tunable parameters in the Redis LFU implementation: the counter logarithm factor and the counter decay time. It is important to understand what the two parameters mean before changing them.",
+"df": "1",
+"s": "run",
+"c": "Advanced config",
+"f": "redis.conf",
+"l": 2772,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2772"
+},
+{
+"n": "replica-priority",
+"d": "The replica priority is an integer number published by Redis in the INFO output. It is used by Redis Sentinel in order to select a replica to promote into a master if the master is no longer working correctly. A replica with a low priority number is considered better for promotion, so for instance if there are three replicas with priority 10, 100, 25 Sentinel will pick the one with priority 10, that is the lowest. However a special priority of 0 marks the replica as not able to perform the role of master, so a replica with priority of 0 will never be selected by Redis Sentinel for promotion. By default the priority is 100.",
+"df": "100",
+"s": "run",
+"c": "Replication",
+"f": "redis.conf",
+"l": 858,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L858"
+},
+{
+"n": "repl-diskless-sync-delay",
+"d": "When diskless replication is enabled, it is possible to configure the delay the server waits in order to spawn the child that transfers the RDB via socket to the replicas. This is important since once the transfer starts, it is not possible to serve new replicas arriving, that will be queued for the next RDB transfer, so the server waits a delay in order to let more replicas arrive. The delay is specified in seconds, and by default is 5 seconds. To disable it entirely just set it to 0 seconds and the transfer will start ASAP.",
+"df": "5",
+"s": "run",
+"c": "Replication",
+"f": "redis.conf",
+"l": 724,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L724"
+},
+{
+"n": "maxmemory-samples",
+"d": "LRU, LFU and minimal TTL algorithms are not precise algorithms but approximated algorithms (in order to save memory), so you can tune it for speed or accuracy. By default Redis will check five keys and pick the one that was used least recently, you can change the sample size using the following configuration directive. The default of 5 produces good enough results. 10 Approximates very closely true LRU but costs more CPU. 3 is faster but not very accurate. The maximum value that can be set is 64.",
+"df": "5",
+"s": "run",
+"c": "Memory management",
+"f": "redis.conf",
+"l": 1311,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1311"
+},
+{
+"n": "maxmemory-eviction-tenacity",
+"d": "Eviction processing is designed to function well with the default setting. If there is an unusually large amount of write traffic, this value may need to be increased. Decreasing this value may reduce latency at the risk of eviction processing effectiveness 0 = minimum latency, 10 = default, 100 = process without regard to latency",
+"df": "10",
+"s": "run",
+"c": "Memory management",
+"f": "redis.conf",
+"l": 1319,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1319"
+},
+{
+"n": "timeout",
+"d": "Close the connection after a client is idle for N seconds (0 to disable)",
+"df": "0",
+"s": "run",
+"c": "Network",
+"f": "redis.conf",
+"l": 160,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L160"
+},
+{
+"n": "replica-announce-port",
+"d": "A Redis master is able to list the address and port of the attached replicas in different ways. For example the \"INFO replication\" section offers this information, which is used, among other tools, by Redis Sentinel in order to discover replica instances. Another place where this info is available is in the output of the \"ROLE\" command of a master. The listed IP address and port normally reported by a replica is obtained in the following way: IP: The address is auto detected by checking the peer address of the socket used by the replica to connect with the master.",
+"df": "0",
+"s": "run",
+"c": "Replication",
+"f": "redis.conf",
+"l": 959,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L959"
+},
+{
+"n": "tcp-backlog",
+"d": "TCP listen() backlog. In high requests-per-second environments you need a high backlog in order to avoid slow clients connection issues. Note that the Linux kernel will silently truncate it to the value of /proc/sys/net/core/somaxconn so make sure to raise both the value of somaxconn and tcp_max_syn_backlog in order to get the desired effect.",
+"df": "511",
+"s": "start",
+"c": "Network",
+"f": "redis.conf",
+"l": 148,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L148"
+},
+{
+"n": "cluster-port",
+"d": "The cluster port is the port that the cluster bus will listen for inbound connections on. When set to the default value, 0, it will be bound to the command port + 10000. Setting this value requires you to specify the cluster bus port when executing cluster meet.",
+"df": "0",
+"s": "start",
+"c": "Redis cluster",
+"f": "redis.conf",
+"l": 1832,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1832"
+},
+{
+"n": "cluster-announce-bus-port",
+"d": "In certain deployments, Redis Cluster nodes address discovery fails, because addresses are NAT-ted or because ports are forwarded (the typical case is Docker and other containers). In order to make Redis Cluster working in such environments, a static configuration where each node knows its public address is needed. The following four options are used for this scope, and are: * cluster-announce-ip * cluster-announce-port * cluster-announce-tls-port * cluster-announce-bus-port",
+"df": "0",
+"s": "run",
+"c": "Cluster docker/nat support",
+"f": "redis.conf",
+"l": 2143,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2143"
+},
+{
+"n": "cluster-announce-port",
+"d": "In certain deployments, Redis Cluster nodes address discovery fails, because addresses are NAT-ted or because ports are forwarded (the typical case is Docker and other containers). In order to make Redis Cluster working in such environments, a static configuration where each node knows its public address is needed. The following four options are used for this scope, and are: * cluster-announce-ip * cluster-announce-port * cluster-announce-tls-port * cluster-announce-bus-port",
+"df": "0",
+"s": "run",
+"c": "Cluster docker/nat support",
+"f": "redis.conf",
+"l": 2142,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2142"
+},
+{
+"n": "cluster-announce-tls-port",
+"d": "In certain deployments, Redis Cluster nodes address discovery fails, because addresses are NAT-ted or because ports are forwarded (the typical case is Docker and other containers). In order to make Redis Cluster working in such environments, a static configuration where each node knows its public address is needed. The following four options are used for this scope, and are: * cluster-announce-ip * cluster-announce-port * cluster-announce-tls-port * cluster-announce-bus-port",
+"df": "0",
+"s": "run",
+"c": "Cluster docker/nat support",
+"f": "redis.conf",
+"l": 2141,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2141"
+},
+{
+"n": "repl-timeout",
+"d": "The following option sets the replication timeout for: 1) Bulk transfer I/O during SYNC, from the point of view of replica. 2) Master timeout from the point of view of replicas (data, pings). 3) Replica timeout from the point of view of masters (REPLCONF ACK pings). It is important to make sure that this value is greater than the value specified for repl-ping-replica-period otherwise a timeout will be detected every time there is low traffic between the master and the replica. The default value is 60 seconds.",
+"df": "60",
+"s": "run",
+"c": "Replication",
+"f": "redis.conf",
+"l": 784,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L784"
+},
+{
+"n": "repl-ping-replica-period",
+"d": "Master send PINGs to its replicas in a predefined interval. It's possible to change this interval with the repl-ping-replica-period option. The default value is 10 seconds.",
+"df": "10",
+"s": "run",
+"c": "Replication",
+"f": "redis.conf",
+"l": 771,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L771"
+},
+{
+"n": "list-compress-depth",
+"d": "Lists may also be compressed. Compress depth is the number of quicklist ziplist nodes from *each* side of the list to *exclude* from compression. The head and tail of the list are always uncompressed for fast push/pop operations. Settings are: 0: disable all list compression 1: depth 1 means \"don't start compressing until after 1 node into the list, going from either the head or tail\" So: [head]->node->node->...->node->[tail] [head], [tail] will always be uncompressed; inner nodes will compress. 2: [head]->[next]->node->node->...->node->[prev]->[tail] 2 here means: don't compress head or head->next or tail->prev or tail, but compress all nodes between them.",
+"df": "0",
+"s": "run",
+"c": "Advanced config",
+"f": "redis.conf",
+"l": 2388,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2388"
+},
+{
+"n": "active-expire-effort",
+"d": "Redis reclaims expired keys in two ways: upon access when those keys are found to be expired, and also in background, in what is called the \"active expire key\". The key space is slowly and interactively scanned looking for expired keys to reclaim, so that it is possible to free memory of keys that are expired and will never be accessed again in a short time.",
+"df": "1",
+"s": "run",
+"c": "Memory management",
+"f": "redis.conf",
+"l": 1356,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1356"
+},
+{
+"n": "hz",
+"d": "Redis calls an internal function to perform many background tasks, like closing connections of clients in timeout, purging expired keys that are never requested, and so forth. Not all tasks are performed with the same frequency, but Redis checks for tasks to perform according to the specified \"hz\" value. By default \"hz\" is set to 10. Raising the value will use more CPU when Redis is idle, but at the same time will make Redis more responsive when there are many keys expiring at the same time, and timeouts may be handled with more precision.",
+"df": "10",
+"s": "run",
+"c": "Advanced config",
+"f": "redis.conf",
+"l": 2693,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2693"
+},
+{
+"n": "min-replicas-to-write",
+"d": "It is possible for a master to stop accepting writes if there are less than N replicas connected, having a lag less or equal than M seconds. The N replicas need to be in \"online\" state. The lag in seconds, that must be <= the specified value, is calculated from the last ping received from the replica, that is usually sent every second. This option does not GUARANTEE that N replicas will accept the write, but will limit the window of exposure for lost writes in case not enough replicas are available, to the specified number of seconds. For example to require at least 3 replicas with a lag <= 10 seconds use:",
+"df": "0",
+"s": "run",
+"c": "Replication",
+"f": "redis.conf",
+"l": 911,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L911"
+},
+{
+"n": "min-replicas-max-lag",
+"d": "It is possible for a master to stop accepting writes if there are less than N replicas connected, having a lag less or equal than M seconds. The N replicas need to be in \"online\" state. The lag in seconds, that must be <= the specified value, is calculated from the last ping received from the replica, that is usually sent every second. This option does not GUARANTEE that N replicas will accept the write, but will limit the window of exposure for lost writes in case not enough replicas are available, to the specified number of seconds. For example to require at least 3 replicas with a lag <= 10 seconds use:",
+"df": "10",
+"s": "run",
+"c": "Replication",
+"f": "redis.conf",
+"l": 912,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L912"
+},
+{
+"n": "shutdown-timeout",
+"d": "Maximum time to wait for replicas when shutting down, in seconds. During shut down, a grace period allows any lagging replicas to catch up with the latest replication offset before the master exists. This period can prevent data loss, especially for deployments without configured disk backups. The 'shutdown-timeout' value is the grace period's duration in seconds. It is only applicable when the instance has replicas. To disable the feature, set the value to 0.",
+"df": "10",
+"s": "run",
+"c": "Shutdown",
+"f": "redis.conf",
+"l": 1765,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1765"
+},
+{
+"n": "repl-diskless-sync-max-replicas",
+"d": "When diskless replication is enabled with a delay, it is possible to let the replication start before the maximum delay is reached if the maximum number of replicas expected have connected. Default of 0 means that the maximum is not defined and Redis will wait the full delay.",
+"df": "0",
+"s": "run",
+"c": "Replication",
+"f": "redis.conf",
+"l": 730,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L730"
+},
+{
+"n": "cluster-compatibility-sample-ratio",
+"d": "This configuration defines the sampling ratio (0-100) for checking command compatibility in cluster mode. When a command is executed, it is sampled at the specified ratio to determine if it complies with Redis cluster constraints, such as cross-slot restrictions. - A value of 0 means no commands are sampled for compatibility checks. - A value of 100 means all commands are checked. - Intermediate values (e.g., 10) mean that approximately 10% of the commands are randomly selected for compatibility verification. Higher sampling ratios may introduce additional performance overhead, especially under high QPS. The default value is 0 (no sampling).",
+"df": "0",
+"s": "run",
+"c": "Redis cluster",
+"f": "redis.conf",
+"l": 2042,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2042"
+},
+{
+"n": "lookahead",
+"d": "Defines how many commands in each client pipeline to decode and prefetch",
+"df": "16",
+"s": "run",
+"c": "Advanced config",
+"f": "redis.conf",
+"l": 2579,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2579"
+},
+{
+"n": "slowlog-entry-max-argc",
+"d": "When a command is written to the slowlog we check how many arguments it has and if it has more than slowlog-entry-max-argc we trim the excess ones. The last of the non-trimmed arguments is overwritten with an info string about how many args were trimmed. That's why slowlog-entry-max-argc has minimum value of 2, so we can always preserve the command name. Moreover, each individual argument string is also trimmed depending on slowlog-entry-max-string-len. Default values:",
+"df": "32",
+"s": "run",
+"c": "Slow log",
+"f": "redis.conf",
+"l": 2177,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2177"
+},
+{
+"n": "repl-compression",
+"d": "Compression related configs. Compression is disabled by default, unless redis is build with BUILD_COMPRESSION=yes, hence why the configs are commented out. Enable client compression for replication at specified level when connecting to master 0-22 (0 for disabled compression). Currently only zstd compression lib is supported hence the compression values 1-22 are related to it. Requires io-threads > 1.",
+"df": "0",
+"s": "start",
+"c": "Replication",
+"f": "redis.conf",
+"l": 926,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L926"
+},
+{
+"n": "repl-compression-max-latency",
+"d": "Compression related configs. Compression is disabled by default, unless redis is build with BUILD_COMPRESSION=yes, hence why the configs are commented out. Enable client compression for replication at specified level when connecting to master 0-22 (0 for disabled compression). Currently only zstd compression lib is supported hence the compression values 1-22 are related to it. Requires io-threads > 1. repl-compression 0 When compression is enabled specify maximum latency in ms before the compressed data is flushed and send to the socket.",
+"df": "100",
+"s": "run",
+"c": "Replication",
+"f": "redis.conf",
+"l": 930,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L930"
+},
+{
+"n": "maxclients",
+"d": "Set the max number of connected clients at the same time. By default this limit is set to 10000 clients, however if the Redis server is not able to configure the process file limit to allow for the specified limit the max number of allowed clients is set to the current file limit minus 32 (as Redis reserves a few file descriptors for internal uses). Once the limit is reached Redis will close all the new connections sending an error 'max number of clients reached'.",
+"df": "10000",
+"s": "run",
+"c": "Clients",
+"f": "redis.conf",
+"l": 1234,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1234"
+},
+{
+"n": "unixsocketperm",
+"d": "Unix socket. Specify the path for the Unix socket that will be used to listen for incoming connections. There is no default, so Redis will not listen on a unix socket when not specified.",
+"df": "0",
+"s": "start",
+"c": "Network",
+"f": "redis.conf",
+"l": 157,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L157"
+},
+{
+"n": "socket-mark-id",
+"d": "Apply OS-specific mechanism to mark the listening socket with the specified ID, to support advanced routing and filtering capabilities. On Linux, the ID represents a connection mark. On FreeBSD, the ID represents a socket cookie ID. On OpenBSD, the ID represents a route table ID. The default value is 0, which implies no marking is required.",
+"df": "0",
+"s": "start",
+"c": "Network",
+"f": "redis.conf",
+"l": 187,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L187"
+},
+{
+"n": "max-new-connections-per-cycle",
+"d": "The maximum number of new client connections accepted per event-loop cycle. This configuration is set independently for TLS connections. By default, up to 10 new connection will be accepted per event-loop cycle for normal connections and up to 1 new connection per event-loop cycle for TLS connections. Adjusting this to a larger number can slightly improve efficiency for new connections at the risk of causing timeouts for regular commands on established connections. It is not advised to change this without ensuring that all clients have limited connection pools and exponential backoff in the case of command/connection timeouts.",
+"df": "10",
+"s": "run",
+"c": "Advanced config",
+"f": "redis.conf",
+"l": 2790,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2790"
+},
+{
+"n": "max-new-tls-connections-per-cycle",
+"d": "The maximum number of new client connections accepted per event-loop cycle. This configuration is set independently for TLS connections. By default, up to 10 new connection will be accepted per event-loop cycle for normal connections and up to 1 new connection per event-loop cycle for TLS connections. Adjusting this to a larger number can slightly improve efficiency for new connections at the risk of causing timeouts for regular commands on established connections. It is not advised to change this without ensuring that all clients have limited connection pools and exponential backoff in the case of command/connection timeouts.",
+"df": "1",
+"s": "run",
+"c": "Advanced config",
+"f": "redis.conf",
+"l": 2791,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2791"
+},
+{
+"n": "array-slice-size",
+"d": "Arrays use a sliced directory structure for O(1) access. The slice size controls the granularity of memory allocation - each slice covers a range of indices. Must be a power of two between 256 and 65536. Smaller slices (1024-2048): Better for sparse data with large gaps between indices, or many small arrays. Uses less memory per slice but more directory entries. Larger slices (8192-16384): Better for dense/contiguous data. Fewer directory entries but may waste memory if data is sparse within slices. Default 4096 works well for mixed workloads. If you change this setting via CONFIG SET, existing arrays retain their original slice size.",
+"df": "4096",
+"s": "run",
+"c": "Advanced config",
+"f": "redis.conf",
+"l": 2493,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2493"
+},
+{
+"n": "array-sparse-kmax",
+"d": "Arrays start with sparse slices (sorted key-value pairs) for memory efficiency when elements are scattered. When a sparse slice exceeds array-sparse-kmax entries, it promotes to a dense slice (direct array). When a dense slice's element count drops below array-sparse-kmin and demotion would save memory, it demotes back to sparse. Set kmax to 0 to disable sparse encoding entirely. Set kmin to 0 if you never want dense slices to be demoted to sparse (useful when in your work load arrays reach an almost empty state to be filled again and so forth).",
+"df": "10",
+"s": "run",
+"c": "Advanced config",
+"f": "redis.conf",
+"l": 2503,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2503"
+},
+{
+"n": "array-sparse-kmin",
+"d": "Arrays start with sparse slices (sorted key-value pairs) for memory efficiency when elements are scattered. When a sparse slice exceeds array-sparse-kmax entries, it promotes to a dense slice (direct array). When a dense slice's element count drops below array-sparse-kmin and demotion would save memory, it demotes back to sparse. Set kmax to 0 to disable sparse encoding entirely. Set kmin to 0 if you never want dense slices to be demoted to sparse (useful when in your work load arrays reach an almost empty state to be filled again and so forth).",
+"df": "5",
+"s": "run",
+"c": "Advanced config",
+"f": "redis.conf",
+"l": 2504,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2504"
+},
+{
+"n": "active-defrag-max-scan-fields",
+"d": "Maximum number of set/hash/zset/list fields that will be processed from the main dictionary scan",
+"df": "1000",
+"s": "run",
+"c": "Active defragmentation",
+"f": "redis.conf",
+"l": 2858,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2858"
+},
+{
+"n": "slowlog-max-len",
+"d": "There is no limit to this length. Just be aware that it will consume memory. You can reclaim memory used by the slow log with SLOWLOG RESET.",
+"df": "128",
+"s": "run",
+"c": "Slow log",
+"f": "redis.conf",
+"l": 2167,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2167"
+},
+{
+"n": "slowlog-entry-max-string-len",
+"d": "When a command is written to the slowlog we check how many arguments it has and if it has more than slowlog-entry-max-argc we trim the excess ones. The last of the non-trimmed arguments is overwritten with an info string about how many args were trimmed. That's why slowlog-entry-max-argc has minimum value of 2, so we can always preserve the command name. Moreover, each individual argument string is also trimmed depending on slowlog-entry-max-string-len. Default values:",
+"df": "128",
+"s": "run",
+"c": "Slow log",
+"f": "redis.conf",
+"l": 2178,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2178"
+},
+{
+"n": "acllog-max-len",
+"d": "ACL LOG The ACL Log tracks failed commands and authentication events associated with ACLs. The ACL Log is useful to troubleshoot failed commands blocked by ACLs. The ACL Log is stored in memory. You can reclaim memory with ACL LOG RESET. Define the maximum entry length of the ACL Log below.",
+"df": "128",
+"s": "run",
+"c": "Security",
+"f": "redis.conf",
+"l": 1155,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1155"
+},
+{
+"n": "busy-reply-threshold",
+"d": "Maximum time in milliseconds for EVAL scripts, functions and in some cases modules' commands before Redis can start processing or rejecting other clients. If the maximum execution time is reached Redis will start to reply to most commands with a BUSY error. In this state Redis will only allow a handful of commands to be executed. For instance, SCRIPT KILL, FUNCTION KILL, SHUTDOWN NOSAVE and possibly some module specific 'allow-busy' commands.",
+"df": "5000",
+"s": "run",
+"c": "Non-deterministic long blocking commands",
+"f": "redis.conf",
+"l": 1805,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1805"
+},
+{
+"n": "cluster-node-timeout",
+"d": "Cluster node timeout is the amount of milliseconds a node must be unreachable for it to be considered in failure state. Most other internal time limits are a multiple of the node timeout.",
+"df": "15000",
+"s": "run",
+"c": "Redis cluster",
+"f": "redis.conf",
+"l": 1827,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1827"
+},
+{
+"n": "cluster-slot-migration-handoff-max-lag-bytes",
+"d": "This config controls the maximum acceptable lag in bytes between source and destination nodes during slot migration before triggering the slot handoff phase. If the remaining replication stream size falls below this threshold, the source node pauses writes and then signals destination that it can take over the slot ownership after draining the remaining replication stream. A smaller value means potentially shorter write pause duration, but it may take longer for the destination to catch up. A larger value means handoff can be triggered earlier, but the write pause may potentially be longer.",
+"df": "1mb",
+"s": "run",
+"c": "Redis cluster",
+"f": "redis.conf",
+"l": 2101,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2101"
+},
+{
+"n": "cluster-slot-migration-write-pause-timeout",
+"d": "Slot migration write pause timeout controls how long the source node will pause write operations during slot migration handoff phase. This usually finishes in a few milliseconds, depending on traffic and load. When the source node pauses writes to allow the destination to catch up and take the ownership of the slots, this timeout prevents writes from being blocked indefinitely. If the destination node fails to complete the slot ownership takeover within this timeout, the source node will resume accepting writes and assume the migration task is failed. This prevents the source node from being permanently blocked if the destination node becomes unresponsive or fails during migration.",
+"df": "10000",
+"s": "run",
+"c": "Redis cluster",
+"f": "redis.conf",
+"l": 2089,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2089"
+},
+{
+"n": "slowlog-log-slower-than",
+"d": "The following time is expressed in microseconds, so 1000000 is equivalent to one second. Note that a negative number disables the slow log, while a value of zero forces the logging of every command.",
+"df": "10000",
+"s": "run",
+"c": "Slow log",
+"f": "redis.conf",
+"l": 2163,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2163"
+},
+{
+"n": "latency-monitor-threshold",
+"d": "The Redis latency monitoring subsystem samples different operations at runtime in order to collect data related to possible sources of latency of a Redis instance. Via the LATENCY command this information is available to the user that can print graphs and obtain reports. The system only logs operations that were performed in a time equal or greater than the amount of milliseconds specified via the latency-monitor-threshold configuration directive. When its value is set to zero, the latency monitor is turned off.",
+"df": "0",
+"s": "run",
+"c": "Latency monitor",
+"f": "redis.conf",
+"l": 2207,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2207"
+},
+{
+"n": "proto-max-bulk-len",
+"d": "In the Redis protocol, bulk requests, that are, elements representing single strings, are normally limited to 512 mb. However you can change this limit here, but must be 1mb or greater",
+"df": "512mb",
+"s": "run",
+"c": "Advanced config",
+"f": "redis.conf",
+"l": 2604,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2604"
+},
+{
+"n": "stream-node-max-entries",
+"d": "Streams macro node max size / items. The stream data structure is a radix tree of big nodes that encode multiple items inside. Using this configuration it is possible to configure how big a single node can be in bytes, and the maximum number of items it may contain before switching to a new node when appending new stream entries. If any of the following settings are set to zero, the limit is ignored, so for instance it is possible to set just a max entries limit by setting max-bytes to 0 and max-entries to the desired value.",
+"df": "100",
+"s": "run",
+"c": "Advanced config",
+"f": "redis.conf",
+"l": 2433,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2433"
+},
+{
+"n": "stream-idmp-duration",
+"d": "Redis Streams support Idempotent Message Producer (IDMP) tracking to prevent duplicate message delivery. When producers send messages with IDMP identifiers (using XADD with IDMP or IDMPAUTO parameters), Redis tracks these identifiers to detect and reject duplicates within a configurable time window. stream-idmp-duration: Specifies how long (in seconds) Redis should remember IDMP identifiers for duplicate detection. After this duration expires, old identifiers are automatically removed. This prevents unbounded memory growth while allowing reasonable duplicate detection windows. Valid range: 1 to 86400 seconds (1 second to 24 hours) Default: 100 seconds",
+"df": "100",
+"s": "run",
+"c": "Advanced config",
+"f": "redis.conf",
+"l": 2456,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2456"
+},
+{
+"n": "stream-idmp-maxsize",
+"d": "Redis Streams support Idempotent Message Producer (IDMP) tracking to prevent duplicate message delivery. When producers send messages with IDMP identifiers (using XADD with IDMP or IDMPAUTO parameters), Redis tracks these identifiers to detect and reject duplicates within a configurable time window. stream-idmp-duration: Specifies how long (in seconds) Redis should remember IDMP identifiers for duplicate detection. After this duration expires, old identifiers are automatically removed. This prevents unbounded memory growth while allowing reasonable duplicate detection windows. Valid range: 1 to 86400 seconds (1 second to 24 hours) Default: 100 seconds",
+"df": "100",
+"s": "run",
+"c": "Advanced config",
+"f": "redis.conf",
+"l": 2457,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2457"
+},
+{
+"n": "repl-backlog-size",
+"d": "Set the replication backlog size. The backlog is a buffer that accumulates replica data when replicas are disconnected for some time, so that when a replica wants to reconnect again, often a full resync is not needed, but a partial resync is enough, just passing the portion of data the replica missed while disconnected. The bigger the replication backlog, the longer the replica can endure the disconnect and later be able to perform a partial resynchronization. The backlog is only allocated if there is at least one replica connected.",
+"df": "1mb",
+"s": "run",
+"c": "Replication",
+"f": "redis.conf",
+"l": 812,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L812"
+},
+{
+"n": "replica-full-sync-buffer-limit",
+"d": "During a fullsync, the master may decide to send both the RDB file and the replication stream to the replica in parallel. This approach shifts the responsibility of buffering the replication stream to the replica during the fullsync process. The replica accumulates the replication stream data until the RDB file is fully loaded. Once the RDB delivery is completed and successfully loaded, the replica begins processing and applying the accumulated replication data to the db. The configuration below controls how much replication data the replica can accumulate during a fullsync.",
+"df": "0",
+"s": "run",
+"c": "Replication",
+"f": "redis.conf",
+"l": 843,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L843"
+},
+{
+"n": "maxmemory",
+"d": "Set a memory usage limit to the specified amount of bytes. When the memory limit is reached Redis will try to remove keys according to the eviction policy selected (see maxmemory-policy). If Redis can't remove keys according to the policy, or if the policy is set to 'noeviction', Redis will start to reply with errors to commands that would use more memory, like SET, LPUSH, and so on, and will continue to reply to read-only commands like GET. This option is usually useful when using Redis as an LRU or LFU cache, or to set a hard memory limit for an instance (using the 'noeviction' policy).",
+"df": "0",
+"s": "run",
+"c": "Memory management",
+"f": "redis.conf",
+"l": 1261,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1261"
+},
+{
+"n": "cluster-link-sendbuf-limit",
+"d": "Cluster link send buffer limit is the limit on the memory usage of an individual cluster bus link's send buffer in bytes. Cluster links would be freed if they exceed this limit. This is to primarily prevent send buffers from growing unbounded on links toward slow peers (E.g. PubSub messages being piled up). This limit is disabled by default. Enable this limit when 'mem_cluster_links' INFO field and/or 'send-buffer-allocated' entries in the 'CLUSTER LINKS` command output continuously increase. Minimum limit of 1gb is recommended so that cluster link buffer can fit in at least a single PubSub message by default. (client-query-buffer-limit default value is 1gb)",
+"df": "0",
+"s": "run",
+"c": "Redis cluster",
+"f": "redis.conf",
+"l": 1996,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1996"
+},
+{
+"n": "hash-max-listpack-entries",
+"d": "Hashes are encoded using a memory efficient data structure when they have a small number of entries, and the biggest entry does not exceed a given threshold. These thresholds can be configured using the following directives.",
+"df": "512",
+"s": "run",
+"c": "Advanced config",
+"f": "redis.conf",
+"l": 2291,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2291"
+},
+{
+"n": "hash-min-template-entries",
+"d": "Hashes that share the same set of field names can store those names once in a shared template instead of repeating them in every key, saving memory when many hashes use the same field set. A hash with at least this many fields is automatically converted to the template encoding on write. Hashes that use field expiration (e.g. HEXPIRE) are never converted, since templates target stable field sets. The default 0 disables automatic conversion.",
+"df": "0",
+"s": "run",
+"c": "Advanced config",
+"f": "redis.conf",
+"l": 2311,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2311"
+},
+{
+"n": "hash-max-template-entries",
+"d": "Upper bound for automatic template conversion. A hash with more fields than this is not converted to the template encoding, even if it meets hash-min-template-entries. This is useful to keep very wide hashes out of the shared template registry. The default 0 disables the upper bound. Like the minimum, this is applied lazily on the next write and never converts existing templates back.",
+"df": "0",
+"s": "run",
+"c": "Advanced config",
+"f": "redis.conf",
+"l": 2319,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2319"
+},
+{
+"n": "hash-rdb-load-min-template-entries",
+"d": "The two directives above convert hashes on the write path (HSET and friends). The two below convert hashes while an RDB is being loaded. They only do something when the RDB has no templates in it; if the RDB already contains templates, it is loaded as is and these are ignored. So this is a one-time conversion that lets an old RDB (saved before templates existed) gain the memory savings on load. This is mainly because of the hash-rdb-load-template-disassembly-threshold configuration described below, which allows Redis to disassemble inefficient templates. Limiting the conversion to the initial upgrade avoids repeatedly assembling and disassembling templates on every restart.",
+"df": "0",
+"s": "run",
+"c": "Advanced config",
+"f": "redis.conf",
+"l": 2338,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2338"
+},
+{
+"n": "hash-rdb-load-max-template-entries",
+"d": "The two directives above convert hashes on the write path (HSET and friends). The two below convert hashes while an RDB is being loaded. They only do something when the RDB has no templates in it; if the RDB already contains templates, it is loaded as is and these are ignored. So this is a one-time conversion that lets an old RDB (saved before templates existed) gain the memory savings on load. This is mainly because of the hash-rdb-load-template-disassembly-threshold configuration described below, which allows Redis to disassemble inefficient templates. Limiting the conversion to the initial upgrade avoids repeatedly assembling and disassembling templates on every restart.",
+"df": "0",
+"s": "run",
+"c": "Advanced config",
+"f": "redis.conf",
+"l": 2339,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2339"
+},
+{
+"n": "hash-rdb-load-template-disassembly-threshold",
+"d": "A template shared by only a few keys costs more memory than it saves. After the load-time conversion above, this is the minimum number of keys a template must have to be kept: at the end of the load, any template used by fewer keys than this is broken back into plain hashes.",
+"df": "0",
+"s": "run",
+"c": "Advanced config",
+"f": "redis.conf",
+"l": 2357,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2357"
+},
+{
+"n": "set-max-intset-entries",
+"d": "Sets have a special encoding when a set is composed of just strings that happen to be integers in radix 10 in the range of 64 bit signed integers. The following configuration setting sets the limit in the size of the set in order to use this special memory saving encoding.",
+"df": "512",
+"s": "run",
+"c": "Advanced config",
+"f": "redis.conf",
+"l": 2395,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2395"
+},
+{
+"n": "set-max-listpack-entries",
+"d": "Sets containing non-integer values are also encoded using a memory efficient data structure when they have a small number of entries, and the biggest entry does not exceed a given threshold. These thresholds can be configured using the following directives.",
+"df": "128",
+"s": "run",
+"c": "Advanced config",
+"f": "redis.conf",
+"l": 2401,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2401"
+},
+{
+"n": "set-max-listpack-value",
+"d": "Sets containing non-integer values are also encoded using a memory efficient data structure when they have a small number of entries, and the biggest entry does not exceed a given threshold. These thresholds can be configured using the following directives.",
+"df": "64",
+"s": "run",
+"c": "Advanced config",
+"f": "redis.conf",
+"l": 2402,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2402"
+},
+{
+"n": "zset-max-listpack-entries",
+"d": "Similarly to hashes and lists, sorted sets are also specially encoded in order to save a lot of space. This encoding is only used when the length and elements of a sorted set are below the following limits:",
+"df": "128",
+"s": "run",
+"c": "Advanced config",
+"f": "redis.conf",
+"l": 2407,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2407"
+},
+{
+"n": "active-defrag-ignore-bytes",
+"d": "Minimum amount of fragmentation waste to start active defrag",
+"df": "100mb",
+"s": "run",
+"c": "Active defragmentation",
+"f": "redis.conf",
+"l": 2838,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2838"
+},
+{
+"n": "hash-max-listpack-value",
+"d": "Hashes are encoded using a memory efficient data structure when they have a small number of entries, and the biggest entry does not exceed a given threshold. These thresholds can be configured using the following directives.",
+"df": "64",
+"s": "run",
+"c": "Advanced config",
+"f": "redis.conf",
+"l": 2292,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2292"
+},
+{
+"n": "stream-node-max-bytes",
+"d": "Streams macro node max size / items. The stream data structure is a radix tree of big nodes that encode multiple items inside. Using this configuration it is possible to configure how big a single node can be in bytes, and the maximum number of items it may contain before switching to a new node when appending new stream entries. If any of the following settings are set to zero, the limit is ignored, so for instance it is possible to set just a max entries limit by setting max-bytes to 0 and max-entries to the desired value.",
+"df": "4kb",
+"s": "run",
+"c": "Advanced config",
+"f": "redis.conf",
+"l": 2432,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2432"
+},
+{
+"n": "zset-max-listpack-value",
+"d": "Similarly to hashes and lists, sorted sets are also specially encoded in order to save a lot of space. This encoding is only used when the length and elements of a sorted set are below the following limits:",
+"df": "64",
+"s": "run",
+"c": "Advanced config",
+"f": "redis.conf",
+"l": 2408,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2408"
+},
+{
+"n": "hll-sparse-max-bytes",
+"d": "HyperLogLog sparse representation bytes limit. The limit includes the 16 bytes header. When a HyperLogLog using the sparse representation crosses this limit, it is converted into the dense representation. A value greater than 16000 is totally useless, since at that point the dense representation is more memory efficient. The suggested value is ~ 3000 in order to have the benefits of the space efficient encoding without slowing down too much PFADD, which is O(N) with the sparse encoding. The value can be raised to ~ 10000 when CPU is not a concern, but space is, and the data set is composed of many HyperLogLogs with cardinality in the 0 - 15000 range.",
+"df": "3000",
+"s": "run",
+"c": "Advanced config",
+"f": "redis.conf",
+"l": 2422,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2422"
+},
+{
+"n": "tracking-table-max-keys",
+"d": "Redis implements server assisted support for client side caching of values. This is implemented using an invalidation table that remembers, using a radix key indexed by key name, what clients have which keys. In turn this is used in order to send invalidation messages to clients. Please check this page to understand more about the feature: https://redis.io/docs/latest/develop/use/client-side-caching/",
+"df": "1000000",
+"s": "run",
+"c": "Keys tracking",
+"f": "redis.conf",
+"l": 995,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L995"
+},
+{
+"n": "client-query-buffer-limit",
+"d": "Client query buffers accumulate new commands. They are limited to a fixed amount by default in order to avoid that a protocol desynchronization (for instance due to a bug in the client) will lead to unbound memory usage in the query buffer. However you can configure it here if you have very special needs, such as a command with huge argument, or huge multi/exec requests or alike.",
+"df": "1gb",
+"s": "run",
+"c": "Advanced config",
+"f": "redis.conf",
+"l": 2576,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2576"
+},
+{
+"n": "maxmemory-clients",
+"d": "In some scenarios client connections can hog up memory leading to OOM errors or data eviction. To avoid this we can cap the accumulated memory used by all client connections (all pubsub and normal clients). Once we reach that limit connections will be dropped by the server freeing up memory. The server will attempt to drop the connections using the most memory first. We call this mechanism \"client eviction\". Client eviction is configured using the maxmemory-clients setting as follows: 0 - client eviction is disabled (default) A memory value can be used for the client eviction threshold, for example:",
+"df": "0",
+"s": "run",
+"c": "Advanced config",
+"f": "redis.conf",
+"l": 2593,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2593"
+},
+{
+"n": "repl-backlog-ttl",
+"d": "After a master has no connected replicas for some time, the backlog will be freed. The following option configures the amount of seconds that need to elapse, starting from the time the last replica disconnected, for the backlog buffer to be freed. Note that replicas never free the backlog for timeout, since they may be promoted to masters later, and should be able to correctly \"partially resynchronize\" with other replicas: hence they should always accumulate backlog. A value of 0 means to never release the backlog.",
+"df": "3600",
+"s": "run",
+"c": "Replication",
+"f": "redis.conf",
+"l": 825,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L825"
+},
+{
+"n": "backup-sealed-ttl",
+"d": "How long Redis keeps a sealed backup before automatically cleaning it up. The value is in seconds. A value of 0 disables automatic cleanup, so the backup files remain pinned until BACKUP CLEANUP is called explicitly. The default is 0 because the external backup process may need time to upload or copy the sealed files.",
+"df": "0",
+"s": "run",
+"c": "Backup / restore",
+"f": "redis.conf",
+"l": 1730,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1730"
+},
+{
+"n": "auto-aof-rewrite-min-size",
+"d": "Automatic rewrite of the append only file. Redis is able to automatically rewrite the log file implicitly calling BGREWRITEAOF when the AOF log size grows by the specified percentage. This is how it works: Redis remembers the size of the AOF file after the latest rewrite (if no rewrite has happened since the restart, the size of the AOF at startup is used). This base size is compared to the current size. If the current size is bigger than the specified percentage, the rewrite is triggered. Also you need to specify a minimal size for the AOF file to be rewritten, this is useful to avoid rewriting the AOF file even if the percentage increase is reached but it is still pretty small.",
+"df": "64mb",
+"s": "run",
+"c": "Append only mode",
+"f": "redis.conf",
+"l": 1652,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1652"
+},
+{
+"n": "aof-load-corrupt-tail-max-size",
+"d": "An AOF file may be found to be corrupted at the end during the Redis startup process, when the AOF data gets loaded back into memory. This may happen when the system where Redis is running crashes. The aof-load-corrupt-tail-max-size option allows Redis to automatically recover from small amounts of corruption at the end of the AOF file by truncating the corrupted portion and continuing with startup. Set this to the maximum number of bytes of corruption you're willing to lose from the end of the AOF file. If the corrupted portion is larger than this value, Redis will refuse to start and require manual intervention.",
+"df": "0",
+"s": "run",
+"c": "Append only mode",
+"f": "redis.conf",
+"l": 1695,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1695"
+},
+{
+"n": "tls-port",
+"d": "By default, TLS/SSL is disabled. To enable it, the \"tls-port\" configuration directive can be used to define TLS-listening ports. To enable TLS on the default port, use:",
+"df": "0",
+"s": "run",
+"c": "Tls/ssl",
+"f": "redis.conf",
+"l": 196,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L196"
+},
+{
+"n": "tls-session-cache-size",
+"d": "Change the default number of TLS sessions cached. A zero value sets the cache to unlimited size. The default size is 20480.",
+"df": "20480",
+"s": "run",
+"c": "Tls/ssl",
+"f": "redis.conf",
+"l": 392,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L392"
+},
+{
+"n": "tls-session-cache-timeout",
+"d": "Change the default timeout of cached TLS sessions. The default timeout is 300 seconds.",
+"df": "300",
+"s": "run",
+"c": "Tls/ssl",
+"f": "redis.conf",
+"l": 397,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L397"
+},
+{
+"n": "tls-cluster",
+"d": "Enabling the following directive is what authenticates the Redis Cluster bus: every cluster bus peer then has to present a certificate that verifies against the configured CA. Note that, by default, a cluster node refuses to start with an unauthenticated bus: either enable it here or acknowledge the unauthenticated bus with \"cluster-bus-port-protected-mode no\". See the REDIS CLUSTER section.",
+"df": "no",
+"s": "run",
+"c": "Tls/ssl",
+"f": "redis.conf",
+"l": 286,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L286"
+},
+{
+"n": "tls-replication",
+"d": "By default, a Redis replica does not attempt to establish a TLS connection with its master. Use the following directive to enable TLS on replication links.",
+"df": "no",
+"s": "run",
+"c": "Tls/ssl",
+"f": "redis.conf",
+"l": 278,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L278"
+},
+{
+"n": "tls-auth-clients",
+"d": "By default, clients (including replica servers) on a TLS port are required to authenticate using valid client side certificates. If \"no\" is specified, client certificates are not required and not accepted. If \"optional\" is specified, client certificates are accepted and must be valid if provided, but are not required. This directive governs the client port only. The Redis Cluster bus always requires the peer to present a certificate that verifies against the configured CA, in both the accepting and the connecting direction, so relaxing this setting cannot weaken the cluster bus. See \"tls-cluster\" below, and \"cluster-bus-port-protected-mode\" in the REDIS CLUSTER section.",
+"df": "yes",
+"s": "run",
+"c": "Tls/ssl",
+"f": "redis.conf",
+"l": 253,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L253"
+},
+{
+"n": "tls-auth-clients-user",
+"d": "Automatically authenticate TLS clients as Redis users based on their certificates. If set to a field like \"CN\", the server will extract the corresponding field from the client's TLS certificate and attempt to find a Redis user with the same name. If a matching user is found, the client is automatically authenticated as that user during the TLS handshake. If no matching user is found, the client is connected as the unauthenticated default user. Set to \"off\" to disable automatic user authentication via certificate fields. Supported values: CN, off. Default: off. Matches certificate CN to Redis username (exact match only). Example: Cert CN=myapp -> authenticates as user \"myapp\"",
+"df": "off",
+"s": "run",
+"c": "Tls/ssl",
+"f": "redis.conf",
+"l": 271,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L271"
+},
+{
+"n": "tls-prefer-server-ciphers",
+"d": "When choosing a cipher, use the server's preference instead of the client preference. By default, the server follows the client's preference.",
+"df": "no",
+"s": "run",
+"c": "Tls/ssl",
+"f": "redis.conf",
+"l": 375,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L375"
+},
+{
+"n": "tls-session-caching",
+"d": "By default, TLS session caching is enabled to allow faster and less expensive reconnections by clients that support it. Use the following directive to disable caching. This disables the server side session cache only: session tickets, which carry the session state to the client, are still issued and accepted, so clients that support them keep resuming sessions. A session is resumed only on a connection with the same client certificate requirements as the one it was established on. With caching enabled, cached sessions and tickets alike expire after tls-session-cache-timeout; with caching disabled, a ticket is valid for OpenSSL's default of two hours.",
+"df": "yes",
+"s": "run",
+"c": "Tls/ssl",
+"f": "redis.conf",
+"l": 387,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L387"
+},
+{
+"n": "tls-cert-file",
+"d": "Configure a X.509 certificate and private key to use for authenticating the server to connected clients, masters or cluster peers. These files should be PEM formatted.",
+"df": null,
+"s": "run",
+"c": "Tls/ssl",
+"f": "redis.conf",
+"l": 202,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L202"
+},
+{
+"n": "tls-key-file",
+"d": "Configure a X.509 certificate and private key to use for authenticating the server to connected clients, masters or cluster peers. These files should be PEM formatted.",
+"df": null,
+"s": "run",
+"c": "Tls/ssl",
+"f": "redis.conf",
+"l": 203,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L203"
+},
+{
+"n": "tls-key-file-pass",
+"d": "If the key file is encrypted using a passphrase, it can be included here as well.",
+"df": null,
+"s": "run",
+"c": "Tls/ssl",
+"f": "redis.conf",
+"l": 208,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L208"
+},
+{
+"n": "tls-client-cert-file",
+"d": "Normally Redis uses the same certificate for both server functions (accepting connections) and client functions (replicating from a master, establishing cluster bus connections, etc.). Sometimes certificates are issued with attributes that designate them as client-only or server-only certificates. In that case it may be desired to use different certificates for incoming (server) and outgoing (client) connections. To do that, use the following directives:",
+"df": null,
+"s": "run",
+"c": "Tls/ssl",
+"f": "redis.conf",
+"l": 219,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L219"
+},
+{
+"n": "tls-client-key-file",
+"d": "Normally Redis uses the same certificate for both server functions (accepting connections) and client functions (replicating from a master, establishing cluster bus connections, etc.). Sometimes certificates are issued with attributes that designate them as client-only or server-only certificates. In that case it may be desired to use different certificates for incoming (server) and outgoing (client) connections. To do that, use the following directives:",
+"df": null,
+"s": "run",
+"c": "Tls/ssl",
+"f": "redis.conf",
+"l": 220,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L220"
+},
+{
+"n": "tls-client-key-file-pass",
+"d": "If the key file is encrypted using a passphrase, it can be included here as well.",
+"df": null,
+"s": "run",
+"c": "Tls/ssl",
+"f": "redis.conf",
+"l": 225,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L225"
+},
+{
+"n": "tls-dh-params-file",
+"d": "Configure a DH parameters file to enable Diffie-Hellman (DH) key exchange, required by older versions of OpenSSL (<3.0). Newer versions do not require this configuration and recommend against it.",
+"df": null,
+"s": "run",
+"c": "Tls/ssl",
+"f": "redis.conf",
+"l": 231,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L231"
+},
+{
+"n": "tls-ca-cert-file",
+"d": "Configure a CA certificate(s) bundle or directory to authenticate TLS/SSL clients and peers. Redis requires an explicit configuration of at least one of these, and will not implicitly use the system wide configuration.",
+"df": null,
+"s": "run",
+"c": "Tls/ssl",
+"f": "redis.conf",
+"l": 237,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L237"
+},
+{
+"n": "tls-ca-cert-dir",
+"d": "Configure a CA certificate(s) bundle or directory to authenticate TLS/SSL clients and peers. Redis requires an explicit configuration of at least one of these, and will not implicitly use the system wide configuration.",
+"df": null,
+"s": "run",
+"c": "Tls/ssl",
+"f": "redis.conf",
+"l": 238,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L238"
+},
+{
+"n": "tls-protocols",
+"d": "By default, only TLSv1.2 and TLSv1.3 are enabled and it is highly recommended that older formally deprecated versions are kept disabled to reduce the attack surface. You can explicitly specify TLS versions to support. Allowed values are case insensitive and include \"TLSv1\", \"TLSv1.1\", \"TLSv1.2\", \"TLSv1.3\" (OpenSSL >= 1.1.1) or any combination. To enable only TLSv1.2 and TLSv1.3, use:",
+"df": null,
+"s": "run",
+"c": "Tls/ssl",
+"f": "redis.conf",
+"l": 352,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L352"
+},
+{
+"n": "tls-ciphers",
+"d": "Configure allowed ciphers. See the ciphers(1ssl) manpage for more information about the syntax of this string. Note: this configuration applies only to <= TLSv1.2.",
+"df": null,
+"s": "run",
+"c": "Tls/ssl",
+"f": "redis.conf",
+"l": 359,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L359"
+},
+{
+"n": "tls-ciphersuites",
+"d": "Configure allowed TLSv1.3 ciphersuites. See the ciphers(1ssl) manpage for more information about the syntax of this string, and specifically for TLSv1.3 ciphersuites.",
+"df": null,
+"s": "run",
+"c": "Tls/ssl",
+"f": "redis.conf",
+"l": 365,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L365"
+},
+{
+"n": "tls-groups",
+"d": "Configure TLS group preferences. See the SSL_CTX_set1_groups_list(3ssl) manpage for more information about the syntax of this string.",
+"df": null,
+"s": "run",
+"c": "Tls/ssl",
+"f": "redis.conf",
+"l": 370,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L370"
+},
+{
+"n": "tls-expected-peer-name",
+"d": "Verify the peer certificate's identity on server-to-server TLS connections. By default, TLS validates only that a peer certificate chains to the trusted CA (tls-ca-cert-file / tls-ca-cert-dir); it does NOT check that the certificate belongs to the specific peer being contacted. This is safe when the CA is a dedicated, per-cluster CA, because every certificate it signs necessarily belongs to one of your own nodes. If instead you use a shared, organizational, or public CA, any holder of a certificate signed by that CA could impersonate a master/peer (for replication, cluster bus, or MIGRATE connections).",
+"df": null,
+"s": "run",
+"c": "Tls/ssl",
+"f": "redis.conf",
+"l": 343,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L343"
+},
+{
+"n": "dir",
+"d": "The working directory. The DB will be written inside this directory, with the filename specified above using the 'dbfilename' configuration directive. The Append Only File will also be created inside this directory. Note that you must specify a directory here, not a file name.",
+"df": "./",
+"s": "protected",
+"c": "Snapshotting",
+"f": "redis.conf",
+"l": 610,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L610"
+},
+{
+"n": "save",
+"d": "Save the DB to disk. Redis will save the DB if the given number of seconds elapsed and it surpassed the given number of write operations against the DB.",
+"df": "3600 1 300 100 60 10000",
+"s": "run",
+"c": "Snapshotting",
+"f": "redis.conf",
+"l": 522,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L522"
+},
+{
+"n": "client-output-buffer-limit",
+"d": "A client is immediately disconnected once the hard limit is reached, or if the soft limit is reached and remains reached for the specified number of seconds (continuously). So for instance if the hard limit is 32 megabytes and the soft limit is 16 megabytes / 10 seconds, the client will get disconnected immediately if the size of the output buffers reach 32 megabytes, but will also get disconnected if the client reaches 16 megabytes and continuously overcomes the limit for 10 seconds.",
+"df": "normal 0 0 0, replica 256mb 64mb 60, pubsub 32mb 8mb 60",
+"s": "run",
+"c": "Advanced config",
+"f": "redis.conf",
+"l": 2566,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2566"
+},
+{
+"n": "oom-score-adj-values",
+"d": "When oom-score-adj is used, this directive controls the specific values used for master, replica and background child processes. Values range -2000 to 2000 (higher means more likely to be killed). Unprivileged processes (not root, and without CAP_SYS_RESOURCE capabilities) can freely increase their value, but not decrease it below its initial settings. This means that setting oom-score-adj to \"relative\" and setting the oom-score-adj-values to positive values will always succeed.",
+"df": "0 200 800",
+"s": "run",
+"c": "Kernel oom control",
+"f": "redis.conf",
+"l": 1512,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L1512"
+},
+{
+"n": "notify-keyspace-events",
+"d": "Redis can notify Pub/Sub clients about events happening in the key space. This feature is documented at https://redis.io/docs/latest/develop/use/keyspace-notifications/ For instance if keyspace events notification is enabled, and a client performs a DEL operation on key \"foo\" stored in the Database 0, two messages will be published via Pub/Sub: PUBLISH __keyspace@0__:foo del PUBLISH __keyevent@0__:del foo It is possible to select the events that Redis will notify among a set of classes. Every class is identified by a single character:",
+"df": "\"\" (empty)",
+"s": "run",
+"c": "Event notification",
+"f": "redis.conf",
+"l": 2284,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2284"
+},
+{
+"n": "bind",
+"d": "By default, if no \"bind\" configuration directive is specified, Redis listens for connections from all available network interfaces on the host machine. It is possible to listen to just one or multiple selected interfaces using the \"bind\" configuration directive, followed by one or more IP addresses. Each address can be prefixed by \"-\", which means that redis will not fail to start if the address is not available. Being not available only refers to addresses that does not correspond to any network interface. Addresses that are already in use will always fail, and unsupported protocols will always BE silently skipped. Examples:",
+"df": "* -::*",
+"s": "run",
+"c": "Network",
+"f": "redis.conf",
+"l": 88,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L88"
+},
+{
+"n": "replicaof",
+"d": "Master-Replica replication. Use replicaof to make a Redis instance a copy of another Redis server. A few things to understand ASAP about Redis replication. +------------------+ +---------------+ | Master | ---> | Replica | | (receive writes) | | (exact copy) | +------------------+ +---------------+",
+"df": null,
+"s": "start",
+"c": "Replication",
+"f": "redis.conf",
+"l": 633,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L633"
+},
+{
+"n": "latency-tracking-info-percentiles",
+"d": "By default the exported latency percentiles via the INFO latencystats command are the p50, p99, and p999.",
+"df": "50 99 99.9",
+"s": "run",
+"c": "Latency tracking",
+"f": "redis.conf",
+"l": 2221,
+"u": "https://github.com/redis/redis/blob/8.12.2/redis.conf#L2221"
+}
+]

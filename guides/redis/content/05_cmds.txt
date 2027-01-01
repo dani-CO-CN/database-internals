@@ -1,0 +1,169 @@
+@ transactions | Transactions: MULTI, EXEC, WATCH | Commands and scripts
+sum: **`MULTI` collects commands, `EXEC` runs them all in one go. No other client gets in between.** But there is no way back: if one command fails, the others count all the same. [[T|All the commands in a transaction are serialized and executed sequentially.]] [[T|A request sent by another client will never be served in the middle of the execution of a Redis Transaction.]] [[T|Redis does not support rollbacks of transactions]]
+src: T=d:using-commands/transactions M=s:multi.c A=s:aof.c S=s:server.c K=d:using-commands/multi-key-operations
+rel: scripts, event-loop, aof, strings, cluster-slots, life-of-a-write
+par:
+# plain
+You write a list for the kitchen and hand it in as a whole. The cook works through it without serving anybody else in between. If one dish is out, the others are cooked anyway. Nobody takes back what is already on the table. [[T|even when a command fails, all the other commands in the queue are processed]]
+`WATCH` is a condition on top: "only cook if nobody has touched my table since I looked". If somebody has, nothing at all happens, and you try again. [[T|we are asking Redis to perform the transaction only if none of the WATCHed keys were modified]]
+# ops
+- **Read first, then write:** `WATCH stock`, `GET stock`, `MULTI`, `SET stock 9`, `EXEC`. If `EXEC` answers with nothing, somebody was faster. Start again. [[T|If at least one watched key is modified before the EXEC command, the whole transaction aborts]]
+- **Two kinds of errors.** If a command cannot even be put on the list, for example because it has too few arguments, `EXEC` refuses everything. If it fails only when running, for example on a wrong type, the rest still counts. [[T|It will then refuse to execute the transaction returning an error during EXEC, discarding the transaction.]] [[T|all the other commands will be executed even if some command fails during the transaction]]
+- **Connection lost before `EXEC`?** Then nothing was done. [[T|if a client loses the connection to the server in the context of a transaction before calling the EXEC command none of the operations are performed]]
+- **Long lists block everybody.** From `EXEC` on all others wait until the last command is done. [[T|This guarantees that the commands are executed as a single isolated operation.]]
+- **Often a script is easier,** because it can read and decide at once. See {scripts}. For one single value `SET … IFEQ` is enough, see {strings}. [[T|Something else to consider for transaction like operations in redis are redis scripts which are transactional.]]
+# dev
+- **Collecting** means: Redis does not execute the command, but hangs it on a list of the client and answers `QUEUED`. [[T|Instead of executing these commands, Redis will queue them.]] [[M|Add a new command into the MULTI commands queue]]
+- **`WATCH` needs no comparison of values.** Each database has a table: key → clients that watch it. Every write looks there and marks those clients. `EXEC` only looks at the mark. [[M|The implementation uses a per-DB hash table mapping keys to list of clients WATCHing those keys, so that given a key that is going to be modified we can mark all the associated clients as dirty.]]
+- **An expired key also counts as changed,** if it was still alive at `WATCH`. [[M|EXEC with expired watched key is disallowed]] [[M|Keys which were expired already when WATCH was called are ignored.]]
+- **In the log** the whole transaction is written in one piece, with `MULTI` and `EXEC` around it. If Redis crashes in the middle, half of it can stand at the end of the file. When Redis starts, it does not execute this half. [[T|Redis makes sure to use a single write(2) syscall to write the transaction on disk]] [[A|If the client is in the middle of a MULTI/EXEC, handle it as it was a short read]]
+- **Documentation and code.** The documentation says that Redis refuses to start in this case. In the default setting `aof-load-truncated yes` the code cuts off the incomplete part and starts, with a warning in the log. See {loading}. [[T|Redis will detect this condition at restart, and will exit with an error.]] [[A|Truncating the AOF %s at offset %llu]]
+- **Rights are checked twice:** when the command is put on the list, and again when it runs. They could have been taken away in between. [[M|ACL permissions are also checked at the time of execution in case they were changed after the commands were queued.]]
+# scene
+rows: ["a b", "q", "k", "w"]
+nodes:
+  a: {t: "Client A", k: actor}
+  b: {t: "Client B", k: actor}
+  q: {t: "Queue of client A", k: strip, cells: ".|."}
+  k: {t: "Keys", c: mem, k: strip, cells: "stock: 10|sold: 0"}
+  w: {t: "Who watches what?", k: strip, cells: "."}
+steps:
+- {t: "A watches stock and reads it: 10. [[T|WATCHed keys are monitored in order to detect changes against them.]]", on: "a k w", fl: "a>w k>a", set: {a: {s: "WATCH, GET"}, w: {cells: "stock → A"}}}
+- {t: "MULTI: from now on the commands are only collected. [[T|Instead of executing these commands, Redis will queue them.]]", on: "a q", fl: "a>q", set: {a: {s: "MULTI …"}, q: {cells: "SET stock 9|INCR sold"}}}
+- {t: "B is faster and changes stock. Redis marks A as out of date. [[M|given a key that is going to be modified we can mark all the associated clients as dirty]]", on: "b k w", fl: "b>k k>w", set: {b: {s: "SET stock 7"}, k: {cells: "stock: 7*|sold: 0"}, w: {cells: "stock → A: changed*"}}}
+- {t: "EXEC: Redis sees the mark and does nothing. A starts again. [[T|the whole transaction aborts]]", on: "a q", set: {a: {s: "EXEC: nothing done"}, b: {s: ""}, q: {cells: "~|~"}, k: {cells: "stock: 7|sold: 0"}, w: {cells: "."}}}
+- {t: "Second try, nobody interferes. Both commands run in one go. [[T|the commands are executed as a single isolated operation]]", on: "a q k", fl: "a>q q>k", set: {a: {s: "EXEC: OK, 1"}, q: {cells: "SET stock 6|INCR sold"}, k: {cells: "stock: 6*|sold: 1*"}}}
+
+@ scripts | Scripts and functions in Lua | Commands and scripts
+sum: **A small program in the language Lua runs inside Redis. It can read, decide and write, and nobody gets in between.** While it runs, everything else waits. [[E|Redis lets users upload and execute Lua scripts on the server.]] [[E|While executing the script, all server activities are blocked during its entire runtime.]]
+src: E=d:programmability/eval-intro F=d:programmability/functions-intro C=s:script.c L=s:eval.c G=f:redis U=s:functions.c
+rel: transactions, event-loop, replication, aof, cluster-slots, latency, modules
+par: busy-reply-threshold
+# plain
+Instead of asking the warehouse "how many are left?" and then saying "take one out", you give the keeper a note: "if there are any left, take one out and tell me how many remain". One trip instead of two, and nobody can come in between. [[E|Providing locality by executing logic where data lives.]] [[E|Such scripts can perform conditional updates across multiple keys]]
+# ops
+- **Send it once, then call it by its number.** `SCRIPT LOAD` returns a number made from the text, `EVALSHA` runs it. The server can forget scripts at any time, for example when it restarts. Then the answer is `NOSCRIPT`, and you send the text again. Most libraries do this for you. [[E|Once loaded, you can execute the cached script with the SHA1 digest returned from the server.]] [[E|cached scripts are ephemeral, and the cache's contents can be lost at any time]]
+- **Pass values as arguments,** do not build them into the text. Otherwise every call is a new script. [[E|Instead of having your application generate subtle variations of the same scripts, you can parametrize them]]
+- **Name all keys** in `KEYS`. In a cluster, Redis could not find the right server otherwise. [[E|all names of keys that a script accesses must be explicitly provided as input key arguments]]
+- **After 5 seconds** a script is not stopped. But Redis then answers all others with `BUSY` and accepts `SCRIPT KILL`. That works only if the script has not written anything yet. Otherwise only `SHUTDOWN NOSAVE` is left. [[G|busy-reply-threshold 5000]] [[G|If the maximum execution time is reached Redis will start to reply to most commands with a BUSY error.]] [[G|SCRIPT KILL and FUNCTION KILL will only be able to stop a script that did not yet call any write commands]]
+- **Functions** (since 7.0) belong to the data: they have names, lie in the files and on the replicas, and are still there after a restart. [[F|Functions are also persisted to the AOF file and replicated from master to replicas, so they are as durable as the data itself.]]
+# dev
+- **Replicas do not run the script.** They receive only the writes it made, as a block with `MULTI` and `EXEC`. So it does not matter if the script uses the time or a random number. [[E|Effects replication: only the script's data-modifying commands are replicated.]] [[E|As of Redis 7.0, verbatim replication is no longer supported.]]
+- **Checks come before the first write:** is there enough memory, is this server allowed to write, does the disk work? Once a script has written, Redis lets it go on even if the memory is full. Otherwise half of it would be done. [[C|If we reached the memory limit configured via maxmemory, commands that could enlarge the memory usage are not allowed, but only if this is the first write in the context of this script, otherwise we can't stop in the middle.]]
+- **How can others get an answer while a script runs?** Lua calls a function of Redis now and then. When the time is up, this function serves the {event-loop} for a moment. [[C|interrupt function for scripts, should be call from time to time to reply some special command (like ping) and also check if the run should be terminated]] [[C|Once the script timeouts we reenter the event loop to permit others some commands execution.]]
+- **The memory for texts of scripts** is limited to 500 entries, for those that came with `EVAL`. Scripts from `SCRIPT LOAD` stay. The documentation still says that only `SCRIPT FLUSH` removes them. [[L|Script eviction only applies to EVAL, not SCRIPT LOAD.]] [[L|#define LRU_LIST_LENGTH 500]] [[E|The only way to flush the script cache is by explicitly calling the SCRIPT FLUSH command.]]
+- **Lua has memory of its own** within jemalloc. So its many small pieces do not mix with the data, and {allocator|defragmentation} is not held up. [[C|Under jemalloc we need to create a new arena for lua to avoid blocking defragger.]]
+# scene
+rows: ["a b", "l", "k", "r"]
+nodes:
+  a: {t: "Client A", k: actor}
+  b: {t: "Client B", k: actor}
+  l: {t: "Lua inside Redis", k: strip, cells: "read|if > 0|write"}
+  k: {t: "Keys", c: mem, k: strip, cells: "stock: 3|sold: 7"}
+  r: {t: "Log and replicas", c: disk, k: strip, cells: ".|.|.|."}
+steps:
+- {t: "A calls the script. From now on all others wait. [[E|all server activities are blocked during its entire runtime]]", on: "a b l", fl: "a>l", set: {a: {s: "EVALSHA …"}, b: {s: "waits"}}}
+- {t: "The script reads the stock and decides. No trip through the network is needed. [[E|Because scripts execute in the server, reading and writing data from scripts is very efficient.]]", on: "l k", fl: "k>l", set: {l: {cells: "read^|if > 0^|write"}, k: {cells: "stock: 3^|sold: 7"}}}
+- {t: "It writes both values. [[E|all of the script's effects either have yet to happen or had already happened]]", on: "l k", fl: "l>k", set: {l: {cells: "read|if > 0|write*"}, k: {cells: "stock: 2*|sold: 8*"}}}
+- {t: "Only the writes go into the log and to the replicas, not the script. [[E|only the script's data-modifying commands are replicated]]", on: "k r", fl: "k>r", set: {r: {cells: "MULTI|DECR stock|INCR sold|EXEC"}, k: {cells: "stock: 2|sold: 8"}}}
+- {t: "A gets the answer, and B is served. [[E|Redis guarantees the script's atomic execution.]]", on: "a b", fl: "l>a", set: {a: {s: "2"}, b: {s: "served"}, l: {cells: "read|if > 0|write"}}}
+
+@ pubsub | Publish and subscribe | Commands and scripts
+sum: **Who publishes a message sends it to a channel. Who listens to that channel at this moment gets it. Redis stores nothing.** If you are not connected, you miss it for good. [[P|Messages sent by other clients to these channels will be pushed by Redis to all the subscribed clients.]] [[P|a message will be delivered once if at all]] [[P|the message is forever lost]]
+src: P=d:pubsub/_index K=d:reference/cluster-spec Z=d:commands/publish N=d:pubsub/keyspace-notifications S=s:pubsub.c G=f:redis C=d:reference/clients
+rel: streams, client-buffers, client-side-caching, blocking, cluster-bus
+par: notify-keyspace-events, client-output-buffer-limit
+# plain
+A radio program. Whoever has the radio on hears it. Whoever turns it on later does not get the news from before. The speaker does not know who is listening, and whether anybody is at all. [[P|without knowledge of what (if any) subscribers there may be]]
+# ops
+- **Good for** notes that are out of date after a moment: "somebody is typing", "the settings have changed, read them again". For jobs and payments use {streams}. [[P|If your application requires stronger delivery guarantees, you may want to learn about Redis Streams.]]
+- **Slow listeners are cut off** when more than 32 MB wait for them, see {client-buffers}. [[G|client-output-buffer-limit pubsub 32mb 8mb 60]]
+- **Channels have nothing to do with databases.** A message from database 10 is also heard in database 1. [[P|Publishing on db 10, will be heard by a subscriber on db 1.]]
+- **In a cluster** every message goes to all servers, so more servers do not help. `SPUBLISH` and `SSUBSCRIBE` (since 7.0) give each channel a fixed place, as for keys. [[K|It will simply broadcast each published message to all other nodes.]] [[P|Sharded Pub/Sub helps to scale the usage of Pub/Sub in cluster mode.]] [[P|It restricts the propagation of messages to be within the shard of a cluster.]]
+- **Messages about keys:** with `notify-keyspace-events Ex` Redis publishes a message when a key has expired. It comes when Redis deletes the key, and that can be later than its end. [[G|notify-keyspace-events ""]] [[N|events are generated when the Redis server deletes the key and not when the time to live theoretically reaches the value of zero]]
+# dev
+- **A table:** channel → list of connections. `PUBLISH` looks up the channel and copies the message into the output buffer of each listener. So the effort grows with the number of listeners. [[S|Publish a message to all the subscribers.]] [[S|Send to clients listening for that channel]]
+- **Patterns** such as `news.*` stand in a second table. Every message is compared with every pattern. Many patterns make every `PUBLISH` slower. [[S|Send to clients listening to matching channels]] [[S|dictInitIterator(&di, server.pubsub_patterns);]] [[S|if (!stringmatchlen((char*)pattern->ptr,]]
+- **The one who publishes** gets back to how many clients of this server the message was sent. In a cluster that is not the whole number. [[Z|the number of clients that the message was sent to]] [[Z|Note that in a Redis Cluster, only clients that are connected to the same node as the publishing client are included in the count.]]
+- **With the old protocol (RESP2)** a listening connection can do hardly anything else. With RESP3 it can go on sending commands. [[P|if RESP3 is used (see HELLO), a client can issue any commands while in the subscribed state]]
+# scene
+rows: ["p", "t", "a b c"]
+nodes:
+  p: {t: "Publisher", k: actor}
+  t: {t: "Channel news", s: "who listens?", k: strip, cells: "A|B"}
+  a: {t: "Listener A", s: "", k: actor}
+  b: {t: "Listener B", s: "", k: actor}
+  c: {t: "Listener C", s: "not connected", k: actor, c: ghost}
+steps:
+- {t: "PUBLISH news 1: the message goes to everybody who is listening now. [[P|will be pushed by Redis to all the subscribed clients]]", on: "p t a b", fl: "p>t t>a t>b", set: {p: {s: "message 1: 2 got it"}, a: {s: "1"}, b: {s: "1"}}}
+- {t: "C connects and listens from now on. It does not get message 1. [[P|Once the message is sent by the Redis server, there's no chance of it being sent again.]]", on: "c t", fl: "c>t", set: {t: {cells: "A|B|C"}, c: {s: "listens", c: idle}}}
+- {t: "B loses the connection. Message 2 reaches only A and C. [[P|If the subscriber is unable to handle the message (for example, due to an error or a network disconnect) the message is forever lost.]]", on: "p t a b c", fl: "p>t t>a t>c", set: {p: {s: "message 2: 2 got it"}, t: {cells: "A|C"}, a: {s: "1, 2"}, b: {s: "offline", c: ghost}, c: {s: "2"}}}
+- {t: "B is back. Redis does not know message 2 any more. [[N|all the events delivered during the time the client was disconnected are lost]]", on: "b t", fl: "b>t", set: {t: {cells: "A|C|B"}, b: {s: "1, misses 2", c: idle}}}
+
+@ client-side-caching | Values in the memory of the application | Commands and scripts
+sum: **The fastest question is the one you do not have to ask. The application keeps values in its own memory, and Redis tells it when one of them has changed.** [[C|the application will store the reply of popular queries directly inside the application memory]] [[C|the server remembers what keys a given client accessed, and sends invalidation messages when the same keys are modified]]
+src: C=d:reference/client-side-caching T=s:tracking.c G=f:redis
+rel: pubsub, life-of-a-read, connections, eviction, event-loop
+par: tracking-table-max-keys
+# plain
+You ask for the opening hours and write them on a note. The next time you look at your note. The shop has written down that you have such a note. If the hours change, it calls you: "throw it away". You ask again only then. [[C|When clients receive invalidation messages, they are required to remove the corresponding keys, in order to avoid serving stale data.]]
+# ops
+- **When is it worth it?** For values that are read very often and seldom changed. For counters it makes no sense. [[C|We don't want to cache many keys that change continuously.]] [[C|We want to cache keys that are requested often and change at a reasonable rate.]]
+- **Use a library that can do it.** `CLIENT TRACKING on` alone is not enough, the application also has to delete its notes. [[C|Clients can enable tracking if they want.]]
+- **If the connection breaks, throw away everything.** In the meantime messages may have been lost. [[C|Make sure that if the connection is lost, the local cache is flushed.]]
+- **Two ways:** in the normal one Redis remembers for each key who has read it. That needs memory. In the other (`BCAST`) the application names beginnings of keys, for example `user:`, and gets a message for every change there. That needs hardly any memory, but there are more messages. [[C|This costs memory in the server side, but sends invalidation messages only for the set of keys that the client might have in memory.]] [[C|receive a notification message every time a key matching a subscribed prefix is touched]]
+- **The limit:** Redis remembers at most one million keys. If there are more, it says of one of them that it has changed, although that is not true. So nothing wrong happens, only a question too many. [[G|tracking-table-max-keys 1000000]] [[C|the server may evict an older entry by pretending that such key was modified (even if it was not), and sending an invalidation message to the clients]]
+# dev
+- **The table** is a tree of keys. At each key hangs a tree with the numbers of the clients. [[T|The tracking table is constituted by a radix tree of keys, each pointing to a radix tree of client IDs]]
+- **Numbers instead of pointers.** If a client goes away, Redis need not search through the table. The number simply no longer leads to anybody and is removed some time later. [[C|If a client disconnects, the information will be incrementally garbage collected as caching slots are invalidated.]] [[T|we'll remove the ID reference in a lazy way]]
+- **One message, then the entry is gone.** After Redis has told the clients about a key, it throws away the list for this key. Whoever reads the key again is noted again. [[T|Free the tracking table: we'll create the radix tree and populate it again]] [[T|raxRemove(TrackingTable,(unsigned char*)key,keylen,NULL);]] [[C|Every key that is mentioned in the context of a read-only command is tracked by the server, because it could be cached.]]
+- **Same connection or a second one.** With RESP3 the messages come in between the normal answers. With RESP2 you need a second connection that listens to a channel. [[C|Using the new version of the Redis protocol, RESP3, supported by Redis 6, it is possible to run the data queries and receive the invalidation messages in the same connection.]] [[C|subscribes via Pub/Sub to the special channel that is used to get invalidation messages when in RESP2 modes]]
+# scene
+rows: ["a", "m", "r", "t", "b"]
+nodes:
+  a: {t: "Application A", k: actor}
+  m: {t: "Its own memory", s: "no network needed", k: strip, cells: "."}
+  r: {t: "Redis", c: mem, k: strip, cells: "user:1 = Alice"}
+  t: {t: "Who has what?", k: strip, cells: "."}
+  b: {t: "Application B", k: actor}
+steps:
+- {t: "A reads user:1 and keeps the value. Redis notes that. [[C|The server remembers that Client 1 may have the key \"foo\" cached]]", on: "a m r t", fl: "r>m r>t", set: {a: {s: "GET user:1"}, m: {cells: "Alice"}, t: {cells: "user:1 → A"}}}
+- {t: "All further reads are answered from its own memory. [[C|without contacting the database again]]", on: "a m", fl: "m>a", set: {a: {s: "1,000 reads"}, m: {cells: "Alice^"}}}
+- {t: "B changes the name. [[C|When a key is modified by some client]]", on: "b r", fl: "b>r", set: {b: {s: "SET user:1 Flora"}, m: {cells: "Alice"}, r: {cells: "user:1 = Flora*"}}}
+- {t: "Redis looks up who has the old value and tells them. A throws it away. [[C|all the clients with tracking enabled that may have the key cached, are notified with an invalidation message]]", on: "r t m", fl: "r>t t>m", set: {m: {cells: "~"}, t: {cells: "."}, r: {cells: "user:1 = Flora"}, a: {s: ""}}}
+- {t: "Next time A asks again and gets the new name. [[C|the server remembers what keys each client requested during the connection lifetime]]", on: "a m r t", fl: "r>m r>t", set: {a: {s: "GET user:1"}, m: {cells: "Flora"}, t: {cells: "user:1 → A"}}}
+
+@ blocking | Waiting commands | Commands and scripts
+sum: **`BLPOP` and similar commands wait until something arrives. Only the one client waits, not Redis.** The client is put on a list, and the thread goes on with the others. [[L|they'll return to the caller only when a new element is added to the list, or when a user-specified timeout is reached]] [[B|client query buffer is not longer processed, but accumulated, and will be processed when the client is unblocked]]
+src: L=d:data-types/lists Y=s:timeout.c W=d:commands/wait B=s:blocked.c M=s:multi.c P=d:commands/blpop S=s:server.c
+rel: event-loop, lists, streams, sorted-sets, wait, pubsub, connections
+par: timeout, maxclients
+# plain
+At a counter you can ask every ten seconds "is my parcel here?". That annoys everybody. Better you leave your number and sit down. When the parcel comes, you are called. The counter serves others in the meantime. [[L|Forces Redis and clients to process useless commands (all the requests when the list is empty will get no actual work done, they'll just return NULL).]]
+# ops
+- **Commands that wait:** `BLPOP`, `BRPOP`, `BLMOVE` for lists, `BZPOPMIN` for sorted sets, `XREAD BLOCK` and `XREADGROUP BLOCK` for streams, and `WAIT` for replicas. [[L|There is also a blocking variant of the command, called BLMOVE.]] [[W|blocks the current client until all the previous write commands are successfully transferred and acknowledged]]
+- **Use a connection of its own** for each of them. On the same connection nothing else runs until the answer is there. [[B|the query is not parsed or executed]]
+- **Give a time limit** of a few seconds and ask again. With 0 the client waits forever. [[L|you can use 0 as timeout to wait for elements forever]]
+- **Who waits longest is served first.** [[L|the first client that blocked waiting for a list, is served first when an element is pushed by some other client]]
+- **Inside a transaction or a script** nothing waits. The command answers at once as if the time were up. [[M|we do not want to allow blocking commands inside multi]] [[P|when the list is empty is to return a nil multi-bulk reply, which is the same thing that happens when the timeout is reached]]
+# dev
+- **A table of waiting clients:** key → list of clients, in the order of their arrival. If a write creates this key, it is put on a list of ready keys. [[B|All the keys with at least one client blocked that are signaled as ready are accumulated into the server.ready_keys list.]]
+- **Only after the command** that wrote, or after the whole transaction, does Redis go through that list and serve those who wait. So nobody sees half a transaction. [[B|This function should be called by Redis every time a single command, a MULTI/EXEC block, or a Lua script, terminated its execution after being called by a client.]]
+- **The waiting command runs once more** from the beginning, as if it had just arrived. If somebody else was faster, the client goes on waiting. [[B|he will attempt to reprocess the command]]
+- **The time limit** is checked with a tree sorted by time. So Redis need not go through all who wait. [[Y|For blocked clients timeouts we populate a radix tree of 128 bit keys]]
+- **If a master becomes a replica,** all who wait are released with an error. Here nothing would ever arrive for them. [[B|clients blocked in list operations in an instance which turns from master to slave is unsafe, so this function is called when a master turns into a slave]]
+# scene
+rows: ["w1 w2", "r", "l q", "p"]
+nodes:
+  w1: {t: "Worker 1", k: actor}
+  w2: {t: "Worker 2", k: actor}
+  r: {t: "Redis", s: "serves others", k: actor}
+  l: {t: "List jobs", c: mem, k: strip, cells: "."}
+  q: {t: "Waiting for jobs", k: strip, cells: ".|."}
+  p: {t: "Sender", k: actor}
+steps:
+- {t: "Both workers ask, but the list is empty. They are put on the list of those who wait. [[L|able to block if the list is empty]]", on: "w1 w2 q", fl: "w1>q w2>q", set: {w1: {s: "BLPOP jobs 5"}, w2: {s: "BLPOP jobs 5"}, q: {cells: "1|2"}}}
+- {t: "Redis goes on serving the other clients. Nobody asks again and again. [[L|Forces Redis and clients to process useless commands]]", on: "r"}
+- {t: "A job arrives. [[L|a new element is added to the list]]", on: "p l", fl: "p>l", set: {p: {s: "LPUSH jobs j1"}, l: {cells: "j1*"}}}
+- {t: "After the command Redis looks who was waiting for it. Worker 1 was first. [[L|Clients are served in an ordered way]]", on: "l q w1", fl: "l>w1", set: {l: {cells: "."}, q: {cells: "2|."}, w1: {s: "got j1"}, p: {s: ""}}}
+- {t: "For worker 2 the time is up. It gets an empty answer and asks again. [[L|If the timeout is reached, NULL is returned.]]", on: "w2 q", fl: "q>w2", set: {q: {cells: ".|."}, w2: {s: "nothing"}}}

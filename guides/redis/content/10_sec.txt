@@ -1,0 +1,79 @@
+@ acl | Who may do what: passwords and ACL | Security
+sum: **After installing, everybody who reaches Redis may do everything. Without a password Redis therefore answers only to its own machine.** With access control lists (ACL) you create users that may call only certain commands on certain keys. [[A|Every new connection is capable of calling every possible command and accessing every key]] [[S|In this mode, Redis only replies to queries from the loopback interfaces]] [[A|allows certain connections to be limited in terms of the commands that can be executed and the keys that can be accessed]]
+src: A=d:security/acl S=d:security/_index G=f:redis C=s:acl.c
+rel: tls, first-settings, connections, sentinel, scripts, monitoring
+par: requirepass, aclfile, protected-mode, bind, acl-pubsub-default, acllog-max-len, enable-protected-configs, masteruser, masterauth
+# plain
+Redis was made for a room with only trusted people in it. The best lock is therefore the front door: nobody from outside gets to this port at all. Everything else is a second line of defense. [[S|Redis is designed to be accessed by trusted clients inside trusted environments.]] [[S|The goal of the authentication layer is to optionally provide a layer of redundancy.]]
+Inside, each one gets their own key that fits only the rooms they need. The program that counts page views need not be able to delete everything. That also protects against your own mistakes. [[A|a worker that fetches delayed jobs from Redis does not need permission to call FLUSHALL, FLUSHDB, or SWAPDB]]
+# ops
+- **Never put Redis on the internet.** One `FLUSHALL` is enough to lose everything. With `CONFIG SET dir` an attacker could even write files on the machine. That is why `dir` and `dbfilename` are locked against changes at run time today. [[G|Configuration directives that control files that Redis writes to (e.g., 'dir' and 'dbfilename') and that aren't usually modified during runtime are protected by making them immutable.]] [[S|a single FLUSHALL command can be used by an external attacker to delete the whole data set]] [[S|This allows clients to write RDB Redis files to random paths.]] [[G|enable-protected-configs no]]
+- **One user per program,** with the fewest rights that are enough. In the example below, `on` means active, `>` a password, `~` a pattern for keys. `+` and `-` allow and forbid commands, or whole groups with `@`. [[A|Add a pattern of keys that can be mentioned as part of commands.]] [[A|Add all the commands in such category to be called by the user]]
+- **Key patterns do not stop `FLUSHALL`.** Commands without a key are not checked against them. So forbid them expressly. [[A|a user defined with ~tenant1:* +@all can still run FLUSHALL to delete every key in the database]]
+- **The order counts.** Rules are applied from left to right. And a second `ACL SETUSER` adds to the first, it does not replace it. If you want to start anew, write `reset` at the front. [[A|Such rules are always implemented from the first to the last, left-to-right]] [[A|every ACL SETUSER call will NOT reset the user, but will just apply the ACL rules to the existing user]]
+- **Long random passwords.** Redis is so fast that somebody can try very many per second. `ACL GENPASS` makes a good one. [[S|Many passwords per second can be tested by an external client.]] [[A|generates passwords using the system cryptographic pseudorandom generator]]
+- **Save the users.** After `ACL SETUSER` they are only in memory. `ACL SAVE` writes them into the `aclfile`, or `CONFIG REWRITE` into `redis.conf`. Only one of the two ways is possible. [[A|Use ACL SAVE to save the current ACL configuration to the ACL file.]] [[A|The two methods are mutually incompatible]]
+- **Who was refused?** `ACL LOG` shows it. [[G|The ACL Log tracks failed commands and authentication events associated with ACLs.]]
+```sh
+ACL SETUSER shop on >a-long-password ~cart:* +@read +@write -@dangerous
+ACL SETUSER default off
+```
+# dev
+- **Quick check.** Each user has a bitmap with one bit per command. So for the command itself Redis first looks up this bit. Patterns for keys have to be compared one by one. [[C|every user has a bitmap with the commands that such user is allowed to execute]]
+- **Passwords are stored as SHA-256,** without a slow method such as bcrypt. That is on purpose: `AUTH` has to be fast, and a strong random password cannot be found by trying, even by somebody who has the hash. [[A|still allowing for a very fast AUTH command]] [[A|so that nobody will be able to crack it using a dictionary or a brute force attack even if they have the hash]] [[A|Redis internally stores passwords hashed with SHA256.]] [[A|slowing down the password authentication, in order to use an algorithm that uses time and space to make password cracking hard, is a very poor choice]]
+- **`requirepass`** is the old way. Today it only sets the password of the user `default`. [[A|However, it now sets a password for the default user.]]
+- **New users may do nothing** until you allow it: no commands, no keys, no channels. [[A|New users are created with restrictive permissions by default.]]
+- **Read only or write only:** `%R~stock:*` allows reading, `%W~log:*` only writing. [[A|only grants permission to read from keys that match the given pattern]] [[A|only grants permission to write to keys that match the given pattern]]
+- **Several sets of rules** for one user stand in parentheses. It is enough if one of them fits. [[A|If a command matches either the user permissions or any selector, it is allowed.]]
+- **A deleted user** is thrown out at once, together with all open connections of that user. [[C|When a user is deleted we need to cycle the active connections in order to kill all the pending ones that are authenticated with such user.]]
+# scene
+rows: ["c", "u", "k1 k2 k3", "r"]
+nodes:
+  c: {t: "Shop program", s: "AUTH shop …", k: actor}
+  u: {t: "User shop", s: "~cart:* +@read +@write -@dangerous", c: idle}
+  k1: {t: "1 Is the user known?", s: "", c: idle}
+  k2: {t: "2 Is the command allowed?", s: "", c: idle}
+  k3: {t: "3 Does the key fit?", s: "", c: idle}
+  r: {t: "Answer", s: "", k: line}
+steps:
+- {t: "The program logs in with a name and a password. [[A|after connecting, a client is required to provide a username and a valid password to authenticate]]", on: "c u k1", fl: "c>k1", set: {k1: {s: "yes", c: disk}, r: {s: "OK"}}}
+- {t: "GET cart:7: reading is allowed, and the key fits the pattern. [[A|Add a pattern of keys that can be mentioned as part of commands.]]", on: "c k2 k3 r", fl: "c>k2 k2>k3", set: {c: {s: "GET cart:7"}, k2: {s: "yes", c: disk}, k3: {s: "yes", c: disk}, r: {s: "the value"}}}
+- {t: "GET salary:7: the command is allowed, but not this key. [[A|this user has no permissions to access one of the keys used as arguments]]", on: "c k3 r", fl: "c>k2 k2>k3", set: {c: {s: "GET salary:7"}, k3: {s: "no", c: dirty}, r: {s: "NOPERM"}}}
+- {t: "FLUSHALL: it has no key. Only because the command itself is forbidden does nothing happen. [[A|Commands that operate on an entire database or the whole keyspace, and therefore take no key arguments, are not limited by key patterns.]]", on: "c k2 r", fl: "c>k2", set: {c: {s: "FLUSHALL"}, k2: {s: "no: @dangerous", c: dirty}, k3: {s: "", c: idle}, r: {s: "NOPERM"}}}
+
+@ tls | Encrypting the connections | Security
+sum: **By default Redis sends everything in plain text, passwords included. With TLS connections are encrypted, and both sides prove with a certificate who they are.** It has to be switched on separately for clients, replicas and the cluster. [[G|By default, TLS/SSL is disabled.]] [[S|Since the AUTH command, like every other Redis command, is sent unencrypted, it does not protect against an attacker who has enough access to the network to perform eavesdropping.]] [[E|By default, Redis uses mutual TLS and requires clients to authenticate with a valid certificate]]
+src: E=d:security/encryption S=d:security/_index G=f:redis T=s:tls.c W=d:whats-new/8-12
+rel: acl, connections, io-threads, replication, cluster-bus, sentinel
+par: tls-port, tls-auth-clients, tls-replication, tls-cluster, tls-protocols, tls-expected-peer-name, tls-auth-clients-user, tls-groups, tls-cert-file, tls-ca-cert-file, tls-session-caching, port
+# plain
+Without TLS every message is a postcard: whoever stands on the way can read it. With TLS it lies in a sealed envelope. In addition both sides show their identity cards. So nobody can pretend to be the server. [[E|encryption/decryption and integrity checks]] [[E|it is necessary to specify a CA certificate bundle file or path to be used as a trusted root when validating certificates]]
+# ops
+- **Switch on, and switch off the open door.** `tls-port 6379` and `port 0`. Otherwise the unencrypted port stays open next to it. [[E|You may specify port 0 to disable the non-TLS port completely.]]
+- **Four switches, not one:** [[E|In order to support TLS, Redis must be configured with a X.509 certificate and a private key.]]
+  - `tls-port`: clients [[E|enables accepting SSL/TLS connections on the specified port]]
+  - `tls-replication yes`: from replica to master, and for Sentinel [[E|Sentinel will use the tls-replication directive to determine if a TLS or non-TLS connection is required]] [[E|it is necessary to specify tls-replication yes to use TLS for outgoing connections to the master]]
+  - `tls-cluster yes`: the servers of a cluster among themselves [[E|use tls-cluster yes in order to enable TLS for the cluster bus and cross-node connections]]
+  - `tls-auth-clients`: do clients need a certificate, too? By default yes. [[G|If "no" is specified, client certificates are not required and not accepted.]]
+- **A company-wide certificate authority is not enough.** By default Redis checks only whether the certificate comes from the right authority, not whom it belongs to. Use an authority of its own for the cluster, or set `tls-expected-peer-name`. [[G|it does NOT check that the certificate belongs to the specific peer being contacted]] [[G|any holder of a certificate signed by that CA could impersonate a master/peer]]
+- **It costs speed.** More threads can make up for a part of it, see {io-threads}. [[E|using TLS results in a decrease of the achievable throughput per Redis instance]] [[E|Starting with version 8.0, Redis supports I/O threading with TLS.]]
+- **Keep connections open** instead of making a new one for each question. The handshake is the expensive part. Redis remembers sessions for 300 seconds, so that coming back is cheaper. [[G|TLS session caching is enabled to allow faster and less expensive reconnections by clients that support it]] [[G|The default timeout is 300 seconds.]]
+# dev
+- **Is it built in at all?** You have to compile with `BUILD_TLS=yes`. OpenSSL does the work. [[E|an optional feature that needs to be enabled at compile time]] [[E|To build with TLS support you'll need OpenSSL development libraries]]
+- **Only TLS 1.2 and 1.3** are allowed by default. [[G|By default, only TLSv1.2 and TLSv1.3 are enabled]]
+- **Log in with the certificate.** With `tls-auth-clients-user CN` the name in the certificate becomes the {acl|user}. Then no password is needed. [[G|Matches certificate CN to Redis username (exact match only).]] [[G|If a matching user is found, the client is automatically authenticated as that user during the TLS handshake.]]
+- **New in 8.12:** `tls-groups` determines the methods for the key exchange. [[E|Starting with Redis 8.12, the tls-groups configuration directive controls the named groups]]
+- **A trap in the event loop.** OpenSSL can already have taken more data from the socket than the program has asked for. Then Linux reports nothing new any more, although something is still there. Redis therefore keeps a list of such connections. [[T|If SSL has pending that, already read from the socket, we're at risk of not calling the read handler again, make sure to add it to a list of pending connection that should be handled anyway.]]
+- **This is about connections only.** The documentation names clients, replicas and the cluster bus. It says nothing about the files on the disk. [[S|TLS on all communication channels, including client connections, replication links, and the Redis Cluster bus protocol]]
+# scene
+rows: ["c x", "w", "r"]
+nodes:
+  c: {t: "Client", s: "AUTH shop secret", k: actor}
+  x: {t: "Somebody on the way", s: "listens", k: actor}
+  w: {t: "Network", k: strip, cells: ".|.|."}
+  r: {t: "Redis", s: "port 6379", c: mem}
+steps:
+- {t: "Without TLS: the password travels in plain text. The listener can read it. [[S|is sent unencrypted]]", on: "c w x r", fl: "c>w w>r w>x", set: {w: {cells: "AUTH*|shop*|secret*"}, x: {s: "knows the password"}}}
+- {t: "With TLS: first Redis shows its certificate, and the client checks it. [[E|to be used as a trusted root when validating certificates]]", on: "r w c", fl: "r>w w>c", set: {r: {s: "tls-port 6379"}, w: {cells: "certificate|.|."}, x: {s: "listens"}}}
+- {t: "Then the client shows its own. That is the default. [[E|requires clients to authenticate with a valid certificate]]", on: "c w r", fl: "c>w w>r", set: {w: {cells: "certificate|certificate|."}}}
+- {t: "From now on only unreadable data is on the way. [[E|encryption/decryption and integrity checks]]", on: "c w x r", fl: "c>w w>r w>x", set: {w: {cells: "x7#+|q!9+|%zk+"}, x: {s: "understands nothing"}}}

@@ -1,0 +1,149 @@
+@ cluster-slots | Slots: which server has which key? | Cluster
+sum: **A cluster divides all keys into 16384 slots and gives each server a part of them. A short calculation from the name of the key says which slot it is in.** There is no server in the middle that passes requests on: the client has to ask the right one itself. [[C|The cluster's key space is split into 16384 slots]] [[C|HASH_SLOT = CRC16(key) mod 16384]] [[C|In Redis Cluster nodes don't proxy commands to the right node in charge for a given key, but instead they redirect clients to the right nodes]]
+src: C=d:reference/cluster-spec S=d:scaling N=d:sentinel G=f:redis H=s:cluster.h K=s:cluster.c D=s:db.c
+rel: cluster-bus, cluster-failover, resharding, transactions, scripts, pubsub, keyspace
+par: cluster-enabled, cluster-require-full-coverage, cluster-allow-reads-when-down, cluster-preferred-endpoint-type, cluster-slot-stats-enabled
+# plain
+A library with three buildings. So that nobody has to ask around, a rule decides by the title of the book in which building it stands. Everybody can apply the rule. If you still go to the wrong building, the porter says: "Not here, go to building C." From then on you know it. [[C|the client is not required to hold the state of the cluster]] [[C|clients that are able to cache the map between keys and nodes can improve the performance in a sensible way]]
+Why slots and not servers directly? Because then you can move single slots when a server is added. The rule stays the same, only the list "slot → building" changes. [[C|moving a hash slot from one node to another]]
+# ops
+- **Do you need a cluster?** Only if the data or the load is too large for one server. For switching over after a failure {sentinel} is enough. [[N|Redis Sentinel provides high availability for Redis when not using Redis Cluster.]] [[C|High performance and linear scalability up to 1000 nodes.]] [[S|the minimal cluster that works as expected must contain at least three master nodes]] [[S|we strongly recommend a six-node cluster, with three masters and three replicas]]
+- **Commands with several keys work only if all are in the same slot.** The same holds for {transactions} and {scripts}. Otherwise you get the error `CROSSSLOT`. [[K|-CROSSSLOT Keys in request don't hash to the same slot]] [[S|as long as all of the keys involved in a single command execution (or whole transaction, or Lua script execution) belong to the same hash slot]]
+- **You can force the same slot,** with curly brackets: of `user:{123}:profile` and `user:{123}:account` only `123` is counted. Do not overdo it: with `{shop}` everywhere, everything ends up on one server. [[S|the keys user:{123}:profile and user:{123}:account are guaranteed to be in the same hash slot because they share the same hash tag]]
+- **Only database 0.** `SELECT` is refused. [[C|We only support database 0; the SELECT command is not allowed.]]
+- **If a slot is without a server,** by default the whole cluster stops answering. With `cluster-require-full-coverage no` the rest goes on. [[G|stop accepting queries if they detect there is at least a hash slot uncovered]] [[G|to continue to accept queries for the part of the key space that is still covered]]
+- **Reading from replicas:** the client has to say `READONLY` first. Otherwise a replica sends it to the master. [[C|clients can use replicas in order to scale reads using the READONLY command]]
+```sh
+redis-cli -c CLUSTER KEYSLOT user:{123}:profile
+redis-cli --cluster check 10.0.0.1:6379
+```
+# dev
+- **`MOVED 3999 10.0.0.3:6379`** means: this slot is there now, and for good. A good client then fetches the whole list anew with `CLUSTER SHARDS`, because usually several slots have moved. [[C|MOVED means that we think the hash slot is permanently served by a different node]] [[C|it is likely multiple slots were reconfigured rather than just one]]
+- **`ASK`** means: only this one question, go there. It occurs while a slot is being moved key by key. See {resharding}. [[C|ASK means to send only the next query to the specified node.]]
+- **Why 16384?** The checksum has 16 bits, 14 of them are used. Every server sends the list of its slots as a bitmap in every sign of life. The specification gives no reason for the number itself. [[C|14 out of 16 CRC16 output bits are used]] [[C|A bitmap of the hash slots served by the sending node]] [[H|#define CLUSTER_SLOT_MASK_BITS 14]]
+- **The brackets, exactly:** what counts is what stands between the first `{` and the first `}` after it. If nothing stands between them, the whole name counts. [[C|only what is between the first occurrence of { and the following first occurrence of } is hashed]] [[C|For the key foo{}{bar} the whole key will be hashed as usual]]
+- **A small gain:** `SCAN` and `KEYS` with a pattern such as `{abc}*` look only into this one slot. [[C|SCAN 0 MATCH {abc}* can successfully recognize the hashtag and scans only the slot corresponding to abc]]
+# scene
+rows: ["c", "k", "a b d"]
+nodes:
+  c: {t: "Client", s: "GET x", k: actor}
+  k: {t: "Calculation", s: "", k: line}
+  a: {t: "Server A", s: "slots 0 to 5460", c: mem, k: strip, cells: ".|."}
+  b: {t: "Server B", s: "slots 5461 to 10922", c: mem, k: strip, cells: ".|."}
+  d: {t: "Server C", s: "slots 10923 to 16383", c: mem, k: strip, cells: "x = 5|."}
+steps:
+- {t: "The client does not know the list yet and simply asks server A. [[C|A Redis client is free to send queries to every node in the cluster]]", on: "c a", fl: "c>a"}
+- {t: "A calculates the slot of the key and looks into its list: that is at C. [[C|the node will check its internal hash slot to node map]]", on: "a k", set: {k: {s: "CRC16(\"x\") mod 16384 = 16287"}}}
+- {t: "A does not pass the question on. It answers: MOVED 16287, ask C. [[C|will reply to the client with a MOVED error]]", on: "a c", fl: "a>c", set: {c: {s: "MOVED 16287 C"}}}
+- {t: "The client asks C and gets the value. [[C|The client needs to reissue the query to the specified node's endpoint address and port.]]", on: "c d", fl: "c>d d>c", set: {c: {s: "5"}}}
+- {t: "It remembers the list. From now on it goes straight to the right server. [[C|during normal operations clients directly contact the right nodes]]", on: "c d", set: {c: {s: "knows all slots"}}}
+
+@ cluster-bus | How the servers talk to each other | Cluster
+sum: **Every server is connected to every other one through a second port. There they exchange signs of life and tell each other what they have heard about the rest.** So all of them learn who is there, who has which slots, and who no longer answers, without any central list. [[C|Every node is connected to every other node in the cluster using the cluster bus.]] [[C|Nodes use a gossip protocol to propagate information about the cluster]]
+src: C=d:reference/cluster-spec S=d:scaling G=f:redis L=s:cluster_legacy.c H=s:cluster_legacy.h
+rel: cluster-slots, cluster-failover, resharding, tls, pubsub, fsync
+par: cluster-port, cluster-config-file, cluster-node-timeout, tls-cluster, cluster-bus-port-protected-mode, tls-expected-peer-name, cluster-announce-ip, cluster-link-sendbuf-limit
+# plain
+In a village nobody keeps a list of all inhabitants. But people talk. Whoever meets somebody tells about himself and about two or three others. After a short time everybody knows nearly everything. This is called a gossip protocol. [[C|This section offers to the receiver a view of what the sender node thinks about other nodes in the cluster.]] [[C|The gossip section only contains information about a few random nodes]]
+What if two people say different things? Then the newer news counts. So every piece of news about slots carries a number, the **epoch**. The higher number wins. [[C|the epoch is a logical clock for the cluster and dictates that given information wins over one with a smaller epoch]]
+# ops
+- **Open two ports:** the one for clients (6379) and that plus 10000 (16379) for the servers among themselves. Never open the second one to the outside. [[S|make sure you open both ports in your firewall]] [[C|This port will be derived by adding 10000 to the data port or it can be specified with the cluster-port config.]]
+- **New in 8.12: without protection of this port a server does not start.** Anybody who can reach it can take part in the conversation and take over the whole cluster. Either use `tls-cluster yes` with certificates, or declare `cluster-bus-port-protected-mode no` if a firewall protects it. [[G|a cluster node refuses to start unless its cluster bus port is authenticated, or protection is explicitly waived]] [[G|any host that can reach the port can speak the cluster protocol and potentially threaten the whole cluster and its data]] [[G|Waive it only if the cluster bus port cannot be reached by untrusted hosts]]
+- **`nodes.conf` belongs to Redis.** Do not edit it, do not delete it, and do not give it to two servers. It contains the name of the server and all it knows. [[G|This file is not intended to be edited by hand.]] [[G|Every Redis Cluster node requires a different cluster configuration file.]]
+- **Docker:** use the network of the host. Mapped ports do not work without more settings. [[S|you need to use Docker's host networking mode]]
+- **A new server** is introduced to one of the others with `CLUSTER MEET`. The rest learn of it by themselves. [[C|as long as we join nodes in any connected graph, they'll eventually form a fully connected graph automatically]]
+# dev
+- **How often?** Every second a server asks a few that it picks by chance. In addition it asks everyone from whom it has heard nothing for half the `cluster-node-timeout`. [[C|Usually a node will ping a few random nodes every second]] [[C|for longer than half the NODE_TIMEOUT time]]
+- **What does such a message contain?** Its own name, its epochs, a bitmap of its slots, whether it is a master, how it sees the cluster, and a little about a few others. [[C|A bitmap of the hash slots served by the sending node]] [[C|The state of the cluster from the point of view of the sender (down or ok).]]
+- **The rule for slots:** if a server claims a slot with a higher `configEpoch` than the one I have noted, I believe it. Whoever comes with old news gets an `UPDATE` message in return. [[C|I'll rebind the hash slot to the new node]] [[C|the receiver will detect it has stale information and will send an UPDATE message]]
+- **The name of a server** is a random number of 160 bits, made at the first start. Addresses may change, the name stays. [[C|The node name is the hex representation of a 160 bit random number, obtained the first time a node is started]] [[C|It is possible for a given node to change its IP address without any need to also change the node ID.]]
+- **The epochs are synced to disk** before a server goes on. Otherwise it could forget after a power failure for whom it has voted. [[C|These two variables are guaranteed to be saved and fsync-ed to disk when updated before a node continues its operations.]]
+- **In place, not by `rename`.** `nodes.conf` is an exception among the files of Redis: it is overwritten directly, because there is a lock on the open file. [[L|we always update nodes.conf with a new version in-place, reopening the file, and writing to it in place (later adjusting the length with ftruncate())]]
+# scene
+rows: ["a b", "c d", "n"]
+nodes:
+  a: {t: "Server A", s: "knows A, B", c: mem}
+  b: {t: "Server B", s: "knows A, B, C", c: mem}
+  c: {t: "Server C", s: "knows B, C", c: mem}
+  d: {t: "Server D", s: "new, knows nobody", c: idle}
+  n: {t: "Message", s: "", k: line}
+steps:
+- {t: "B sends A a sign of life. In it stands also: I know C. [[C|eventually B will send gossip messages to A about C]]", on: "a b n", fl: "b>a", set: {n: {s: "PING: I am B, my slots, and by the way: C"}}}
+- {t: "A connects to C by itself. [[C|A will register C as part of the network, and will try to connect with C]]", on: "a c", fl: "a>c", set: {a: {s: "knows A, B, C"}, c: {s: "knows A, B, C"}}}
+- {t: "You introduce D to server C: CLUSTER MEET. Only an administrator can order that. [[C|Nodes will send MEET messages to other nodes only if the system administrator requests this]]", on: "c d n", fl: "c>d", set: {n: {s: "MEET"}, d: {c: mem, s: "knows C, D"}, c: {s: "knows A, B, C, D"}}}
+- {t: "With the next signs of life everybody learns of D, and D of everybody. [[C|they'll eventually form a fully connected graph automatically]]", on: "a b c d", fl: "c>a c>b c>d", set: {n: {s: "PING: by the way, D"}, a: {s: "knows all"}, b: {s: "knows all"}, c: {s: "knows all"}, d: {s: "knows all"}}}
+
+@ cluster-failover | When a server in the cluster fails | Cluster
+sum: **If more than half of the masters say that one is gone, its replicas stand for election. The other masters vote, and the winner takes over the slots.** With the default settings this takes a little more than 15 seconds. Confirmed writes can be lost in the process. [[C|this condition was confirmed by a majority of masters within a fixed amount of time]] [[C|Once the replica receives ACKs from the majority of masters, it wins the election.]] [[G|cluster-node-timeout 15000]] [[C|There is always a window of time when it is possible to lose writes during partitions.]]
+src: C=d:reference/cluster-spec S=d:scaling G=f:redis L=s:cluster_legacy.c F=d:commands/cluster-failover
+rel: cluster-slots, cluster-bus, sentinel, replication, wait, resharding
+par: cluster-node-timeout, cluster-replica-validity-factor, cluster-migration-barrier, cluster-allow-replica-migration, cluster-replica-no-failover, cluster-require-full-coverage
+# plain
+A ship's captain falls overboard. First a single sailor says: "I don't see him any more." That alone means nothing. Only when more than half of the officers say so is it official. Then the mates of the captain apply for the post, and the officers vote. Each has only one vote per round. So there can never be two winners in one round. [[C|The PFAIL flag alone is just local information every node has about other nodes]] [[C|it is not possible for two replicas to win the election in the same epoch]]
+Here no extra watchers are needed as with {sentinel}. The masters of the cluster do it themselves. [[C|Replica election and promotion is handled by replica nodes, with the help of master nodes that vote for the replica to promote.]]
+# ops
+- **At least three masters,** on three machines. With two there is no majority after a failure. And a master and its replica never on the same machine. [[S|the minimal cluster that works as expected must contain at least three master nodes]] [[C|there are at least the majority of masters and a replica for every unreachable master]]
+- **How long?** `cluster-node-timeout` (15 seconds) until it is noticed, then usually 1 or 2 seconds for the election. A smaller value reacts faster, but also to a short pause. [[C|the cluster becomes available again after NODE_TIMEOUT time plus a few more seconds required for a replica to get elected]] [[C|failovers are usually executed in a matter of 1 or 2 seconds]]
+- **On the wrong side of a broken network:** a master that no longer reaches the majority goes on taking writes until `cluster-node-timeout` has passed. Then it stops. What it took in this time is lost if a replica has taken over. [[C|the minority side of a Redis Cluster will start refusing writes as soon as NODE_TIMEOUT time has elapsed without contact with the majority]] [[C|all the writes performed in the minority side up to that point may be lost]]
+- **For maintenance: `CLUSTER FAILOVER`** on the replica. Then the master stops first, the replica catches up, and nothing is lost. [[F|avoids data loss by making sure the replica has processed the primary’s full replication stream before it takes over]]
+- **`CLUSTER FAILOVER TAKEOVER`** asks nobody. It is meant for the case that a whole data center is gone. [[F|you want a replica to failover without any agreement with the rest of the cluster]] [[F|in order to perform a data center switch, while all the primaries are down or partitioned away]]
+- **A few replicas more than necessary.** If a master has none left, a replica of a master with several moves over to it by itself. [[G|Cluster replicas are able to migrate to orphaned masters]] [[G|Default is 1 (replicas migrate only if their masters remain with at least one replica).]]
+# dev
+- **Suspicion (`PFAIL`) and certainty (`FAIL`).** `PFAIL`: I have been waiting for an answer longer than the timeout. The word goes round with the signs of life. Whoever has collected the majority tells everybody: `FAIL`. [[C|an active ping (a ping that we sent for which we have yet to get a reply) pending for longer than NODE_TIMEOUT]] [[C|The FAIL message will force every receiving node to mark the node in FAIL state]]
+- **The best one goes first.** A replica waits 500 ms, plus a random time up to 500 ms, plus 1 second for every other replica that has more data. So the one with the most data usually asks first. [[C|DELAY = 500 milliseconds + random delay between 0 and 500 milliseconds + REPLICA_RANK * 1000 milliseconds.]] [[C|the replica with the most updated replication offset is at rank 0]]
+- **Who may vote?** Only masters with slots, once per epoch. They do not choose the best, they vote for the first that asks. The vote is written to disk. [[L|IF we are not a master serving at least 1 slot, we don't have the right to vote]] [[C|Masters make no effort to select the best replica in any way.]] [[C|the lastVoteEpoch is updated accordingly, and safely stored on disk]]
+- **Too old data?** If a replica was cut off for too long, it does not stand for election. With the defaults that is 160 seconds: 10 times 15 seconds plus 10. With `cluster-replica-validity-factor 0` it always does. [[G|(node-timeout * cluster-replica-validity-factor) + repl-ping-replica-period]] [[G|replicas will always try to failover the master regardless of the last time they interacted with the master]]
+- **The winner** gets a new, higher epoch and announces the slots as its own. The others believe the higher number. [[C|it obtains a new unique and incremental configEpoch which is higher than that of any other existing master]]
+- **The old master comes back.** It learns that its slots belong to somebody else, and becomes the replica of that one. After a restart a master waits 2 seconds before it takes writes, so that the news can reach it. [[C|A master node will change its configuration to replicate (be a replica of) the node that stole its last hash slot.]] [[L|wait some time before turning the state into OK, since it is not a good idea to rejoin the cluster as a writable master, after a reboot, without giving the cluster a chance to reconfigure this node]] [[L|#define CLUSTER_WRITABLE_DELAY 2000]]
+# scene
+rows: ["a b c", "a1", "e"]
+nodes:
+  a: {t: "Master A", s: "slots 0 to 5460", c: mem}
+  b: {t: "Master B", s: "", c: mem}
+  c: {t: "Master C", s: "", c: mem}
+  a1: {t: "Replica of A", s: "", c: mem}
+  e: {t: "State", s: "all slots are served, epoch 5", k: line}
+steps:
+- {t: "A no longer answers. After 15 seconds B suspects it. [[C|A node flags another node with the PFAIL flag when the node is not reachable for more than NODE_TIMEOUT time.]]", on: "a b", fl: "b>a", set: {a: {c: ghost, s: "does not answer"}, b: {s: "A: PFAIL"}}}
+- {t: "C says the same. Two of three masters: now it is official. [[C|The majority of masters signaled the PFAIL or FAIL condition]]", on: "b c e", fl: "c>b", set: {b: {s: "A: FAIL"}, c: {s: "A: FAIL"}, e: {s: "slots 0 to 5460 are missing"}}}
+- {t: "The replica waits briefly, raises the epoch and asks for votes. [[C|the first step for a replica is to increment its currentEpoch counter, and request votes from master instances]]", on: "a1 b c", fl: "a1>b a1>c", set: {a1: {s: "epoch 6: vote for me"}}}
+- {t: "B and C agree. That is the majority of three. [[C|Once the replica receives ACKs from the majority of masters, it wins the election.]]", on: "b c a1", fl: "b>a1 c>a1"}
+- {t: "It is a master now and announces its slots with epoch 6. [[C|It starts advertising itself as master in ping and pong packets]]", on: "a1 b c e", fl: "a1>b a1>c", set: {a1: {t: "New master", s: "slots 0 to 5460", c: disk}, b: {s: ""}, c: {s: ""}, e: {s: "all slots are served, epoch 6"}}}
+- {t: "If A comes back, it sees the higher epoch and becomes a replica. [[C|will also reconfigure to replicate from the new master]]", on: "a a1", fl: "a1>a", set: {a: {t: "A", s: "now a replica", c: mem}}}
+
+@ resharding | Moving slots to another server | Cluster
+sum: **If a server is added, slots move to it while everything keeps running. Since version 8.4 this happens in one piece: copy, catch up, stop writes for a moment, switch over.** The older way moved key by key and still exists. [[N|Redis 8.4 introduces the CLUSTER MIGRATION command, which enables atomic slot migration between cluster nodes.]] [[C|Redis Cluster supports the ability to add and remove nodes while the cluster is running.]] [[A|SOURCE pauses writes when destination catches up]]
+src: C=d:reference/cluster-spec A=s:cluster_asm.c N=d:whats-new/8-4 M=d:commands/cluster-migration G=f:redis I=s:redis-cli.c S=d:scaling
+rel: cluster-slots, cluster-failover, full-sync, lazy-free, fork-cow, client-side-caching
+par: cluster-slot-migration-handoff-max-lag-bytes, cluster-slot-migration-write-pause-timeout, cluster-slot-stats-enabled, client-output-buffer-limit
+# plain
+A shop moves to a new building while customers are still buying. **The old way:** carry over item by item. In between, every customer has to be told: "It may be here, it may be there already." **The new way:** first a copy of everything goes to the new building, then all that has changed since. At the end the door is shut for a moment, the last slips are carried over, and the sign is changed. [[C|MIGRATE will connect to the target instance, send a serialized version of the key]] [[A|SOURCE streams incremental changes via main channel]]
+# ops
+- **How do you do it?** With `redis-cli --cluster rebalance` or `reshard`. It takes the new way if all servers are at least version 8.4. Or directly on the **receiving** server: `CLUSTER MIGRATION IMPORT 0 1000`. [[I|CLUSTER MIGRATION, used by ASM, is available starting with Redis 8.4.0.]] [[I|Returns true when ASM can be selected automatically for cluster slot moves.]] [[M|Executes on the destination master.]]
+- **Watch it** with `CLUSTER MIGRATION STATUS ALL`. There you also see how long writes were stopped. [[M|Write pause duration in milliseconds]]
+- **The price:** the source {fork-cow|forks}, and the changes wait in buffers. Plan memory for it on both sides. Do not move slots at peak times. [[A|SOURCE forks and sends slot snapshot (RESTORE commands) via RDB channel]] [[A|DESTINATION applies snapshot and buffers incremental changes]]
+- **The stop is usually a few milliseconds long.** It starts when less than 1 MB is missing. If the switch has not worked after 10 seconds, the source takes writes again. [[G|This usually finishes in a few milliseconds, depending on traffic and load.]] [[G|cluster-slot-migration-handoff-max-lag-bytes 1mb]] [[G|cluster-slot-migration-write-pause-timeout 10000]]
+- **Do not set this limit too low.** Otherwise the source may already be writing again while the destination still takes over. Those writes would be lost. [[G|if the destination later publishes the updated config and takes ownership, those writes could be lost]]
+- **Which slots?** `CLUSTER SLOT-STATS` shows which ones are busy, if `cluster-slot-stats-enabled` is set. [[G|identify hot / cold slots, migrate slots for a balanced cluster workload]]
+# dev
+- **The new way is a {full-sync} for a part of the slots.** One connection for the copy, one for the changes, a buffer on the receiving side. [[A|SOURCE forks and sends slot snapshot (RESTORE commands) via RDB channel]] [[A|We mark the main channel client as a replica, so this client is limited by the client output buffer settings for replicas.]]
+- **The switch** is an entry with a higher epoch on the receiving server. It spreads through the {cluster-bus}. [[A|Config updated atomically via cluster bus]]
+- **Clearing up.** The source then deletes the keys. Normally it hands over the tables of these slots as a whole to a background thread. That is possible because each slot has its own table. [[A|these slot-specific data structures are handed off to a BIO thread for asynchronous cleanup]] [[A|SOURCE trims migrated keys (background or active)]]
+- **Slower, if** a client uses {client-side-caching}. Then each key is deleted singly, so that everybody can be told. [[A|Active trim is also preferred if there is any client that is using client tracking feature (client-side caching).]]
+- **The old way, key by key:** the source is set to `MIGRATING`, the destination to `IMPORTING`. If the source no longer has a key, it answers `ASK`. The client then asks the destination, with `ASKING` first. [[C|When a slot is set as MIGRATING, the node will accept all queries that are about this hash slot, but only if the key in question exists]] [[C|node B will only accept queries of a slot that is set as IMPORTING if the client sends the ASKING command before sending the query]]
+- **Its weakness:** during this time a command with several keys can fail with `TRYAGAIN` if some are here and some there. And `MIGRATE` locks both servers while a key is on its way. [[C|split between the source and destination nodes, will generate a -TRYAGAIN error]] [[C|both instances are locked for the time (usually very small time) needed to migrate keys]]
+# scene
+rows: ["c", "a b", "q", "e"]
+nodes:
+  c: {t: "Clients", s: "write to A", k: actor}
+  a: {t: "Server A: slot 8", c: mem, k: strip, cells: "k1|k2|k3|."}
+  b: {t: "Server B", c: mem, k: strip, cells: ".|.|.|."}
+  q: {t: "Buffer on B", k: strip, cells: ".|."}
+  e: {t: "Who has slot 8?", s: "A", k: line}
+steps:
+- {t: "B asks A for slot 8. A forks and sends a copy of this slot. [[A|SOURCE forks and sends slot snapshot]]", on: "a b", fl: "a>b", set: {b: {cells: "k1^|k2^|k3^|."}}}
+- {t: "Clients go on writing to A. The changes go to B as well and wait there. [[A|Node A forwards new writes to Node B while snapshot is being sent]]", on: "c a q", fl: "c>a a>q", set: {a: {cells: "k1|k2|k3*|k4*"}, q: {cells: "SET k3*|SET k4*"}}}
+- {t: "B has loaded the copy and applies the changes. It has nearly caught up. [[A|DESTINATION applies snapshot and buffers incremental changes]]", on: "b q", fl: "q>b", set: {b: {cells: "k1|k2|k3*|k4*"}, q: {cells: ".|."}}}
+- {t: "A stops writes for a moment, until the last rest is over there. [[A|Node A stops accepting writes for slots 0-100 when Node B is nearly caught up]]", on: "a c", set: {c: {s: "wait a few milliseconds"}}}
+- {t: "B announces: slot 8 is mine. From now on A answers MOVED. [[A|All nodes learn: slots 0-100 now belong to Node B]]", on: "b e c", fl: "b>e c>b", set: {e: {s: "B"}, c: {s: "write to B"}}}
+- {t: "A clears up in the background. [[A|Node A deletes keys from slots 0-100 since it no longer owns them]]", on: "a", set: {a: {c: ghost, cells: ".|.|.|."}, b: {cells: "k1|k2|k3|k4"}}}

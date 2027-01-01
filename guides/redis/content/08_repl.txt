@@ -1,0 +1,179 @@
+@ replication | How replicas get the data | Replication
+sum: **One server, the master, takes the writes. It sends each change to its replicas as a command, and does not wait for them.** So a confirmed write can be lost if the master fails at the wrong moment. [[R|the master keeps the replica updated by sending a stream of commands to the replica]] [[R|Redis uses by default asynchronous replication]] [[R|acknowledged writes can still be lost during a failover]]
+src: R=d:replication C=s:replication.c G=f:redis H=s:server.h I=d:commands/info X=s:expire.c
+rel: partial-resync, full-sync, wait, sentinel, cluster-failover, expiration, eviction, client-buffers
+par: replicaof, replica-read-only, replica-serve-stale-data, min-replicas-to-write, min-replicas-max-lag, replica-priority, masterauth, repl-timeout, repl-ping-replica-period, replica-ignore-maxmemory
+# plain
+A teacher dictates, and two pupils write along. The teacher does not wait after every sentence until both have finished. So the lesson is fast. But if the teacher suddenly has to leave, the last sentence may be missing in both exercise books. [[R|So the master does not wait every time for a command to be processed by the replicas]]
+Every second the pupils call out how far they have got. So the teacher always knows who is behind and by how much. [[R|Redis replicas ping the master every second, acknowledging the amount of replication stream processed.]]
+# ops
+- **What replicas are good for:** a spare server if the master fails, and reading. What they are not good for: more writes, and as a {backup}. A `FLUSHALL` by mistake is sent to them like every other change. [[R|for improving data safety and high availability]] [[R|client writes, keys expired or evicted, any other action changing the master dataset]]
+- **Reading from a replica can give old values.** If the link is broken, a replica goes on answering by default. With `replica-serve-stale-data no` it returns an error instead. [[G|the replica will still reply to client requests, possibly with out of date data]] [[G|the replica will reply with error "MASTERDOWN Link with MASTER is down and replica-serve-stale-data is set to 'no'"]]
+- **Limit the loss:** `min-replicas-to-write 1` and `min-replicas-max-lag 10`. Then the master refuses writes if no replica has answered for 10 seconds. By default this is off. [[G|It is possible for a master to stop accepting writes if there are less than N replicas connected, having a lag less or equal than M seconds.]] [[R|at least the time window for data loss is restricted to a given number of seconds]] [[G|By default min-replicas-to-write is set to 0 (feature disabled) and min-replicas-max-lag is set to 10.]]
+- **The most dangerous mistake:** a master without files that restarts by itself. It comes back empty, and the replicas dutifully copy the emptiness. Either switch on {aof|the log}, or prevent the automatic restart. [[R|Nodes B and C will replicate from node A, which is empty, so they'll effectively destroy their copy of the data.]] [[R|auto restart of instances should be disabled]]
+- **What to watch:** in `INFO replication` the `offset` of each replica compared with `master_repl_offset`, the `lag`, and `master_link_status` on the replica. [[I|id, IP address, port, state, offset, lag]] [[I|Status of the link (up/down)]]
+- **Memory on a replica:** it ignores `maxmemory` by default and deletes only what the master tells it to delete. So give it as much memory as the master and a little more. [[R|By default, a replica will ignore maxmemory]] [[R|it may end up using more memory than what is set via maxmemory]]
+# dev
+- **What exactly is sent?** The same commands as in the log: already decided, without chance or clock. See {aof}. `SELECT` is sent before if the database changes. [[C|we use the commands received by our clients in order to create the replication stream]] [[C|Send SELECT command to every slave if needed.]]
+- **One buffer for all.** The stream exists only once in memory, as a list of blocks. Each replica, and the {partial-resync|backlog}, only remembers how far it has got. A block is freed when nobody needs it any more. [[C|the first block of replication buffer blocks must be referenced by someone, since it will be freed when not referenced]] [[H|it is used for shared buffers between all replica clients and replication backlog]] [[H|Replication backlog is not a separate memory, it just is one consumer of the global replication buffer.]]
+- **Replicas of replicas** get exactly the same bytes as the first one. The replica in the middle passes on what it receives, and does not form commands of its own. That is why positions mean the same everywhere. [[C|we'll just proxy the stream of data we receive from our master instead, in order to propagate *identical* replication stream]] [[R|all the sub-replicas will receive exactly the same replication stream from the master]]
+- **Keys with an expiry time.** A replica does not delete them itself, it waits for the `DEL` of the master. But if somebody reads an expired key, it says that there is none. [[R|Replicas don't expire keys, instead they wait for masters to expire the keys.]] [[R|the replica uses its logical clock to report that a key does not exist only for read operations]]
+- **Signs of life.** Every 10 seconds the master sends a `PING` if there was nothing else to send. Every second the replica sends `REPLCONF ACK` with its position. After 60 seconds of silence each side gives up the connection. [[G|repl-ping-replica-period 10]] [[C|master need not send PING to replicas if already sent replication stream in the past repl_ping_slave_period time]] [[C|Send ACK to master from time to time.]] [[G|repl-timeout 60]]
+# scene
+rows: ["c", "m", "b", "r1 r2"]
+nodes:
+  c: {t: "Client", k: actor}
+  m: {t: "Master", s: "position 1000", c: mem, k: strip, cells: "stock = 9"}
+  b: {t: "Stream to the replicas", k: strip, cells: ".|."}
+  r1: {t: "Replica 1", s: "position 1000", c: mem, k: strip, cells: "stock = 9"}
+  r2: {t: "Replica 2", s: "position 1000", c: mem, k: strip, cells: "stock = 9"}
+steps:
+- {t: "A write changes the value in the master. The command goes into the stream, and the position rises. [[R|offset that increments for every byte of replication stream]]", on: "c m b", fl: "c>m m>b", set: {m: {cells: "stock = 8*", s: "position 1030"}, b: {cells: "DECR stock*|."}}}
+- {t: "The client gets its OK. Nobody has asked the replicas yet. [[R|the master does not wait every time for a command to be processed by the replicas]]", on: "m c", fl: "m>c", set: {c: {s: "OK"}}}
+- {t: "Replica 1 receives the command and carries it out. Replica 2 has a slow line. [[R|sending a stream of commands to the replica]]", on: "b r1", fl: "b>r1", set: {r1: {cells: "stock = 8", s: "position 1030"}}}
+- {t: "Every second each replica reports its position. The master knows: replica 2 is 30 bytes behind. [[R|it knows, if needed, what replica already processed what command]]", on: "r1 r2 m", fl: "r1>m r2>m", set: {m: {cells: "stock = 8"}}}
+- {t: "If the master fails now and replica 2 became the new master, the write would be lost, although it was confirmed. [[R|acknowledged writes can still be lost during a failover]]", on: "m r2", set: {m: {c: ghost, s: "failed"}}}
+
+@ partial-resync | Catching up after an interruption | Replication
+sum: **If the link breaks for a short time, the master sends only what was missed. For this it keeps the last part of the stream in memory, the backlog.** By default that is only 1 MB. If more was written in the meantime, everything has to be copied again. [[R|it will try to just obtain the part of the stream of commands it missed during the disconnection]] [[G|repl-backlog-size 1mb]] [[R|if there is not enough backlog in the master buffers, or if the replica is referring to an history (replication ID) which is no longer known, then a full resynchronization happens]]
+src: R=d:replication C=s:replication.c G=f:redis I=d:commands/info H=s:server.h
+rel: replication, full-sync, sentinel, startup-shutdown, rdb-format
+par: repl-backlog-size, repl-backlog-ttl, repl-timeout
+# plain
+You miss ten minutes of a lecture. If the lecturer still has the last notes on the desk, you copy only these. If the notes have already been thrown away, you have to copy the whole book. So it pays to keep a larger pile of notes on the desk. [[G|The bigger the replication backlog, the longer the replica can endure the disconnect and later be able to perform a partial resynchronization.]]
+To be able to ask for the right place, you need two things: which lecture it was (the **replication ID**) and up to which sentence you came (the **position**). Both together describe exactly one state of the data. [[R|Identifies an exact version of the dataset of a master.]]
+# ops
+- **Make the backlog larger.** Calculate: bytes written per second times the number of seconds that an interruption may last. At 5 MB per second and 60 seconds that is 300 MB. The memory for it is needed only once, however many replicas there are. [[G|The bigger the replication backlog, the longer the replica can endure the disconnect and later be able to perform a partial resynchronization.]] [[G|You may want to configure the replication backlog size]] [[H|Replication backlog is not a separate memory]]
+- **Is it large enough?** `INFO stats`: `sync_partial_ok` should grow, `sync_partial_err` and `sync_full` should not. [[I|The number of accepted partial resync requests]] [[I|The number of denied partial resync requests]] [[I|The number of full resyncs with replicas]]
+- **If nobody is connected for an hour,** the master frees the backlog. After that every replica needs a complete copy. Replicas themselves never free theirs. [[G|After a master has no connected replicas for some time, the backlog will be freed.]] [[G|repl-backlog-ttl 3600]] [[G|replicas never free the backlog for timeout]]
+- **Restart a replica properly with `SHUTDOWN`.** Then the ID and the position stand in the snapshot, and it continues from there. With the log alone this does not work, says the documentation. [[R|able to store in the RDB file the information needed to resync with their master]] [[R|It is not possible to partially sync a replica that restarted via the AOF file.]]
+# dev
+- **The exchange:** the replica sends `PSYNC <ID> <position>`. The master checks both and answers `+CONTINUE` or `+FULLRESYNC <ID> <position>`. [[R|they use the PSYNC command to send their old master replication ID and the offsets they processed so far]] [[C|Inform the client we can continue with +CONTINUE]] [[C|So the slave knows the new replid and offset to try a PSYNC later if the connection with the master is lost.]]
+- **Why are there two IDs?** When a replica becomes the master, it makes up a new ID, because a new history begins. It keeps the old one as a second ID, valid up to the moment of the change. So the other replicas can go on without a complete copy. [[R|when the replica is promoted to master it sets its secondary ID to its main ID, remembering what was the offset when this ID switch happened]] [[R|replicas connecting to the newly promoted master don't have to perform a full sync]]
+- **Why not keep the old ID?** The old master could still be running and taking writes. Then there would be two different states with the same name. [[R|it is possible that the old master is still working as a master because of some network partition]]
+- **Finding the place.** The backlog is a list of blocks. For every few blocks there is an entry in an index, so that Redis does not have to search from the front. [[C|To make search offset from replication buffer blocks quickly when replicas ask partial resynchronization, we create one index block every REPL_BACKLOG_INDEX_PER_BLOCKS blocks.]]
+- **It may become larger than set.** As long as a slow replica still needs a block, it stays, and then the others can use it as well. [[C|This implicitly makes backlog bigger than our setting, but makes the master accept partial resync as much as possible.]]
+- **The old master comes back** as a replica of the new one. It tries to go on with its own ID and position, too. That works only if it has nothing that the new master does not have. [[C|the new master will accept its replication ID, and potential also the current offset if no data was lost during the failover]]
+# scene
+rows: ["m", "bl", "l", "r"]
+nodes:
+  m: {t: "Master", s: "ID abc, position 500", k: actor}
+  bl: {t: "Backlog: the last part of the stream", k: strip, cells: "W1|W2|W3|.|."}
+  l: {t: "Connection", s: "fine", k: line}
+  r: {t: "Replica", s: "ID abc", c: mem, k: strip, cells: "W1|W2|W3|.|.|."}
+steps:
+- {t: "The connection breaks. The master goes on working. [[R|When the link between the master and the replica breaks, for network issues]]", on: "l", set: {l: {s: "broken"}}}
+- {t: "Two writes come in. They go into the backlog. [[G|The backlog is a buffer that accumulates replica data when replicas are disconnected for some time]]", on: "m bl", fl: "m>bl", set: {m: {s: "ID abc, position 560"}, bl: {cells: "W1|W2|W3|W4*|W5*"}}}
+- {t: "The replica is back and says: PSYNC abc, I have everything up to W3. [[R|they use the PSYNC command]]", on: "r l m", fl: "r>l l>m", set: {l: {s: "PSYNC abc 501"}}}
+- {t: "The ID is right and W4 is still there. The master sends only W4 and W5. [[R|This way the master can send just the incremental part needed.]]", on: "bl l r", fl: "bl>l l>r", set: {l: {s: "+CONTINUE"}, bl: {cells: "W1|W2|W3|W4|W5"}, r: {cells: "W1|W2|W3|W4^|W5^|."}}}
+- {t: "Had the break lasted longer, W4 would have been pushed out of the backlog. Then only a complete copy helps. [[R|if there is not enough backlog in the master buffers]]", on: "bl l", set: {bl: {cells: "W5|W6|W7|W8|W9"}, l: {s: "+FULLRESYNC"}}}
+
+@ full-sync | The first complete copy | Replication
+sum: **A new replica gets a snapshot of all data, and after that the changes that came in during the copying.** For this the master forks. Today two connections run side by side: one for the snapshot and one for the new changes. So the new changes wait in the memory of the replica instead of that of the master. [[O|server.repl_rdb_channel, 1, NULL, NULL]] [[R|the master needs to create a snapshot of all its data, send it to the replica, and then continue sending the stream of commands as the dataset changes]] [[G|This approach shifts the responsibility of buffering the replication stream to the replica during the fullsync process.]]
+src: R=d:replication C=s:replication.c O=s:config.c G=f:redis A=d:admin I=d:commands/info
+rel: replication, partial-resync, rdb, fork-cow, client-buffers, lazy-free, backup
+par: repl-diskless-sync, repl-diskless-sync-delay, repl-diskless-sync-max-replicas, repl-diskless-load, replica-full-sync-buffer-limit, replica-lazy-flush, repl-timeout, rdb-del-sync-files
+# plain
+A new colleague needs the whole card index. You photograph it and send the photo. That takes an hour. Meanwhile cards change. So you write every change on a slip, and the colleague works through the slips after unpacking the photo. [[R|At the same time it starts to buffer all new write commands received from the clients.]]
+Where do the slips pile up in the meantime? Formerly at yours. If there were too many, you gave up, and everything started anew. Now you hand over each slip at once through a second door, and the colleague keeps them. [[C|This approach shifts replication stream buffering to the replica and reduces load on master.]]
+# ops
+- **It is expensive.** The master {fork-cow|forks}, its memory can grow, and all data has to go through the network. Avoid it with a large {partial-resync|backlog}. [[A|If you use replication, Redis performs RDB saves even if persistence is disabled.]] [[A|Redis can use up to 2 times the memory normally used]] [[R|the replica will get a full copy of the dataset, from scratch]]
+- **It fails again and again?** Typical causes: the buffer for the changes is too small, or `repl-timeout` is too short. [[C|once a replica connection accumulates replication data which is larger than output buffer limits, master will kill replica connection]] [[G|Bulk transfer I/O during SYNC, from the point of view of replica.]]
+- **The replica cannot be used for a while.** It throws away its old data and loads the new ones. With `repl-diskless-load swapdb` it keeps the old ones until the new ones are complete, but needs more memory for that. [[R|The replica will block incoming connections during this brief window (that can be as long as many seconds for very large datasets).]] [[G|Keep current db contents in RAM while parsing the data directly from the socket.]] [[G|resulting in higher memory usage]]
+- **Connect several replicas at the same time.** The master waits 5 seconds before it starts, in order to serve all of them with one snapshot. Whoever comes later has to wait for the next one. [[G|repl-diskless-sync-delay 5]] [[G|once the transfer starts, it is not possible to serve new replicas arriving, that will be queued for the next RDB transfer]]
+# dev
+- **Without a file (the default):** the child process sends the snapshot straight into the network. The disk of the master is not used. [[G|The Redis master creates a new process that directly writes the RDB file to replica sockets, without touching the disk at all.]] [[G|repl-diskless-sync yes]]
+- **How does the replica know where the end is?** With a file the master says the length first. Without one it does not know it. So it names a random mark of 40 characters at the beginning and sends it again at the end. [[C|the master does not know beforehand the size of the file to transfer]] [[C|$EOF:<40 bytes delimiter>]] [[C|At the end of the file the announced delimiter is transmitted.]]
+- **Two connections.** The replica says that it can do this. The master answers `+RDBCHANNELSYNC`. The replica opens a second connection, and through it the child process sends the snapshot directly. Meanwhile the main process sends the changes through the first. [[C|the master supports full sync using dedicated RDB channel]] [[C|As the next step, the replica opens a new connection (rdb-channel)]] [[C|The master main process sends replication stream via the main channel, while the bgsave process sends the RDB directly to the replica via the rdb-channel.]]
+- **Where do the changes wait?** In a buffer on the replica. Its limit is `replica-full-sync-buffer-limit`. At 0, the limit for the output buffer of replicas is used, which is 256 MB. If it is full, the rest waits at the master again. [[G|A value of 0 means replica inherits hard limit of 'client-output-buffer-limit <replica>' config to limit accumulation size.]] [[G|client-output-buffer-limit replica 256mb 64mb 60]] [[G|When the replica reaches this limit, it will stop accumulating further data.]]
+- **On the side of the replica,** by default the snapshot is first written into a file, then loaded. The data is synced piece by piece while it arrives. [[G|store the rdb file to the disk first]] [[C|otherwise at the end of the transfer we may suffer a big delay as the memory buffers are copied into the actual disk]]
+- **The log of the replica** starts anew after that, with a rewrite. [[C|This will trigger an AOF rewrite, and when done will start appending to the new file.]]
+- **While loading,** the replica sends a line break now and then, so that the master does not take it for dead. [[C|Avoid the master to detect the slave is timing out while loading the RDB file in initial synchronization.]]
+# scene
+rows: ["c", "m ch", "r", "q"]
+nodes:
+  c: {t: "Clients", s: "go on writing", k: actor}
+  m: {t: "Master", c: mem, k: strip, cells: "a|b|c"}
+  ch: {t: "Child process", c: ghost, k: strip, cells: ".|.|."}
+  r: {t: "New replica", c: mem, k: strip, cells: ".|.|."}
+  q: {t: "Buffer on the replica", k: strip, cells: ".|.|."}
+steps:
+- {t: "The replica says: PSYNC ? -1. I have nothing. [[C|in order to trigger a full resync using the PSYNC command]]", on: "r m", fl: "r>m"}
+- {t: "The master waits a few seconds for more replicas, then it forks. [[G|the server waits a delay in order to let more replicas arrive]]", on: "m ch", fl: "m>ch", set: {ch: {c: mem, cells: "a|b|c"}}}
+- {t: "The child sends the snapshot through the second connection, without a file. [[C|the bgsave process sends the RDB directly to the replica via the rdb-channel]]", on: "ch r", fl: "ch>r", set: {r: {cells: "a^|.|."}}}
+- {t: "At the same time clients write. The master sends these changes through the first connection. The replica puts them aside. [[C|Replica accumulates replication stream in a local buffer, while the RDB is being loaded into the memory.]]", on: "c m q", fl: "c>m m>q", set: {m: {cells: "a|b2*|c"}, q: {cells: "SET b 2*|.|."}}}
+- {t: "The snapshot is loaded. Then the replica applies what it had put aside. [[G|the replica begins processing and applying the accumulated replication data to the db]]", on: "r q", fl: "q>r", set: {ch: {c: ghost, cells: ".|.|."}, r: {cells: "a|b2|c"}, q: {cells: ".|.|."}, m: {cells: "a|b2|c"}}}
+
+@ wait | Waiting for replicas: WAIT and WAITAOF | Replication
+sum: **`WAIT` holds the client until enough replicas have received its writes. `WAITAOF` even waits until they are on their disks.** This makes a loss much rarer, but it does not rule it out. If it fails, the write is not undone. [[W|blocks the current client until all the previous write commands are successfully transferred and acknowledged by at least the number of replicas you specify]] [[F|acknowledged as having been fsynced to the AOF of the local Redis and/or at least the specified number of replicas]] [[W|WAIT does not make Redis a strongly consistent store]]
+src: W=d:commands/wait F=d:commands/waitaof C=s:replication.c R=d:replication S=d:reference/cluster-spec
+rel: replication, aof-fsync, sentinel, cluster-failover, blocking, transactions, remote-storage
+par: appendonly, appendfsync, min-replicas-to-write
+# plain
+Normally you hear "done" as soon as the master has written it down. With `WAIT 1 100` you say: please wait until at least one of the others has it, too, but no longer than 100 milliseconds. The answer is a number: how many have it. [[W|The command will always return the number of replicas that acknowledged the write commands]]
+If the number is smaller than you wanted, that does **not** mean that the write has failed. It is in the master, and perhaps it still reaches the others. You only know that nobody has confirmed it so far. [[W|the client should check that the returned value is equal or greater to the replication level it demanded]] [[W|the command returns even if the specified number of replicas were not yet reached]]
+# ops
+- **Where it is worth it:** payments, orders, locks. Everything of which one piece must not vanish. For a counter of page views it is not. [[W|WAIT improves the real world data safety]]
+- **Always set a time limit.** With 0 you wait for ever if a replica is missing. [[W|A timeout of 0 means to block forever.]]
+- **`WAITAOF 1 1 1000`** means: one second at most, until it is on my own disk and on that of one replica. The answer is two numbers. With `appendfsync everysec` this often takes up to a second. [[F|The first is the number of local Redises (0 or 1) that have fsynced to AOF all writes performed in the context of the current connection]] [[F|The second is the number of replicas that have acknowledged doing the same.]] [[F|the numlocal argument cannot be non-zero if the local Redis does not have AOF enabled]]
+- **Why can something still get lost?** After a failure the best available replica is taken. If the one that had confirmed is not reachable at that moment, another one wins. [[W|it is possible to still lose a write synchronously replicated to multiple replicas]] [[W|a best-effort attempt to promote the best replica among the set of available replicas]]
+- **The difference to `min-replicas-to-write`:** that one checks before writing whether replicas are there at all, for all clients. `WAIT` checks after writing, for this one. Together they are stronger. [[R|accept write queries only if at least N replicas are currently connected to the master]]
+# dev
+- **How it works.** For each client Redis remembers the position in the stream after its last write. `WAIT` compares it with the positions that the replicas have reported. [[W|Redis remembers, for each client, the replication offset of the produced replication stream when a given write command was executed]] [[W|Redis checks if the specified number of replicas already acknowledged this offset or a greater one]]
+- **Not waiting for the next report.** Replicas report once per second anyway. That would be too slow. So the master asks them at once with `REPLCONF GETACK`, one question for all waiting clients together. [[C|When WAIT is called, we ask slaves to send an acknowledgement ASAP.]] [[C|send a single GETACK for them all]]
+- **The others go on.** Only this client waits, the event loop does not. See {blocking}. [[C|The client is blocked at the same time (see blocked.c).]]
+- **In a transaction or a script it does not wait,** but answers at once with the number so far. [[W|the command does not block but instead just return ASAP the number of replicas that acknowledged the previous write commands]]
+- **For `WAITAOF`** the replicas report a second position: how far their log is on the disk. [[F|the offset they have processed in the replication stream, and the offset they have fsynced to their AOF]]
+# scene
+rows: ["c", "m", "r1 r2"]
+nodes:
+  c: {t: "Client", s: "DECR stock", k: actor}
+  m: {t: "Master", s: "position 1030", c: mem, k: strip, cells: "stock = 8*"}
+  r1: {t: "Replica 1", s: "position 1000", c: mem, k: strip, cells: "stock = 9"}
+  r2: {t: "Replica 2", s: "position 1000", c: mem, k: strip, cells: "stock = 9"}
+steps:
+- {t: "The write is done in the master. Redis remembers for this client: position 1030. [[W|Redis remembers, for each client, the replication offset]]", on: "c m", fl: "c>m"}
+- {t: "WAIT 1 100: now the client waits. The master asks the replicas how far they are. [[C|When WAIT is called, we ask slaves to send an acknowledgement ASAP.]]", on: "c m r1 r2", fl: "m>r1 m>r2", set: {c: {s: "WAIT 1 100"}}}
+- {t: "Replica 1 has carried out the command and answers 1030. That is enough. [[W|this offset or a greater one]]", on: "r1 m", fl: "r1>m", set: {r1: {cells: "stock = 8", s: "position 1030"}, m: {cells: "stock = 8+"}}}
+- {t: "The client gets the number 1. If the master fails now, at least one other has the write. [[W|Integer reply: the command returns the number of replicas reached by all the writes performed]]", on: "m c", fl: "m>c", set: {c: {s: "1"}}}
+
+@ sentinel | Sentinel: switching over when the master fails | Replication
+sum: **Sentinel is a small program that watches the servers. If several of them agree that the master is gone, they elect one of themselves, and that one makes a replica the new master.** You need at least three, on machines that fail independently. [[S|Failure detection is performed when multiple Sentinels agree about the fact a given master is no longer available.]] [[S|You need at least three Sentinel instances for a robust deployment.]]
+src: S=d:sentinel C=s:sentinel.c F=f:sentinel G=f:redis R=d:replication
+rel: replication, partial-resync, wait, cluster-failover, pubsub, acl
+par: replica-priority, min-replicas-to-write, min-replicas-max-lag, replica-announced, replica-announce-ip
+# plain
+Three guards watch a door. One calls: "Nobody answers in there!" It could be that only this one's telephone is broken. So it asks the others. If a second one says the same, they consider the door closed. Then they vote on who gives the orders. Only if more than half agree may that one act. So two can never give different orders at the same time. [[S|This lowers the probability of false positives.]] [[S|This only happens with the vote of the majority of the Sentinel processes.]]
+The clients ask the guards, not the door: "Which server is the master at the moment?" [[S|clients connect to Sentinels in order to ask for the address of the current Redis master responsible for a given service]]
+# ops
+- **Three, not two.** If there are two and the machine with the master and one Sentinel fails, the other one is alone. That is no majority, and nothing happens. [[S|The Sentinel running in the other box S2 will not be able to authorize a failover, so the system will become not available.]]
+- **Two numbers, two meanings.** In `sentinel monitor mymaster 10.0.0.1 6379 2`, the 2 is the quorum: so many have to see the failure. For acting, more than half of all Sentinels is always needed. [[S|However the quorum is only used to detect the failure.]] [[F|a Sentinel will require to be elected by the majority of the known Sentinels in order to start a failover]]
+- **How long does it take?** First `down-after-milliseconds`, 30 seconds by default, then the vote and the switch. A smaller value reacts faster, but also to a short pause, for example through a slow command. [[F|sentinel down-after-milliseconds mymaster 30000]] [[F|Number of milliseconds the master (or any attached replica or sentinel) should be unreachable]]
+- **Writes to the old master are lost.** If it is cut off but still running, clients near it go on writing to it. Later it becomes a replica and throws that away. Limit this with `min-replicas-to-write 1`. [[S|This data will be lost forever since when the partition will heal, the master will be reconfigured as a replica of the new master, discarding its data set.]] [[S|will stop accepting writes if it can't write to at least 1 replica]]
+- **The client library has to support Sentinel.** [[S|You need Sentinel support in your clients.]]
+- **Docker and NAT** confuse it, because the addresses it learns are not reachable. Set `announce-ip` and `announce-port`, or use the network of the host. [[S|Docker performs port remapping, breaking Sentinel auto discovery of other Sentinel processes and the list of replicas for a master.]]
+- **Protect the channel `__sentinel__:hello`.** Whoever can publish there can deceive Sentinel. Forbid it to all other users with an {acl|ACL}. [[S|any client that can > publish to this channel on a monitored node can send forged HELLO messages]]
+- **Try it out.** `SENTINEL CKQUORUM mymaster` checks whether enough are there. [[S|Check if the current Sentinel configuration is able to reach the quorum needed to failover a master, and the majority needed to authorize the failover.]] [[S|There is no HA setup which is safe if you don't test from time to time]]
+# dev
+- **Suspicion and agreement.** `SDOWN`: one Sentinel gets no valid answer to its `PING` any more. `ODOWN`: at least as many as the quorum say so. That is asked about only for masters. [[S|a down condition that is local to a given Sentinel instance]] [[S|The ODOWN condition only applies to masters.]]
+- **The vote.** Each round has a number, the epoch. Each Sentinel votes only once per round, for the first that asks. The winner needs more than half and at least the quorum. [[C|Each Sentinel can vote just one time per epoch.]] [[C|Absolute majority between voters (50% + 1).]] [[C|And anyway at least master->quorum votes.]]
+- **Which replica?** Out are all that do not answer, were cut off too long, or have priority 0. Of the others the smallest `replica-priority` wins, then the one with the most data, then the smallest run ID. [[S|A lower priority will be preferred.]] [[S|the replica that received more data from the master is selected]] [[S|selecting the replica with the lexicographically smaller run ID]] [[C|Slave priority can't be zero, otherwise the slave is discarded.]]
+- **The switch.** The winner sends `REPLICAOF NO ONE` to the chosen one and waits until that reports itself as the master. Then it points the other replicas to it. How many of them at the same time is set by `parallel-syncs`. [[C|#define SENTINEL_FAILOVER_STATE_SEND_SLAVEOF_NOONE 3]] [[C|#define SENTINEL_FAILOVER_STATE_WAIT_PROMOTION 4]] [[S|sets the number of replicas that can be reconfigured to use the new master after a failover at the same time]]
+- **How do they find each other?** Every two seconds each one publishes its address and its view in the channel `__sentinel__:hello` of every server. So you only have to name the master. A newer view has a higher epoch and wins. [[S|every two seconds, announcing its presence with ip, port, runid]] [[S|Hello messages also include the full current configuration of the master.]] [[S|will all converge to the same configuration with the higher version number]]
+- **If the clock jumps,** a Sentinel does not trust itself any more. For 30 seconds it only watches and does not act (TILT). [[C|TILT happens when we find something odd with the time, like a sudden change in the clock.]] [[S|If everything appears to be normal for 30 second, the TILT mode is exited.]]
+# scene
+rows: ["s1 s2 s3", "m", "r1 r2"]
+nodes:
+  s1: {t: "Sentinel 1", s: "watches", k: actor}
+  s2: {t: "Sentinel 2", s: "watches", k: actor}
+  s3: {t: "Sentinel 3", s: "watches", k: actor}
+  m: {t: "Master", s: "", c: mem}
+  r1: {t: "Replica 1", s: "position 1030", c: mem}
+  r2: {t: "Replica 2", s: "position 1000", c: mem}
+steps:
+- {t: "The master no longer answers. Sentinel 1 is the first to notice. [[S|a down condition that is local to a given Sentinel instance]]", on: "s1 m", fl: "s1>m", set: {m: {c: ghost, s: "does not answer"}, s1: {s: "SDOWN"}}}
+- {t: "It asks the others. Sentinel 2 sees it the same way. The quorum of 2 is reached. [[S|reached when enough Sentinels (at least the number configured as the quorum parameter of the monitored master) have an SDOWN condition]]", on: "s1 s2 s3", fl: "s1>s2 s1>s3", set: {s1: {s: "ODOWN"}, s2: {s: "SDOWN"}}}
+- {t: "Sentinel 1 asks for votes and gets two of three. Now it may act. [[S|one of the Sentinels need to be elected leader for the failover]]", on: "s1 s2", fl: "s2>s1", set: {s1: {s: "leads, epoch 7"}}}
+- {t: "It picks replica 1, which has more data, and makes it the master. [[S|the replica that received more data from the master is selected]]", on: "s1 r1", fl: "s1>r1", set: {r1: {t: "New master", c: disk}}}
+- {t: "Replica 2 is pointed to it. It only has to fetch what it is missing. [[S|the other additional replicas are reconfigured to use the new master]] [[R|replicas connecting to the newly promoted master don't have to perform a full sync]]", on: "r1 r2", fl: "r1>r2", set: {r2: {s: "position 1030"}}}
+- {t: "If the old master comes back, it becomes a replica. What only it had is gone. [[S|the master will be reconfigured as a replica of the new master, discarding its data set]]", on: "m r1", fl: "r1>m", set: {m: {t: "Old master", s: "now a replica", c: mem}}}

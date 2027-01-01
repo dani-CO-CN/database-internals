@@ -1,0 +1,156 @@
+@ big-picture | The big picture | Start here
+sum: **Redis keeps the whole data set in memory and uses the disk only to get it back after a restart.** One thread executes all commands, one after the other. Two kinds of files can protect the data: a log of all writes (AOF) and a snapshot (RDB). [[Q|Redis is an in-memory but persistent on disk database]] [[L|Redis serves all the requests using a single thread]] [[P|AOF persistence logs every write operation received by the server.]] [[P|RDB persistence performs point-in-time snapshots of your dataset at specified intervals.]]
+src: Q=d:get-started/faq L=d:optimization/latency P=d:persistence F=f:redis R=d:replication K=s:kvstore.c D=s:dict.c A=s:aof.c V=s:version.h C=d:reference/cluster-spec
+rel: life-of-a-write, life-of-a-read, event-loop, keyspace, aof, rdb, replication, first-settings
+par: appendonly, save, maxmemory, appendfsync
+# plain
+Picture a clerk who knows everything by heart. [[Q|data served from memory, disk used for storage]]
+- **One clerk, one queue.** Customers ask one after the other. Each answer takes so little time that nobody notices the queue. But if one customer asks for something that takes long, all the others wait. This is the {event-loop}. [[L|Redis can serve a single request in every given moment, so all the requests are served sequentially]] [[L|when a request is slow to serve all the other clients will wait for this request to be served]]
+- **The memory of the clerk** is the {keyspace}: a big table from keys to values. A value is more than a text. It can also be a list, a set or a sorted set, for example. [[Q|values can contain more complex data types, with atomic operations defined on those data types]]
+- **The diary:** if you want, the clerk writes down every change. After a fainting fit the clerk reads the diary from the start and knows everything again. This is the {aof|append only file}. [[P|These operations can then be replayed again at server startup, reconstructing the original dataset.]]
+- **The photo:** from time to time a twin takes a picture of everything the clerk knows, while the clerk goes on working. This is the {rdb|snapshot}. [[P|The child starts to write the dataset to a temporary RDB file.]] [[P|RDB maximizes Redis performances since the only work the Redis parent process needs to do in order to persist is forking a child that will do all the rest.]]
+- **The colleagues** listen and remember the same things: {replication}. [[R|replica Redis instances to be exact copies of master instances]]
+# ops
+- **Without a change of the settings, only snapshots are taken.** `appendonly` is `no`. If the power fails, the writes since the last snapshot are gone. That can be minutes. [[F|By default Redis asynchronously dumps the dataset on disk.]] [[F|may result into a few minutes of writes lost (depending on the configured save points)]] [[F|appendonly no]]
+- **Three things deserve most of your attention:** a limit for the memory ({eviction}), the choice between {aof|log} and {rdb|snapshot}, and {latency|no slow commands}. The page {first-settings} lists where to start. [[F|Set a memory usage limit to the specified amount of bytes.]] [[P|The general indication you should use both persistence methods is if you want a degree of data safety comparable to what PostgreSQL can provide you.]] [[L|Make sure you are not running slow commands that are blocking the server.]]
+- **The data must fit into the memory.** There is no plan for data on disk. Larger sets of data are spread over several servers, see {cluster-slots}. [[Q|data sets that can't be larger than memory]] [[Q|for now there are no plans to create an on disk backend for Redis]] [[C|The cluster's key space is split into 16384 slots, effectively setting an upper limit for the cluster size of 16384 master nodes]]
+# dev
+- **The files are never searched.** They are only written from front to back and read from front to back. So they can be compact and simple. [[Q|the two on-disk storage formats (RDB and AOF) don't need to be suitable for random access, so they are compact and always generated in an append-only fashion]]
+- **Not quite one thread.** Some work happens beside the main thread: closing and syncing files and freeing large values ({background-threads}), and, if you switch it on, reading from and writing to the network ({io-threads}). [[F|there are certain threaded operations such as UNLINK, slow I/O accesses and other things that are performed on side threads]] [[F|Now it is also possible to handle Redis clients socket reads and writes in different I/O threads.]]
+- **Snapshots come from a second process,** made with `fork`. Linux copies a page of memory only when one of the two changes it. See {fork-cow}. [[Q|Redis forks (creates a child process) that is an exact copy of the parent.]] [[Q|A page will be duplicated only when it changes in the child or in the parent.]]
+- **This guide** follows Redis 8.12.2, the open source server. [[V|#define REDIS_VERSION "8.12.2"]]
+# scene
+rows: ["c c2", "t", "m", "a r"]
+nodes:
+  c: {t: "Application 1", k: actor}
+  c2: {t: "Application 2", k: actor}
+  t: {t: "Main thread", s: "one command at a time", k: actor}
+  m: {t: "All data in memory", c: mem, k: strip, cells: "a=1|b=2|."}
+  a: {t: "Log of writes (AOF)", s: "if switched on", c: disk, k: strip, cells: "a=1+|b=2+|."}
+  r: {t: "Snapshot (RDB)", c: disk, k: strip, cells: ".|.|."}
+steps:
+- {t: "Two applications send commands. The main thread takes one after the other. [[L|all the requests are served sequentially]]", on: "c c2 t", fl: "c>t c2>t"}
+- {t: "A write changes the data in memory. [[Q|very high write and read speed is achieved]]", on: "t m", fl: "t>m", set: {m: {cells: "a=1|b=2|c=3*"}}}
+- {t: "The same write is added to the end of the log. [[P|AOF persistence logs every write operation received by the server.]]", on: "t a", fl: "t>a", set: {a: {cells: "a=1+|b=2+|c=3*"}}}
+- {t: "In the normal setting the log is confirmed on disk once per second. [[F|appendfsync everysec]] [[P|The suggested (and default) policy is to fsync every second.]]", on: "a", set: {a: {cells: "a=1+|b=2+|c=3+"}}}
+- {t: "Now and then a second process writes a snapshot of everything. [[P|We now have a child and a parent process.]] [[P|The child starts to write the dataset to a temporary RDB file.]]", on: "m r", fl: "m>r", set: {r: {cells: "a=1+|b=2+|c=3+"}}}
+- {t: "After a restart the memory is filled again from a file. If the log is switched on, it is used, because it is more complete. [[P|the AOF file will be used to reconstruct the original dataset since it is guaranteed to be the most complete]]", on: "a m", fl: "a>m"}
+
+@ life-of-a-write | The life of a SET | Start here
+sum: **A write changes the memory first, then goes into a buffer for the log, and the client gets its answer.** When the log reaches the disk depends on one setting. With the usual one, the answer does not wait for the disk. [[A|we accumulate all the AOF writes in a memory buffer and write it on disk using this function just before entering the event loop again]] [[P|The suggested (and default) policy is to fsync every second.]]
+src: A=s:aof.c G=f:redis P=d:persistence S=s:server.c N=s:networking.c B=s:bio.c L=d:reference/clients R=d:replication E=s:ae.c Y=d:optimization/latency W=n:write.2
+rel: life-of-a-read, event-loop, keyspace, aof, aof-fsync, replication, page-cache
+par: appendonly, appendfsync, maxmemory
+# plain
+Follow one command through the whole server: [[S|call() is the core of Redis execution of a command.]]
+```text
+SET user:42 "Ada"
+```
+Two things are surprising at first. The answer `OK` arrives before the disk has confirmed anything, unless you ask for that. And the replicas are not asked either. [[P|appendfsync everysec: fsync every second.]] [[R|the master does not wait every time for a command to be processed by the replicas]]
+So after `OK` the value is in the memory of the server. If Redis itself crashes, the log is usually complete, because Linux already has it. If the power fails, the last second or so can be missing. [[G|Redis can lose just one second of writes in a dramatic event like a server power outage, or a single write if something wrong with the Redis process itself happens, but the operating system is still running correctly]]
+# ops
+- **Is a write safe?** With `appendfsync always` it is on the disk before the client gets its answer. With `everysec` a power failure can cost about a second. Without the log it can cost minutes. See {aof-fsync}. [[P|appendfsync always: fsync every time new commands are appended to the AOF.]] [[G|Redis can lose just one second of writes]] [[G|may result into a few minutes of writes lost (depending on the configured save points)]]
+- **Wait for replicas yourself,** if a write is important: {wait|WAIT and WAITAOF}. [[R|Synchronous replication of certain data can be requested by the clients using the WAIT command.]]
+- **Send many commands at once.** All commands that lie in the buffer of a client are executed in one go. That saves round trips. [[L|once new data is read from a client, all the queries contained in the current buffers are processed sequentially]]
+# dev
+1. **Read.** The event loop reports that the socket of the client has data. Redis reads it with one call and cuts it into commands. See {connections}. [[L|It only performs a single read() system call every time there is something new to read from the client socket.]] [[N|Process the query buffer for client 'c', setting up the client argument vector for command execution.]]
+2. **Check.** Does the command exist, is the number of arguments right, may this user do this, does the key belong to this server of the cluster, is there enough memory? [[S|Now lookup the command and check ASAP about trivial error conditions such as wrong arity, bad command name and so forth.]] [[S|Check if the user can run this command according to the current ACLs.]] [[S|If cluster is enabled perform the cluster redirection here.]] [[S|Handle the maxmemory directive.]]
+3. **Execute.** The function of the command changes the {keyspace}. Nobody else runs at this moment, so there are no locks. [[S|call() is the core of Redis execution of a command.]] [[Y|all the requests are served sequentially]]
+4. **Pass on.** If the data has changed, the command goes into the buffer of the log and into the stream for the replicas. [[S|Propagate the command into the AOF and replication link.]] [[S|Check if the command operated changes in the data set.]]
+5. **Write the log.** Before the loop sleeps again, the buffer is written to the file, once for all clients of this round. [[A|we accumulate all the AOF writes in a memory buffer and write it on disk using this function just before entering the event loop again]] [[S|Write the AOF buffer on disk, must be done before handleClientsWithPendingWrites]]
+6. **Answer.** Only after that the replies are sent. So the order is the same with every setting, only the `fsync` differs. [[S|Handle writes with pending output buffers.]] [[A|Since we are required to write the AOF before replying to the client]]
+7. **Sync.** With `everysec` a {background-threads|second thread} calls `fsync` about once per second. [[A|With this append fsync policy we do background fsyncing.]]
+# scene
+rows: ["c", "t", "m b", "k", "d"]
+nodes:
+  c: {t: "Client", s: "SET user:42", k: actor}
+  t: {t: "Main thread", k: actor}
+  m: {t: "Data in memory", c: mem, k: strip, cells: "user:41|."}
+  b: {t: "AOF buffer", s: "inside Redis", c: mem, k: strip, cells: ".|."}
+  k: {t: "Page cache of Linux", c: mem, k: strip, cells: "41+|."}
+  d: {t: "AOF on disk", c: disk, k: strip, cells: "41+|."}
+steps:
+- {t: "The main thread reads the command from the socket and checks it. [[N|Process the query buffer for client 'c', setting up the client argument vector for command execution.]]", on: "c t", fl: "c>t"}
+- {t: "The value is changed in memory. [[S|call() is the core of Redis execution of a command.]]", on: "t m", fl: "t>m", set: {m: {cells: "user:41|user:42*"}}}
+- {t: "The command is copied into a buffer for the log. [[S|Propagate the command into the AOF and replication link.]]", on: "t b", fl: "t>b", set: {b: {cells: "42*|."}}}
+- {t: "At the end of the round the buffer is written to the file. For Linux that means: into the page cache. [[A|write it on disk using this function just before entering the event loop again]] [[W|does not make any guarantee that data has been committed to disk]]", on: "b k", fl: "b>k", set: {b: {cells: ".|."}, k: {cells: "41+|42*"}}}
+- {t: "Now the client hears: OK. [[S|Handle writes with pending output buffers.]]", on: "t c", fl: "t>c", set: {c: {s: "OK"}}}
+- {t: "Within about a second another thread calls fsync. Only now does the write survive a power failure. [[P|appendfsync everysec: fsync every second.]] [[A|With this append fsync policy we do background fsyncing.]]", on: "k d", fl: "k>d", set: {k: {cells: "41+|42+"}, d: {cells: "41+|42+"}}}
+
+@ life-of-a-read | The life of a GET | Start here
+sum: **A read never touches the disk.** The key is looked up in a table in memory and the value goes back to the client. What takes time is mostly the network, not the lookup. [[Q|data served from memory, disk used for storage]] [[B|Redis processes most commands in sub microsecond range, a client performing many roundtrips to the server will have to pay for these network and system related latencies]]
+src: Q=d:get-started/faq B=d:optimization/latency D=s:db.c L=d:reference/clients N=s:networking.c S=s:server.c R=d:replication C=d:reference/client-side-caching K=f:redis
+rel: life-of-a-write, keyspace, connections, event-loop, expiration, client-side-caching, latency
+par: lfu-decay-time, maxmemory-policy
+# plain
+A `GET` is a question to somebody who knows everything by heart. There is no cellar to go to, as in a database on disk. [[Q|Being the main data representation on memory, Redis operations must be carefully handled to make sure there is always an updated version of the data set on disk.]]
+But the question has to travel. A network of 1 Gbit/s needs about 200 microseconds for the way, far more than Redis needs for the answer. So it pays to ask several questions in one letter. [[B|The typical latency of a 1 Gbit/s network is about 200 us, while the latency with a Unix domain socket can be as low as 30 us.]] [[B|An efficient client will therefore try to limit the number of roundtrips by pipelining several commands together.]]
+Reading has small side effects. A key whose time is up is removed at this moment. And Redis notes when the key was last used, so that it can later throw away what nobody asks for. [[D|A key gets expired if it reached it's TTL.]] [[D|The key's last access time is updated.]]
+# ops
+- **Fewer trips.** Use `MGET` for many keys, send several commands at once, or keep the answer in the application: {client-side-caching}. [[B|Prefer to use aggregated commands (MSET/MGET), or commands with variadic parameters (if possible) over pipelining.]] [[C|Client-side caching is a technique used to create high performance services.]]
+- **Same machine?** Then a Unix socket is quicker than TCP. [[B|If your client is on the same host than the server, use Unix domain sockets.]]
+- **Reads from a replica** can be a little old, because replicas follow with a delay. See {replication}. [[R|Redis uses by default asynchronous replication, which being low latency and high performance, is the natural replication mode for the vast majority of Redis use cases]]
+- **Hit or miss?** `INFO stats` counts both: `keyspace_hits` and `keyspace_misses`. [[D|The global keys hits/misses stats are updated (reported in INFO).]]
+# dev
+1. **Read and check** the command, as for a {life-of-a-write|write}. [[N|Process the query buffer for client 'c', setting up the client argument vector for command execution.]]
+2. **Look up.** `lookupKey` finds the key in the hash table. In the cluster there is one table per slot. See {keyspace}. [[D|Lookup a kvobj for read or write operations, or return NULL if the it is not found in the specified DB.]] [[D|Return slot-specific dictionary for key based on key's hash slot when cluster mode is enabled, else 0.]]
+3. **Is the time up?** Then the key counts as missing. A master deletes it now. A replica only says that it is not there and waits for the master. See {expiration}. [[D|this function also returns NULL if the key is logically expired but still existing, in case this is a replica]] [[D|Even if the key expiry is master-driven, we can correctly report a key is expired on replicas]]
+4. **Note the access,** but not while a {fork-cow|child process} is saving. Otherwise a plain read would change a page of memory, and Linux would have to copy it. [[D|Don't do it if we have a saving child, as this will trigger a copy on write madness.]]
+5. **Answer.** The reply goes into the buffer of the client. At the end of the round Redis tries to write it directly to the socket. [[N|This way before re-entering the event loop, we can try to directly write to the client sockets avoiding a system call.]]
+# scene
+rows: ["c", "t", "h", "v"]
+nodes:
+  c: {t: "Client", s: "GET user:42", k: actor}
+  t: {t: "Main thread", k: actor}
+  h: {t: "Table of keys", s: "in memory", c: mem, k: strip, cells: "user:7|user:42|user:99|."}
+  v: {t: "Value", s: "in memory", c: mem, k: strip, cells: "Ada"}
+steps:
+- {t: "The command arrives and is cut out of the input buffer. [[N|Process the query buffer for client 'c', setting up the client argument vector for command execution.]]", on: "c t", fl: "c>t"}
+- {t: "The key is looked up in the hash table. [[D|Lookup a kvobj for read or write operations]]", on: "t h", fl: "t>h", set: {h: {cells: "user:7|user:42^|user:99|."}}}
+- {t: "Is the key expired? No. So the time of the access is noted. [[D|A key gets expired if it reached it's TTL.]] [[D|The key's last access time is updated.]]", on: "h v", fl: "h>v", set: {v: {cells: "Ada^", s: "used just now"}}}
+- {t: "The value is copied into the reply and sent at the end of the round. The disk was never asked. [[N|This way before re-entering the event loop, we can try to directly write to the client sockets]] [[Q|data served from memory]]", on: "t c", fl: "v>t t>c", set: {c: {s: "Ada"}, h: {cells: "user:7|user:42|user:99|."}, v: {cells: "Ada"}}}
+
+@ first-settings | The first settings to check | Start here
+sum: **Redis runs without any setting, but for serious use you should decide four things: how much memory it may use, what happens when that is full, how the data is saved, and who may connect.** Two switches of Linux belong to it. [[G|Set a memory usage limit to the specified amount of bytes.]] [[G|how Redis will select what to remove when maxmemory is reached]] [[G|By default Redis asynchronously dumps the dataset on disk.]] [[A|By default, Redis does not require any authentication]] [[A|Set the Linux kernel overcommit memory setting to 1.]]
+src: G=f:redis A=d:admin P=d:persistence Y=s:syscheck.c F=d:get-started/faq L=d:reference/clients E=d:reference/eviction/index U=d:config O=s:config.c
+rel: eviction, aof, rdb, acl, fork-cow, client-buffers, backup, big-picture
+par: maxmemory, maxmemory-policy, appendonly, save, bind, protected-mode, requirepass, maxmemory-clients, repl-backlog-size
+# plain
+Think of moving into a flat. The light works at once. But you still decide who gets a key, what happens when the cupboards are full, and where the important papers are kept. [[G|By default protected mode is enabled.]] [[G|Set a memory usage limit to the specified amount of bytes.]]
+First decide what Redis is for you. This answers most of the other questions. [[P|If you care a lot about your data, but still can live with a few minutes of data loss in case of disasters, you can simply use RDB alone.]]
+- **A cache.** The data exists somewhere else. Then set a limit and let Redis throw away old keys. You may not need any file at all. [[E|Redis is commonly used as a cache to speed up read accesses to a slower server or database.]] [[P|You can disable persistence completely.]]
+- **A store.** The data exists only here. Then switch on the log, take snapshots as backups, and never let Redis throw keys away. [[P|The general indication you should use both persistence methods is if you want a degree of data safety comparable to what PostgreSQL can provide you.]] [[G|noeviction -> Don't evict anything, just return an error on write operations.]]
+# ops
+- **`maxmemory`:** without it Redis takes as much as it wants, until Linux kills it. Leave room: with 10 GB free, set 8 or 9. If there are many writes during a snapshot, Redis can need up to twice its memory for a while. See {fork-cow}. [[A|it will report errors instead of failing when the system memory limit is near to be reached]] [[A|So if you think you have 10 GB of free memory, set it to 8 or 9.]] [[A|while saving an RDB file on disk or rewriting the AOF log, Redis can use up to 2 times the memory normally used]] [[A|the Linux kernel OOM killer can kill the Redis process]]
+- **`maxmemory-policy`:** the default `noeviction` answers writes with an error when the memory is full. For a cache, `allkeys-lru` is a good start. See {eviction}. [[G|noeviction -> Don't evict anything, just return an error on write operations.]] [[E|Use allkeys-lru when you expect that a subset of elements will be accessed far more often than the rest.]]
+- **`appendonly yes`** if you want to lose at most about a second. Switch it on at run time with `CONFIG SET`, not by editing the file and restarting. Otherwise Redis starts with an empty log and the data is not loaded. See {aof}. [[P|so you can only lose one second worth of writes]] [[P|If you want to enable AOF in a server that is currently using RDB snapshots, you need to convert the data by enabling AOF via CONFIG command on the live server first.]] [[P|not following this procedure (e.g. just changing the config and restarting the server) can result in data loss!]]
+- **Who may connect?** With the supplied `redis.conf` only programs on the same machine can. Before you open it, create users with passwords: {acl}. [[G|bind 127.0.0.1 -::1]] [[G|protected-mode yes]]
+- **`vm.overcommit_memory = 1`:** otherwise the second process for a snapshot may fail to start, even if there would be enough memory. [[F|if the overcommit_memory setting is set to zero the fork will fail unless there is as much free RAM as required to really duplicate all the parent memory pages]] [[A|Set the Linux kernel overcommit memory setting to 1.]]
+- **Huge pages off:** Linux should not use them always. They make every copy during a snapshot much larger. Redis switches them off for itself (`disable-thp`). [[Y|When they are this can cause copy-on-write logic to consume much more memory and reduce performance during forks.]] [[G|disable-thp yes]]
+- **`maxmemory-clients`:** a limit for the buffers of all clients together. The documentation recommends about 5 % for larger installations. See {client-buffers}. [[L|for any large production deployment, it is highly recommended to configure some non-zero maxmemory-clients value]] [[L|A value 5%, for example, can be a good place to start.]]
+- **`repl-backlog-size`:** 1 MB is small. A replica that was away for a moment otherwise needs a complete copy. See {partial-resync}. [[G|The bigger the replication backlog, the longer the replica can endure the disconnect and later be able to perform a partial resynchronization.]] [[G|repl-backlog-size 1mb]]
+```bash
+redis-cli CONFIG SET maxmemory 8gb
+redis-cli CONFIG SET maxmemory-policy allkeys-lru
+redis-cli CONFIG SET appendonly yes
+redis-cli CONFIG REWRITE
+```
+# dev
+- **Most settings can be changed while Redis runs,** with `CONFIG SET`. The change is lost at the next restart unless you also run `CONFIG REWRITE`, which writes it into the file. [[U|at the next restart of Redis, the old configuration will be used instead]] [[U|you can use CONFIG REWRITE, which will automatically scan your configuration files and update the fields that don't match the current configuration value]]
+- **In the code every setting is one line** with a name, a default value and a flag that says whether it can be changed at run time. The list of settings in this guide is made from these lines. [[O|createBoolConfig("appendonly", NULL, MODIFIABLE_CONFIG, server.aof_enabled, 0, NULL, updateAppendonly),]] [[O|createBoolConfig("daemonize", NULL, IMMUTABLE_CONFIG, server.daemonize, 0, NULL, NULL),]]
+- **Some settings are protected.** `dir` and `dbfilename` decide where Redis writes files. An attacker could use them to write anywhere. So they can only be changed at run time if the configuration file allows it. [[G|Redis uses default hardened security configuration directives to reduce the attack surface on innocent users.]] [[O|createStringConfig("dbfilename", NULL, MODIFIABLE_CONFIG]]
+- **Redis checks the system itself.** `redis-server --check-system` tests the clock, the overcommit setting, huge pages and more. [[Y|Performs various system checks, returns 0 if any check fails, 1 otherwise.]] [[Y|Verify overcommit is enabled.]] [[Y|Make sure transparent huge pages aren't always enabled.]]
+# scene
+rows: ["r", "m", "a b", "d"]
+nodes:
+  r: {t: "Memory of the machine", s: "16 GB", k: gauge, v: 0, max: 16, m: [[10, "maxmemory"]]}
+  m: {t: "Redis", s: "no limit yet", k: actor}
+  a: {t: "Policy", s: "noeviction", c: idle}
+  b: {t: "Who may connect", s: "this machine only", c: idle}
+  d: {t: "On disk", s: "snapshots only", c: disk}
+steps:
+- {t: "Without a limit the data grows until the machine is full. [[A|your Redis instance accidentally consumes too much memory, Redis can crash when it is out of memory]]", on: "r m", set: {r: {v: 15, tone: dirty}}}
+- {t: "maxmemory sets a limit and leaves room for snapshots, buffers and Linux. [[A|maxmemory should be set by calculating the overhead for Redis, other than data, and the fragmentation overhead]]", on: "r m", set: {r: {v: 9, tone: disk}, m: {s: "maxmemory 10gb"}}}
+- {t: "The policy says what happens at the limit: errors, or old keys go. [[G|how Redis will select what to remove when maxmemory is reached]]", on: "a", set: {a: {s: "allkeys-lru"}}}
+- {t: "The log protects against losing more than about a second. [[P|so you can only lose one second worth of writes]]", on: "d", set: {d: {s: "log and snapshots"}}}
+- {t: "Only then open the door, and only to users with a password. [[A|This is a big security issue if you leave Redis exposed on the internet or other places where attackers can reach it.]]", on: "b", set: {b: {s: "users with passwords"}}}

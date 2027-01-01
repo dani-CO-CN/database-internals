@@ -1,0 +1,345 @@
+@ strings | Strings: texts, numbers, bytes | Data types
+sum: **The simplest value: a sequence of bytes, up to 512 MB.** Redis does not care whether it is a text, a picture or a number. It always knows the length, and it stores small values in an especially compact way. [[S|Redis strings store sequences of bytes, including text, serialized objects, and binary arrays.]] [[S|A value can't be bigger than 512 MB.]] [[D|the string is binary safe and can contain \0 characters in the middle, as the length is stored in the sds header]]
+src: S=d:data-types/strings C=d:commands/set K=s:object.h D=s:sds.c H=s:sds.h O=s:object.c T=s:t_string.c G=f:redis
+rel: keyspace, listpack, allocator, bitmaps-hll, transactions, hashes
+par: proto-max-bulk-len
+# plain
+In the language C a text ends where a zero byte stands. To know the length you have to count all the letters. And a picture with a zero byte in the middle would be cut off. So Redis writes the length in front of the text. Then it knows it at once, and any byte may occur inside. [[D|the length is stored in the sds header]]
+Behind the text Redis often leaves free room. Then it can append something without moving the whole text. [[D|enlarge more than needed, to avoid need for future reallocs on incremental growth]]
+# ops
+- **Count with `INCR`.** Redis reads the number, adds one and writes it back. Nobody can come in between, because only one command runs at a time. So no count is lost. [[S|The INCR command parses the string value as an integer, increments it by one, and finally sets the obtained value as the new value.]] [[S|it will never happen that client 1 reads "10", client 2 reads "10" at the same time, both increment to 11, and set the new value to 11]]
+- **Change only if nothing happened in the meantime:** `SET key new IFEQ old` (since 8.4). That replaces many small scripts. [[S|With the IFEQ option, SET succeeds only if the current value equals the one you pass.]]
+- **Get many at once** with `MGET`. That saves trips through the network. [[S|The ability to set or retrieve the value of multiple keys in a single command is also useful for reduced latency.]]
+- **Mind large values.** A value of 100 MB has to go through the one thread and the network as a whole. For the limit of 512 MB see `proto-max-bulk-len`. [[G|bulk requests, that are, elements representing single strings, are normally limited to 512 mb]]
+- **`SET` replaces everything,** also a list or a hash under the same name, and it removes an expiry. [[S|SET will replace any existing value already stored into the key, in the case that the key already exists, even if the key is associated with a non-string value]] [[C|Any previous time to live associated with the key is discarded on successful SET operation.]]
+# dev
+- **Three encodings.** `OBJECT ENCODING key` shows which one is used: [[K|encoding: an implementation detail of how the value is represented in memory for the given type]]
+  - `int`: the text is a number. Then it stands in the entry itself, in place of the pointer. [[O|Check if we can represent this string as a long integer.]]
+  - `embstr`: short. Entry and text lie in one piece of memory. The limit is 44 bytes, so that the piece fits into 64 bytes. [[O|The current limit of 44 is chosen so that the biggest string object we allocate as EMBSTR will still fit into the 64 byte arena of jemalloc.]]
+  - `raw`: everything else. The text has its own piece of memory. [[O|otherwise the RAW encoding is used]]
+- **The head has five sizes.** A short text gets 1 byte for its length, a long one up to 8 bytes. So a text of ten letters does not pay for a length it will never have. [[D|Returns the minimum SDS type required to store a string of the given length.]] [[H|uint8_t len; /* used */]]
+- **When appending,** the size is doubled, up to 1 MB of extra room. After that 1 MB is added each time. [[H|#define SDS_MAX_PREALLOC (1024*1024)]] [[D|When greedy is 1, enlarge more than needed]] [[D|if (newlen < SDS_MAX_PREALLOC)]] [[D|newlen += SDS_MAX_PREALLOC;]]
+- **Small numbers are shared.** For frequent numbers Redis keeps one object that is used in many places. Not for values of keys if it has to remember when each key was last used. [[O|The function avoids returning a shared integer when LFU/LRU info are needed]]
+# scene
+rows: ["a", "b", "c", "x"]
+nodes:
+  a: {t: "INCR visits", s: "encoding int", c: mem, k: strip, cells: "head|41"}
+  b: {t: "SET name Ada", s: "encoding embstr", c: mem, k: strip, cells: "head|length 3|A|d|a|\\0"}
+  c: {t: "SET page …", s: "encoding raw", c: mem, k: strip, cells: "head|pointer"}
+  x: {t: "A piece of memory of its own", c: mem, k: strip, cells: "length|text …|free|free"}
+steps:
+- {t: "A number needs no text. It stands in the entry itself. [[O|Check if we can represent this string as a long integer.]]", on: "a"}
+- {t: "INCR adds one. [[S|increments it by one, and finally sets the obtained value as the new value]]", on: "a", set: {a: {cells: "head|42*"}}}
+- {t: "A short text lies directly behind the head. One look into memory is enough. [[O|will still fit into the 64 byte arena of jemalloc]]", on: "b"}
+- {t: "A long text lies elsewhere. The pointer leads to it. Its length stands in front. [[D|the length is stored in the sds header]]", on: "c x", fl: "c>x"}
+- {t: "APPEND uses the free room behind the text. Nothing has to be moved. [[D|If there's already sufficient free space, this function returns without any action]]", on: "x", set: {x: {cells: "length*|text …|more*|free"}}}
+
+@ listpack | Small things packed tightly | Data types
+sum: **Small hashes, lists, sets and sorted sets are not stored as real tables and trees. All their elements stand one after the other in a single piece of memory, a listpack.** That can save up to nine tenths of the memory. When the value grows, Redis converts it. [[P|Listpack -- A lists of strings serialization format]] [[M|uses up to 10 times less memory (with 5 times less memory used being the average saving)]] [[M|If a specially encoded value overflows the configured max size, Redis will automatically convert it into normal encoding.]]
+src: P=s:listpack.c M=d:optimization/memory-optimization G=f:redis I=s:intset.c E=d:commands/object-encoding
+rel: hashes, lists, sets, sorted-sets, streams, keyspace, allocator
+par: hash-max-listpack-entries, hash-max-listpack-value, set-max-intset-entries, set-max-listpack-entries, zset-max-listpack-entries, list-max-listpack-size
+# plain
+For a shopping list of five things nobody builds a card index with drawers. You write everything on one slip of paper and read it from the top. That is fast, because the slip is short. With five thousand things it would no longer work. Then the card index is worth it. [[M|When hashes are small we can instead just encode them in an O(N) data structure, like a linear array with length-prefixed key-value pairs.]]
+Redis does the same. Searching through a listpack means reading from the beginning. But memory that lies in one place is read quickly, because the processor fetches it in larger pieces. [[M|a linear array of key-value pairs happens to play very well with the CPU cache (it has a better cache locality than a hash table)]]
+# ops
+- **The limits** decide when the value is converted. If one of them is exceeded, the whole value changes: [[G|Hashes are encoded using a memory efficient data structure when they have a small number of entries, and the biggest entry does not exceed a given threshold.]]
+  - hash: 512 fields, 64 bytes per field or value [[G|hash-max-listpack-entries 512]] [[G|hash-max-listpack-value 64]]
+  - set: 128 members, or 512 if all are whole numbers [[G|set-max-listpack-entries 128]] [[G|set-max-intset-entries 512]]
+  - sorted set: 128 members, 64 bytes each [[G|zset-max-listpack-entries 128]] [[G|zset-max-listpack-value 64]]
+- **Keep many small hashes instead of millions of keys.** Example: put 100 objects each into one hash. That is the old trick for saving memory. [[M|a few keys use a lot more memory than a single key containing a hash with a few fields]]
+- **Do not raise the limits blindly.** Every look and every change goes through the whole piece. Measure first. [[M|This operation is very fast for small values, but if you change the setting in order to use specially encoded values for much larger aggregate types the suggestion is to run some benchmarks and tests to check the conversion time.]]
+- **Which form does a value have?** `OBJECT ENCODING key` tells you. [[E|Returns the internal encoding for the Redis object stored at key.]]
+# dev
+- **Structure:** 4 bytes total length, 2 bytes number of elements, the elements, and an end mark. [[P|32 bit total len + 16 bit number of elements.]]
+- **Each element** carries its type and length in front, and its own length once more at the end. With that Redis can also read from back to front. [[P|Store a reverse-encoded variable length field, representing the length of the previous element of size 'l', in the target buffer 'buf'.]]
+- **Numbers are packed.** From 0 to 127 one byte is enough, larger ones take 2, 3, 4, 5 or 9. A text "1000" becomes a number by itself. [[P|Single byte 0-127 integer.]] [[P|if (enclen != NULL) *enclen = 2;]] [[P|if (enclen != NULL) *enclen = 9;]] [[P|determine if the element can be represented inside the listpack encoded as integer]]
+- **Sets of numbers** have a form of their own: a sorted row of numbers, all equally wide (2, 4 or 8 bytes). Redis searches it by halving. If a larger number comes, the whole row becomes wider. [[I|INTSET_ENC_INT16 < INTSET_ENC_INT32 < INTSET_ENC_INT64]] [[I|mid = ((unsigned int)min + (unsigned int)max) >> 1;]] [[I|Upgrades the intset to a larger encoding and inserts the given integer.]]
+- **More than 1 GB is never allowed,** whatever the settings say. [[P|Don't let listpacks grow over 1GB in any case]]
+# scene
+rows: ["c", "l", "h", "e0 e1 e2"]
+nodes:
+  c: {t: "HSET user:1 …", k: actor}
+  l: {t: "Listpack", s: "one piece of memory", c: mem, k: strip, cells: "length|count 2|name|Ada|age|36|end"}
+  h: {t: "Hash table", s: "not needed yet", c: ghost, k: strip, cells: ".|.|."}
+  e0: {t: "Entry", c: ghost, hide: true}
+  e1: {t: "Entry", c: ghost, hide: true}
+  e2: {t: "Entry", c: ghost, hide: true}
+steps:
+- {t: "A hash with two fields: names and values stand one after the other. [[M|like a linear array with length-prefixed key-value pairs]]", on: "l"}
+- {t: "A third field is simply added at the end. [[P|Append the specified element 'ele' of length 'size' at the end of the listpack.]]", on: "c l", fl: "c>l", set: {l: {cells: "length*|count 3*|name|Ada|age|36|city*|Ulm*|end"}}}
+- {t: "Reading a field: Redis goes through the piece from the front. [[M|encode them in an O(N) data structure, like a linear array]]", on: "l", set: {l: {cells: "length|count 3|name^|Ada^|age^|36|city|Ulm|end"}}}
+- {t: "Now somebody writes a text of 5,000 letters. The limit is exceeded, so Redis builds a real table. [[M|If a specially encoded value overflows the configured max size, Redis will automatically convert it into normal encoding.]]", on: "c l h e0 e1 e2", fl: "c>h l>h", show: "e0 e1 e2", set: {h: {c: mem, s: "one place per field", cells: "•|•|•"}, l: {c: ghost, s: "freed", cells: "."}, e0: {s: "name = Ada", c: mem}, e1: {s: "age = 36", c: mem}, e2: {s: "city = 5,000 letters", c: mem}}}
+
+@ lists | Lists | Data types
+sum: **A list keeps elements in the order in which they came. Adding and taking at both ends takes the same short time, no matter how long the list is.** Inside it is a chain of small packets. [[L|the operation of adding a new element in the head or in the tail of the list is performed in constant time]] [[Q|A doubly linked list of listpacks]]
+src: L=d:data-types/lists V=d:commands/rpoplpush Q=s:quicklist.c H=s:quicklist.h G=f:redis T=s:t_list.c
+rel: listpack, blocking, streams, pubsub, event-loop
+par: list-max-listpack-size, list-compress-depth
+# plain
+Think of a train. You can couple wagons at the front and at the back in no time. But if you want to get to wagon 5,000, you have to walk through the train. [[L|not so fast in lists implemented by linked lists (where the operation requires an amount of work proportional to the index of the accessed element)]]
+If every single passenger had a wagon of their own, the train would consist mostly of couplings. So Redis puts many elements into one wagon, 8 kB per wagon. [[G|8 Kb <-- good]]
+# ops
+- **As a queue:** `LPUSH` at one end, `RPOP` at the other. With `BRPOP` the worker waits until something arrives, see {blocking}. [[L|BRPOP and BLPOP which are versions of RPOP and LPOP able to block if the list is empty]]
+- **Do not lose a job.** If a worker takes a job with `RPOP` and then crashes, it is gone. `LMOVE` puts it into a second list in the same step. Or use {streams}, which remember who got what. [[V|Redis is often used as a messaging server to implement processing of background jobs or other kinds of messaging tasks.]] [[V|the obtained queue is not reliable as messages can be lost]] [[V|the consumer fetches the message and at the same time pushes it into a processing list]]
+- **Keep only the last 1,000:** `LPUSH`, then `LTRIM key 0 999`. [[L|Redis allows us to use lists as a capped collection, only remembering the latest N items and discarding all the oldest items using the LTRIM command.]]
+- **Reading near the ends is fast, in the middle it is not.** [[L|accessing small ranges towards the head or the tail of the list is a constant time operation]]
+- **Long lists can be compressed.** `list-compress-depth 1` packs all packets except the first and last. Off by default. [[G|The head and tail of the list are always uncompressed for fast push/pop operations.]] [[G|0: disable all list compression]]
+# dev
+- **Short lists** consist of a single {listpack}. Only when it gets too large does Redis make a chain of it (`quicklist`). [[T|to see if we need to convert a listpack to a quicklist]]
+- **Each packet** has a head of 32 bytes with pointers to the one before and the one after it, the size and the number of elements. [[H|quicklistNode is a 32 byte struct describing a listpack for a quicklist.]]
+- **Walking to element 5,000:** Redis does not look into every packet. It adds up the numbers in the heads until it has the right one. [[Q|if ((accum + n->count) > seek_index) {]]
+- **A very large element** gets a packet of its own, without a listpack. [[H|PLAIN=1 (a single item as char array), PACKED=2 (listpack with multiple items)]]
+- **Compression with LZF.** To read a compressed packet, Redis unpacks it and packs it again afterwards. [[H|bool, true if node is temporary decompressed for usage]]
+# scene
+rows: ["p", "a b c", "w"]
+nodes:
+  p: {t: "LPUSH", k: actor}
+  a: {t: "Packet 1", s: "8 kB", c: mem, k: strip, cells: ".|j7|j6"}
+  b: {t: "Packet 2", s: "8 kB", c: mem, k: strip, cells: "j5|j4|j3"}
+  c: {t: "Packet 3", s: "8 kB", c: mem, k: strip, cells: "j2|j1|."}
+  w: {t: "RPOP", k: actor}
+steps:
+- {t: "A new job comes in at the front. Only the first packet is touched. [[L|adding a new element in the head or in the tail of the list is performed in constant time]]", on: "p a", fl: "p>a", set: {a: {cells: "j8*|j7|j6"}}}
+- {t: "A worker takes the oldest job from the back. Only the last packet is touched. [[G|The head and tail of the list are always uncompressed for fast push/pop operations.]]", on: "c w", fl: "c>w", set: {c: {cells: "j2|.|."}, w: {s: "got j1"}, a: {cells: "j8|j7|j6"}}}
+- {t: "An element in the middle: Redis counts through the heads of the packets until it is there. [[L|the operation requires an amount of work proportional to the index of the accessed element]]", on: "a b", fl: "a>b", set: {w: {s: "LINDEX 4"}, b: {cells: "j5|j4^|j3"}}}
+- {t: "When the last packet is empty, it is removed from the chain. [[Q|Returns 1 if the entire node was deleted, 0 if node still exists.]]", on: "c", set: {b: {cells: "j5|j4|j3"}, c: {cells: ".|.|.", c: ghost, s: "freed"}, w: {s: "got j2"}}}
+
+@ hashes | Hashes: objects with fields | Data types
+sum: **A hash holds many fields with values under one key, like a small record.** Small ones are packed tightly. Large ones become a hash table of their own. [[H|Redis hashes are record types structured as collections of field-value pairs.]] [[H|small hashes (i.e., a few elements with small values) are encoded in special way in memory that make them very memory efficient]]
+src: H=d:data-types/hashes T=s:t_hash.c G=f:redis E=s:hash_entry.h B=s:ebuckets.h M=d:optimization/memory-optimization
+rel: listpack, keyspace, expiration, strings, rehashing
+par: hash-max-listpack-entries, hash-max-listpack-value, hash-min-template-entries, hash-max-template-entries
+# plain
+A form with fields: name, age, city. You can read or change a single field without copying out the whole form. [[H|HGET retrieves a single field]]
+Now imagine a cabinet with a million forms of the same kind. On each of them the same field names are printed. It would be cheaper to print the names once and to keep only the answers in the cabinet. Redis can do this as well. [[T|Instead of repeating the field names in every key, a single immutable template stores the names once and every matching hash references it, keeping only its own values.]]
+# ops
+- **For objects, use a hash** instead of one key per property. That saves much memory. [[M|instead of using different keys for name, surname, email, password, use a single hash with all the required fields]]
+- **Single fields can have an expiry:** `HEXPIRE key 60 FIELDS 1 token`. This exists since version 7.4. One page of the documentation about saving memory still says that it does not. [[H|Redis 7.4 introduced the ability to specify an expiration time or a time-to-live (TTL) value for individual hash fields.]] [[M|hash fields can't have an associated time to live (expire) like a real key]]
+- **Templates** save the field names of many hashes of the same kind. They are off. With `hash-min-template-entries 5`, hashes with at least five fields are converted when they are next written. Use them only if the fields hardly ever change. [[G|A hash with at least this many fields is automatically converted to the template encoding on write.]] [[G|The default 0 disables automatic conversion.]] [[G|a workload that frequently changes field names pays a template lookup or creation on every such write instead of saving memory]]
+- **Take care with `HGETALL`** on large hashes. It reads everything, and all the others wait. Use `HSCAN` or `HMGET`. [[H|are O(n), where n is the number of field-value pairs]] [[H|HMGET is similar to HGET but returns an array of values]]
+# dev
+- **Small:** a {listpack} with field, value, field, value. The limits are 512 fields and 64 bytes. [[T|Note that small hashes are represented with listpacks]] [[G|hash-max-listpack-entries 512]]
+- **Large:** a hash table. Field and value lie together in one piece of memory, with the expiry in front if there is one. [[T|The entry structure unifies field and value into a single allocation, with optional expiration metadata.]]
+- **With expiry:** in addition each hash keeps its own list, sorted by time. A higher list over all hashes says which of them has the next field to end. [[T|Each hash instance maintains its own set of hash field expiration within its private ebuckets DS.]] [[T|a global ebuckets DS with expiration time value that reflects their next minimum time to expire]]
+- **With a template:** the hash holds only the number of the template and its values. The names in the template are sorted. Redis finds a field by halving and then knows the position of the value. [[T|A field lookup binary-searches the sorted names for its index (hashTemplateFieldIndex), then reads the value stored at that same index.]]
+- **A template is never changed.** If a hash gets a new field, it switches to another template. [[T|So adding a field (HSET) or removing one (HDEL) does not edit the template: the hash just switches to the template for the new field set]]
+# scene
+rows: ["a", "b", "t", "x y"]
+nodes:
+  a: {t: "user:1", s: "listpack", c: mem, k: strip, cells: "name|Ada|city|Ulm"}
+  b: {t: "user:2", s: "listpack", c: mem, k: strip, cells: "name|Bo|city|Bonn"}
+  t: {t: "Template 1", s: "not there yet", c: ghost, k: strip, cells: ".|."}
+  x: {t: "user:1", s: "", c: ghost, k: strip, cells: ".|.|.", hide: true}
+  y: {t: "user:2", s: "", c: ghost, k: strip, cells: ".|.|.", hide: true}
+steps:
+- {t: "Two hashes with the same fields. The names are stored twice. [[T|Many hashes often share the exact same set of field names]]", on: "a b", set: {a: {cells: "name*|Ada|city*|Ulm"}, b: {cells: "name*|Bo|city*|Bonn"}}}
+- {t: "With templates the names are stored only once, sorted. [[T|a single immutable template stores the names once]]", on: "t", set: {t: {s: "stored once", c: mem, cells: "city|name"}}}
+- {t: "Each hash holds just the number of the template and its values in the same order. [[T|Values are packed inline and the leading id maps back to the template.]]", on: "x y t", show: "x y", fl: "x>t y>t", set: {x: {cells: "no. 1|Ulm|Ada", c: mem}, y: {cells: "no. 1|Bonn|Bo", c: mem}, a: {c: ghost, s: "old form"}, b: {c: ghost, s: "old form"}}}
+- {t: "HGET user:2 name: in the template name stands at the second place. So the second value is the answer. [[T|then reads the value stored at that same index]]", on: "t y", fl: "t>y", set: {t: {cells: "city|name^"}, y: {cells: "no. 1|Bonn|Bo^"}}}
+
+@ sets | Sets | Data types
+sum: **A set holds each member once, without an order. Asking "is this one in it?" takes the same short time at any size.** Redis can also calculate what two sets have in common. [[S|A Redis set is an unordered collection of unique strings (members).]] [[S|Most set operations, including adding, removing, and checking whether an item is a set member, are O(1).]] [[S|Perform common set operations such as intersection, unions, and differences.]]
+src: S=d:data-types/sets P=d:data-types/probabilistic/hyperloglogs I=s:intset.c T=s:t_set.c E=s:set_entry.h G=f:redis N=d:whats-new/8-12 A=d:optimization/latency
+rel: listpack, sorted-sets, bitmaps-hll, expiration, hashes
+par: set-max-intset-entries, set-max-listpack-entries, set-max-listpack-value
+# plain
+A guest list at the door. Nobody is on it twice, and the order does not matter. The only question is: is the name on it, yes or no? [[S|if you add a member that already exists, it will be ignored]]
+# ops
+- **Good for:** who has already voted, which labels does an article have, which users are online. [[S|Track unique items (e.g., track all unique IP addresses accessing a given blog post).]]
+- **Intersections can be expensive.** Redis goes through the smallest set and asks all others. With large sets this can take long, and everybody waits. Do that on a replica. [[T|test the element against all the other sets]] [[A|you should run a replica using Redis replication where you run all your slow queries]]
+- **If an estimate is enough,** how many different visitors there were, take a {bitmaps-hll|HyperLogLog}. It needs at most 12 kB, no matter how many there are. [[P|The Redis implementation uses up to 12 KB of memory]] [[S|Sets membership checks on large datasets (or on streaming data) can use a lot of memory.]]
+- **Members can have an expiry** since version 8.12: `SEXPIRE`. [[N|You can now set an expiration on individual set members]]
+# dev
+- **Three forms,** from small to large. The first one that fits is used: [[T|The implementation of each encoding: intset, listpack, listpack with member expirations (listpackex) and hashtable.]]
+  - `intset`: only whole numbers, up to 512, sorted. See {listpack}. [[G|Sets have a special encoding when a set is composed of just strings that happen to be integers in radix 10 in the range of 64 bit signed integers.]] [[G|set-max-intset-entries 512]]
+  - `listpack`: up to 128 short members. [[G|set-max-listpack-entries 128]]
+  - `hashtable`: everything else. The member is the key, there is no value. [[T|everything but the hash table]]
+- **With an expiry** a member gets a few bytes in front of its text, and a list sorted by time is added. [[E|With expiration: an ExpireMeta prefix, then the member sds.]] [[E|The ExpireMeta is what makes the entry an item of the set's private ebuckets tree]]
+- **All forms are used in the same way.** Each of them brings a table with its functions. So the commands need not know which form they have before them. [[T|This lets t_set.c dispatch to the right implementation without an if/else chain on robj->encoding.]]
+# scene
+rows: ["c", "i", "l", "h"]
+nodes:
+  c: {t: "SADD seen …", k: actor}
+  i: {t: "intset", s: "sorted numbers", c: mem, k: strip, cells: "3|7|12"}
+  l: {t: "listpack", s: "not used", c: ghost, k: strip, cells: ".|.|.|.|."}
+  h: {t: "hashtable", s: "not used", c: ghost, k: strip, cells: ".|.|.|.|.|.|.|."}
+steps:
+- {t: "So far only whole numbers. They stand in order. [[G|Sets have a special encoding when a set is composed of just strings that happen to be integers]]", on: "i"}
+- {t: "SADD 9: the place is found by halving, and the number is put in between. [[I|Search for the position of \"value\".]] [[I|mid = ((unsigned int)min + (unsigned int)max) >> 1;]]", on: "c i", fl: "c>i", set: {i: {cells: "3|7|9*|12"}}}
+- {t: "SADD Ada: that is not a number. The set becomes a listpack. [[G|Sets containing non-integer values are also encoded using a memory efficient data structure when they have a small number of entries]]", on: "i l", fl: "i>l", set: {i: {cells: ".|.|.", s: "freed", c: ghost}, l: {cells: "3|7|9|12|Ada*", s: "one piece of memory", c: mem}}}
+- {t: "With more than 128 members it becomes a hash table. Then the size no longer matters for a search. [[G|set-max-listpack-entries 128]]", on: "l h", fl: "l>h", set: {l: {cells: ".|.|.|.|.", s: "freed", c: ghost}, h: {cells: "Ada|7|…|12|…|3|…|9", s: "one place per member", c: mem}}}
+
+@ sorted-sets | Sorted sets | Data types
+sum: **A sorted set gives each member a number, the score, and keeps everything sorted by it.** So you get the best ten, or all between two values, without sorting. Since version 8.12 a tree of small packed pages does the work. Before that it was a structure called a skip list. [[D|A Redis sorted set is a collection of unique strings (members) ordered by an associated score.]] [[D|actually they are already sorted]] [[B|This file uses a small hash table and one B+ tree.]]
+src: D=d:data-types/sorted-sets B=s:zset_btree.c Z=s:t_zset.c G=f:redis A=d:commands/zadd
+rel: listpack, sets, lists, expiration, keyspace, rehashing
+par: zset-max-listpack-entries, zset-max-listpack-value
+# plain
+The results of a game, best first. Two questions have to be answered quickly. "Who is in places 1 to 10?" And "how many points does Ada have?" For the first you need a list sorted by points, for the second one sorted by names. [[B|The traditional Redis encoding uses a hash table for the first question and a skiplist for the second.]]
+So Redis keeps both: a tree sorted by points, and a small index for the names. The trick is that the index stores almost nothing itself. It only says on which page of the tree the member stands. There one looks for it. [[B|An entry does not store the member pointer, score, complete hash, or a separate allocation.]] [[B|the score leaf number leads to a small packed page where the real member is compared]]
+# ops
+- **Good for:** tables of results, things sorted by time, queues with priorities, limits per time window. [[D|you can use sorted sets to easily maintain ordered lists of the highest scores in a massive online game]] [[D|you can use a sorted set to build a sliding-window rate limiter to prevent excessive API requests]]
+- **Same score?** Then the members are sorted by their bytes. [[D|If B and A have exactly the same score, then A > B if the A string is lexicographically greater than the B string.]]
+- **The score is a floating-point number.** Whole numbers are exact only up to 2⁵³. Keep that in mind for long numbers such as identifiers. [[D|every element in a sorted set is associated with a floating point value, called the score]] [[A|This format precisely represents integers between -(2^53) and +(2^53), inclusive.]]
+- **Move between two sets** in one step with `ZMOVE` (since 8.12), for example from "due" to "in progress". [[D|use ZMOVE to atomically move members between sorted sets while preserving their scores]]
+- **Up to 128 short members** everything is a {listpack}, read from the front. [[G|zset-max-listpack-entries 128]]
+# dev
+- **Documentation and code.** The documentation page still says that a sorted set consists of a skip list and a hash table. In the code of 8.12 this is true only for intermediate results, for example of `ZUNION`. What is stored under a key is a `listpack` or a `btree`. [[D|Sorted sets are implemented via a dual-ported data structure containing both a skip list and a hash table]] [[Z|a SKIPLIST-encoded zset is never stored in the keyspace]] [[Z|Large ZSETs use the packed B+ tree and compact member hash index implemented in zset_btree.c.]]
+- **The leaves of the tree** hold scores and members, sorted, packed tightly, and at most 4095 bytes large. Scores that are close to each other are stored as small differences to a common base. [[B|requests at most 4095 bytes from the allocator]] [[B|A leaf stores one base and bit-packed differences from that base.]]
+- **The pages above** know for each page below them the highest score and the number of elements. The highest score leads to the right place. With the number Redis calculates the rank: it adds up how many are to the left. [[B|Inner score pages contain child pointers, the maximum score below each child, and the number of elements below each child.]] [[B|The counts are what make rank searches possible in the same tree.]]
+- **A range** needs one search from the top. Then it goes from leaf to leaf, because they are linked. [[B|The leaves are linked in both directions, so a range starts with one tree search and then reads consecutive memory pages.]]
+- **The index of names** is a flat hash table. Eight entries share a group. It grows step by step, not all at once. [[B|The by-name index is an open addressed hash table.]] [[B|Eight entries share one bucket.]] [[B|The table is resized incrementally.]]
+- **Members of 320 bytes or more** lie outside the page. Otherwise few would fit in. [[B|Members of 320 bytes or more use a separate allocation]]
+- **If members always arrive in order,** for example with the time as the score, Redis fills a page completely before it starts the next. Otherwise every page would stay half empty. [[B|Once an edge leaf reaches its element limit, start another full-size leaf instead of splitting it.]]
+# scene
+rows: ["q", "r", "l1 l2 l3", "n"]
+nodes:
+  q: {t: "Question", k: actor}
+  r: {t: "Inner page", s: "highest score, count", c: mem, k: strip, cells: "≤20: 3|≤50: 3|≤90: 3"}
+  l1: {t: "Leaf 1", c: mem, k: strip, cells: "Bo 5|Cy 12|Di 20"}
+  l2: {t: "Leaf 2", c: mem, k: strip, cells: "Eva 31|Flo 44|Gus 50"}
+  l3: {t: "Leaf 3", c: mem, k: strip, cells: "Hal 61|Ida 77|Ada 90"}
+  n: {t: "Index of names", s: "name → leaf", c: mem, k: strip, cells: "Ada 3|Bo 1|Cy 1|Di 1|Eva 2|Flo 2|…"}
+steps:
+- {t: "All with 40 to 70 points: the inner page says that they start in leaf 2. [[B|Inner score pages contain child pointers, the maximum score below each child]]", on: "q r", fl: "q>r", set: {q: {s: "40 to 70?"}, r: {cells: "≤20: 3|≤50: 3^|≤90: 3"}}}
+- {t: "From there Redis simply reads on to the right. [[B|The leaves are linked in both directions]]", on: "l2 l3", fl: "r>l2 l2>l3", set: {l2: {cells: "Eva 31|Flo 44^|Gus 50^"}, l3: {cells: "Hal 61^|Ida 77|Ada 90"}}}
+- {t: "How many points does Ada have? The index names the leaf, and there the member is looked up. [[B|the score leaf number leads to a small packed page where the real member is compared]]", on: "q n l3", fl: "q>n n>l3", set: {q: {s: "ZSCORE Ada"}, r: {cells: "≤20: 3|≤50: 3|≤90: 3"}, n: {cells: "Ada 3^|Bo 1|Cy 1|Di 1|Eva 2|Flo 2|…"}, l2: {cells: "Eva 31|Flo 44|Gus 50"}, l3: {cells: "Hal 61|Ida 77|Ada 90^"}}}
+- {t: "Which place, counted from below? Three plus three in the leaves to the left, and two before her in her own: eight are in front of her. [[B|The counts are what make rank searches possible in the same tree.]]", on: "q r l3", fl: "q>r r>l3", set: {q: {s: "ZRANK Ada: 8"}, n: {cells: "Ada 3|Bo 1|Cy 1|Di 1|Eva 2|Flo 2|…"}, r: {cells: "≤20: 3^|≤50: 3^|≤90: 3"}}}
+
+@ streams | Streams: a log with readers | Data types
+sum: **A stream is a list to which you only add. Each entry has a number made from the time. Groups of readers share the work, and Redis remembers what has not been confirmed yet.** [[S|A Redis stream is a data structure that acts like an append-only log]] [[H|Stream item ID: a 128 bit number composed of a milliseconds time and a sequence counter.]] [[S|A consumer group tracks all the messages that are currently pending]]
+src: S=d:data-types/streams H=s:stream.h T=s:t_stream.c I=d:data-types/streams/idempotency G=f:redis
+rel: lists, pubsub, blocking, listpack, aof-fsync, replication
+par: stream-node-max-bytes, stream-node-max-entries
+# plain
+A ship's log: every event goes on the next line, with the time. Nobody crosses anything out. Anybody can read from any point, also yesterday's page. That is the difference from {pubsub}, where whoever does not listen at the moment hears nothing. [[S|Auto-generation of IDs by the server is almost always what you want]] [[S|every new entry added will have a higher ID compared to all the past entries]]
+If several workers share the entries, each gets different ones. For each entry handed out Redis makes a note: "Eva has this one, since 10:15". Only when Eva says "done" is the note deleted. If Eva never answers, somebody else can take over. [[S|Redis tracks all the unacknowledged messages explicitly, and remembers who received which message]]
+# ops
+- **Write:** `XADD key * field value`. The star means that Redis chooses the number. [[S|in this case, we passed * because we want the server to generate a new ID for us]]
+- **Read in a group:** `XREADGROUP GROUP g eva COUNT 10 BLOCK 5000 STREAMS key >`. When done: `XACK`. [[S|the command will return only new messages never delivered to other consumers so far]] [[S|XACK is the command that allows a consumer to mark a pending message as correctly processed.]]
+- **After a crash** the worker reads its open entries again with `0` in place of `>`. Entries of a worker that never returns are taken over with `XAUTOCLAIM`. [[S|the command will let us access our history of pending messages]] [[S|XAUTOCLAIM identifies idle pending messages and transfers ownership of them to a consumer.]]
+- **Limit the length,** otherwise the stream grows forever: `XADD key MAXLEN ~ 100000 * …`. With `~` Redis removes only whole packets. That is far cheaper than an exact length. [[S|The ~ argument between the MAXLEN option and the actual count means, I don't really need this to be exactly 1000 items.]] [[S|With this argument, the trimming is performed only when we can remove a whole node.]]
+- **Sent twice?** If the answer to `XADD` gets lost, the sender does not know whether the entry arrived. With `IDMP producer number` (since 8.6) Redis recognizes the repetition. [[I|the producer has no way of knowing if that message was delivered]] [[I|With idempotent message processing, producers can guarantee at-most-once production even under such scenarios.]]
+- **How safe is an entry?** As safe as every other write to Redis. What counts is the {aof-fsync|setting of the log}. And a failover can lose entries. [[S|AOF must be used with a strong fsync policy if persistence of messages is important in your application.]] [[S|By default the asynchronous replication will not guarantee that XADD commands or consumer groups state changes are replicated]]
+- **Several workers per group mean no fixed order.** If you need one, use one stream per worker. [[S|messages about the same logical item may be consumed out of order]] [[S|If you use 1 stream -> 1 consumer, you are processing messages in order.]]
+# dev
+- **Structure:** a tree whose keys are the numbers of the entries. At its leaves hang {listpack|listpacks} with many entries each, up to 4096 bytes or 100 entries. [[T|Low level stream encoding: a radix tree of listpacks.]] [[G|stream-node-max-bytes 4096]] [[G|stream-node-max-entries 100]]
+- **Entries of one packet are similar.** So the first one serves as a model. If a later entry has the same fields, it stores only the values, and of the number only the difference. [[T|having the same field as the "master" entry at the start of the listpack]] [[T|it is encoded as difference between the master ID and this entry ID]]
+- **Deleting only marks an entry.** The packet is freed when all of its entries are gone. [[T|used to mark the entry as deleted]] [[T|If this is the last element in the listpack, we can remove the whole node.]]
+- **A group** stores the last number handed out and a tree of open entries. Each of these belongs at the same time to the list of its worker. [[H|Last delivered (not acknowledged) ID for this group.]] [[H|This is a radix tree that has every message delivered to consumers (without the NOACK option) that was yet not acknowledged as processed.]] [[H|all the pending messages delivered to this consumer not yet acknowledged]]
+- **If the clock goes back,** the numbers still grow. Redis keeps the old time and raises the counter behind it. [[S|if the current milliseconds time happens to be smaller than the previous entry time, then the previous entry time is used instead]]
+# scene
+rows: ["p", "s", "g", "a b"]
+nodes:
+  p: {t: "Sender", k: actor}
+  s: {t: "Stream", s: "numbers grow", c: mem, k: strip, cells: "101|102|103|."}
+  g: {t: "Group: open entries", s: "last handed out: 101", c: mem, k: strip, cells: ".|.|."}
+  a: {t: "Ada", k: actor}
+  b: {t: "Bo", k: actor}
+steps:
+- {t: "A new entry goes to the end. [[S|appends a new entry to the specified stream]]", on: "p s", fl: "p>s", set: {s: {cells: "101|102|103|104*"}}}
+- {t: "Ada and Bo ask for new entries. Each gets a different one. Redis notes who has what. [[S|Redis tracks all the unacknowledged messages explicitly, and remembers who received which message]]", on: "s g a b", fl: "s>a s>b", set: {s: {cells: "101|102|103|104"}, g: {s: "last handed out: 103", cells: "102: Ada*|103: Bo*|."}, a: {s: "works on 102"}, b: {s: "works on 103"}}}
+- {t: "Ada is done and confirms. The note is deleted. [[S|XACK is the command that allows a consumer to mark a pending message as correctly processed.]]", on: "a g", fl: "a>g", set: {a: {s: "XACK 102"}, g: {cells: ".|103: Bo*|."}}}
+- {t: "Bo crashes. The entry 103 stays noted as open. [[S|messages that were delivered to some consumer of the consumer group, but are yet to be acknowledged as processed]]", on: "b g", set: {b: {s: "crashed", c: ghost}, a: {s: ""}}}
+- {t: "After a while Ada takes over the entry. It is processed after all. [[S|XAUTOCLAIM identifies idle pending messages and transfers ownership of them to a consumer.]]", on: "a g", fl: "g>a", set: {a: {s: "works on 103"}, g: {cells: ".|103: Ada*|."}}}
+
+@ bitmaps-hll | Bitmaps and HyperLogLog: counting with little memory | Data types
+sum: **A bitmap needs one single bit per user. A HyperLogLog needs 12 kB for any number, but its count is only an estimate.** Both are strings inside, unless you switch on the new compressed bitmaps. [[B|4 billion users using just 512 MB of memory]] [[P|The Redis implementation uses up to 12 KB of memory and provides a standard error rate of 0.81%.]] [[H|The use of the Redis string data type.]]
+src: B=d:data-types/strings/bitmaps P=d:data-types/probabilistic/hyperloglogs S=d:commands/setbit H=s:hyperloglog.c C=s:bitroar.c G=f:redis
+rel: strings, sets, listpack, arrays
+par: bitmap-default-roaring, hll-sparse-max-bytes, proto-max-bulk-len
+# plain
+**Bitmap.** A long row of light switches, one per user. Switch number 4711 is on: user 4711 was here today. That needs very little room, as long as the numbers of the users have no large gaps. [[B|it is possible to remember a single bit information]]
+**HyperLogLog.** Imagine people toss coins and each tells you how often in a row it was heads. If somebody had heads ten times in a row, many must have tossed. Redis does this with the bits of a hash value. From the longest row it estimates how many different ones there were. It does not remember a single name. [[H|in order to estimate cardinalities larger than 10^9]] [[P|you no longer need to use an amount of memory proportional to the number of items counted]]
+# ops
+- **Bitmap:** `SETBIT today 4711 1`, count with `BITCOUNT`. With `BITOP AND` you find out who was here on both days. Counting a large bitmap takes time, so divide it into several keys. [[B|BITCOUNT performs population counting, reporting the number of bits set to 1.]] [[B|in general it is better to avoid working with huge keys]]
+- **A single high number makes it large.** `SETBIT key 4000000000 1` on an empty key allocates 500 MB at once. [[S|Redis needs to allocate all intermediate memory]]
+- **Compressed bitmaps** are new in 8.12: `bitmap-default-roaring yes`. They save much if only few bits are set. Small or evenly mixed ones can even get larger. So measure with your own data. Commands such as `GET` no longer work on them. [[B|This can reduce memory use for sparse bitmaps]] [[B|Small bitmaps and irregular dense bitmaps can use as much or more memory than strings]] [[G|generic string commands return WRONGTYPE for them]]
+- **HyperLogLog:** `PFADD visitors ada`, `PFCOUNT visitors`. The typical error is 0.81 %. Counts of several days can be joined with `PFMERGE`, without counting anybody twice. [[P|provides a standard error rate of 0.81%]] [[P|If you need to merge two different HLLs, the PFMERGE command is available.]]
+# dev
+- **Roaring bitmaps** divide the row into blocks of 65,536 bits. Each block has the form that suits it. A block with few bits set is a list, a block with many is a plain row of bits, and long runs are kept as ranges. An empty block is left out. [[C|CRoaring's 64-bit bitmap keeps one container per 2^16-bit chunk, indexed by the chunk's high 48 bits in an ART.]] [[C|if (bitroarRawChunkFitsArray(buf + offset, chunk_len, &cardinality)) {]] [[C|bitroarAppendRawBitsetContainer(roaring, buf + offset, chunk_len, high48);]] [[C|turn dense runs kept as BITSET containers into RUN containers]] [[C|if (cardinality == 0) continue;]]
+- **The HyperLogLog** has 16,384 counters with 6 bits each. That makes 12,288 bytes. Part of the hash value says which counter it is, the rest delivers the row of zeros. [[H|The use of 16384 6-bit registers for a great level of accuracy, using a total of 12k per key.]] [[H|The dense representation uses 12288 bytes]]
+- **While it is still nearly empty** it has a short form: "1,000 counters with 0, then one with 2". Three set counters need only 7 bytes. From 3,000 bytes on Redis changes to the long form. [[H|In the example the sparse representation used just 7 bytes instead of 12k in order to represent the HLL registers.]] [[G|hll-sparse-max-bytes 3000]]
+- **The last result is remembered.** A bit in the head says whether it is still valid. So asking again costs nothing if nothing has changed. [[H|the latest cardinality computed that can be reused if the data structure was not modified since the last computation]]
+# scene
+rows: ["c", "h", "r", "n"]
+nodes:
+  c: {t: "PFADD visitors …", k: actor}
+  h: {t: "Hash value", s: "64 bits", k: strip, cells: ".|."}
+  r: {t: "Counters", s: "8 of 16,384", c: mem, k: strip, cells: "0|0|0|0|0|0|0|0"}
+  n: {t: "Estimate", k: line, s: "0"}
+steps:
+- {t: "The name is turned into a hash value: an even mix of zeros and ones. [[H|The use of a 64 bit hash function]]", on: "c h", fl: "c>h", set: {c: {s: "ada"}, h: {cells: "counter 5|001…"}}}
+- {t: "One part chooses the counter. In the rest the zeros at the beginning are counted: two, plus one makes 3. [[H|Count the number of zeroes starting from bit HLL_REGISTERS]]", on: "h r", fl: "h>r", set: {r: {cells: "0|0|0|0|0|3*|0|0"}}}
+- {t: "The same name again gives the same hash value. Nothing changes, so nobody is counted twice. [[H|there are high probabilities that HLLADD operations don't modify the actual data structure]]", on: "c h r", fl: "c>h h>r", set: {c: {s: "ada again"}, r: {cells: "0|0|0|0|0|3^|0|0"}}}
+- {t: "With many names the counters rise. A counter keeps only its highest value. [[H|Update the register if this element produced a longer run of zeroes.]]", on: "r", set: {c: {s: "many names"}, h: {cells: "…|…"}, r: {cells: "4|2|7|3|5|3|6|4"}}}
+- {t: "From all the counters together a formula calculates the number. In the real one the typical error is 0.81 %. [[P|provides a standard error rate of 0.81%]]", on: "r n", fl: "r>n", set: {n: {s: "a number that is roughly right"}}}
+
+@ arrays | Arrays: numbered places with gaps | Data types
+sum: **An array has numbered places, and there may be huge gaps between them. Reading and writing any place takes the same time.** Only the parts that are really used need memory. [[A|so large index gaps consume very little memory]] [[H|Sparse arrays are random-access sequences indexed by non-negative 64-bit integers.]] [[H|They support O(1) get/set operations and efficient iteration.]]
+src: A=d:data-types/arrays H=s:sparsearray.h C=s:sparsearray.c G=f:redis
+rel: lists, hashes, bitmaps-hll, streams, listpack
+par: array-slice-size, array-sparse-kmax, array-sparse-kmin
+# plain
+A street with house numbers up to one billion, but only a few houses stand. Nobody would plan a letterbox for every number. The street is divided into blocks of 4,096 numbers. A block exists only when the first house is built there. And in a block with few houses only these are listed. [[H|a directory pointing to "slices", which contain just a range of elements]] [[G|array-slice-size 4096]] [[G|Arrays start with sparse slices (sorted key-value pairs) for memory efficiency when elements are scattered.]]
+# ops
+- **Good for** measurements by time, rings of fixed size, and data with large numbers and gaps. [[A|This makes arrays well-suited for timestamped event logs, ring buffers over streaming measurements, sliding-window analytics]]
+- **Two sizes:** `ARLEN` is the highest used number plus one. `ARCOUNT` says how many places are really filled. [[A|ARLEN returns the logical length: the highest set index plus one.]] [[A|ARCOUNT returns the number of non-empty elements.]]
+- **A ring** for the last 1,000 values: `ARRING key 1000 value`. The oldest value is overwritten. [[A|wrapping back to index 0 once the window is full and overwriting the oldest entry]]
+- **Skip gaps** with `ARSCAN`. `ARGETRANGE` returns every empty place as well. [[A|To iterate only the elements that exist and retrieve their indexes alongside their values, use ARSCAN.]] [[A|returns every position in a range—including empty slots as nil]]
+- **Calculate in Redis:** `AROP` gives sum, minimum or maximum of a range without sending all the values. [[A|AROP performs a single-pass aggregate over a contiguous range of elements]]
+# dev
+- **Two levels:** a directory and blocks. For very large numbers there is a third level above, so that the directory itself does not get huge. [[H|For very large/sparse arrays, a three-level "superdir" structure is used.]] [[H|This keeps very large indices from forcing catastrophic flat-directory growth.]]
+- **Two kinds of blocks.** A thin one holds pairs of place and value, sorted. A full one is a plain row, but only as wide as needed. From more than 10 entries the thin one becomes a full one, below 5 it can go back. [[H|Memory-efficient when elements are scattered within the slice.]] [[H|Contiguous array with a sliding window.]] [[G|When a sparse slice exceeds array-sparse-kmax entries, it promotes to a dense slice (direct array).]] [[G|When a dense slice's element count drops below array-sparse-kmin and demotion would save memory, it demotes back to sparse.]]
+- **Small values need no memory of their own.** In 8 bytes there is either a pointer or the value itself: a whole number, a floating-point number or up to 7 letters. Two bits say which it is. [[H|Values are stored in tagged pointer-sized words, using the low 2 bits as a tag.]] [[H|Inline small string (0-7 bytes)]]
+- **The memory is always known.** With each change the sum is corrected, so nobody has to count. [[C|so that kvobjAllocSize() can return an O(1) answer]]
+# scene
+rows: ["c", "d", "s0 s1"]
+nodes:
+  c: {t: "ARSET temp …", k: actor}
+  d: {t: "Directory", s: "one entry per 4,096 places", c: mem, k: strip, cells: ".|.|.|.|."}
+  s0: {t: "Block 0", s: "", c: ghost, k: strip, cells: ".|.|."}
+  s1: {t: "Block 4", s: "", c: ghost, k: strip, cells: ".|.|.|.|.|.|."}
+steps:
+- {t: "Place 7 is written. Block 0 is created, with just one pair in it. [[G|Arrays start with sparse slices (sorted key-value pairs)]]", on: "c d s0", fl: "c>d d>s0", set: {c: {s: "place 7"}, d: {cells: "0*|.|.|.|."}, s0: {s: "pairs", c: mem, cells: "7: 21.5*|.|."}}}
+- {t: "Place 16,390 lies in block 4. The blocks between do not exist. [[H|a directory pointing to \"slices\"]]", on: "c d s1", fl: "c>d d>s1", set: {c: {s: "place 16,390"}, d: {cells: "0|.|.|.|4*"}, s0: {cells: "7: 21.5|.|."}, s1: {s: "pairs", c: mem, cells: "6: 22.1*|.|.|.|.|.|."}}}
+- {t: "Many more values arrive in block 4. With more than ten it becomes a plain row. [[G|When a sparse slice exceeds array-sparse-kmax entries, it promotes to a dense slice (direct array).]]", on: "c s1", fl: "c>s1", set: {c: {s: "the next ones"}, d: {cells: "0|.|.|.|4"}, s1: {s: "plain row", cells: "22.1|22.3|22.2|22.0|21.9|22.4*|…"}}}
+- {t: "Reading place 16,392: the first bits give the block, the rest the place in it. No search at all. [[H|They support O(1) get/set operations]]", on: "d s1", fl: "d>s1", set: {c: {s: "ARGET 16392"}, d: {cells: "0|.|.|.|4^"}, s1: {cells: "22.1|22.3|22.2^|22.0|21.9|22.4|…"}}}
+
+@ vector-sets | Vector sets: finding similar things | Data types
+sum: **In a vector set each member has a point in a space with hundreds of dimensions. Redis finds the nearest neighbors of a point by walking through a net of connections.** That is fast, but it can miss a neighbor now and then. [[R|similar to Sorted Sets but having string elements associated to a vector instead of a score]] [[V|retrieve a subset of items that are the most similar to a specified vector]] [[R|without using the graph search inside the HNSW, so it returns the best matching elements (the perfect result set) that can be used in order to easily calculate the recall]]
+src: R=s:vector-sets/README.md V=d:data-types/vector-sets/_index M=d:data-types/vector-sets/memory H=s:vector-sets/hnsw.c
+rel: modules, sorted-sets, background-threads, replication, rdb
+par:
+# plain
+How do you find the house nearest to you in a strange city? You ask somebody: "who do you know that lives closer to it?" That person sends you on. After a few steps nobody knows anybody closer. Then you have arrived. Above the streets there are also motorways with few exits, for the first long distance. [[H|HNSW (Hierarchical Navigable Small World) Implementation.]]
+The "place" of a text is a list of numbers, a vector. It is usually calculated by a model that has learned to give similar things similar places. [[R|that are the most similar to a specified vector (often a learned embedding)]] [[V|the vectors will typically represent text embeddings and have hundreds of dimensions]]
+# ops
+- **Write and ask:** `VADD key VALUES 3 0.1 0.2 0.7 name`, `VSIM key ELE name COUNT 10`. [[V|Start by adding the point vectors to a set called points using VADD.]]
+- **Memory is the main question.** 300 dimensions need 1200 bytes as floating-point numbers, and 300 bytes in the default setting, which stores one byte per dimension. With `BIN` it is 32 times less than with floating-point numbers, much faster and less exact. [[M|32x smaller]] [[M|300 components at FP32 = 1200 bytes/vector]] [[M|300 components at Q8 = 300 bytes/vector]] [[R|This is much faster and uses less memory, but has impacts on the recall quality.]]
+- **More exact** results come with a larger `EF`: then more candidates are examined, and the search takes longer. How good is it? `TRUTH` compares with every member and gives the perfect result. [[R|higher values mean better recall but slower searches]] [[R|option forces the command to perform a linear scan of all the entries inside the set]]
+- **Filters:** `FILTER '.year > 2000'` looks at the attributes of the members. If hardly anything matches, you may get fewer results than you asked for. [[R|will be more happy to return few or no elements at all]]
+- **Writing is much slower than reading:** a few thousand per second. Large amounts can be divided over several keys and servers. [[R|expect much lower throughput, in the range of a few thousands inserts per second]] [[R|a given very large set of vectors can be partitioned into N different Redis keys]]
+# dev
+- **The net:** with the default setting `M` = 16 each member has about 37 connections on average, over all levels. Few members also exist on the higher levels, the motorways. [[M|Has an average of M * 2 + M * 0.33 pointers (default M = 16).]] [[M|Allocates ~1.33 layers per node.]]
+- **Connections always go both ways.** So a member can really be deleted: its neighbors are known, and they are connected with each other anew. [[H|This library implements true elements deletion, not just marking the element as deleted, but removing it]]
+- **Only the direction counts,** not the length. When it is stored, each vector is brought to length 1. [[H|We normalize on-insert, making cosine similarity and dot product the same.]]
+- **Searching runs in threads of its own,** up to 32 at once. So the main thread stays free. Writing is done by the main thread. With `CAS` at least the search for neighbors happens elsewhere. [[R|command runs in a separate thread by default, allowing Redis to continue serving other commands.]] [[R|A maximum of 32 threads can run concurrently]] [[R|the insertion itself is performed in the main thread]]
+- **The net is saved with the data.** So loading does not have to build it again. Three million members take about 15 seconds. [[R|Vector Sets are able to serialize on disk the graph structure as it is in memory]] [[R|3 million items with 300 components vectors can be loaded back into memory into around 15 seconds]]
+- **It is a {modules|module}** that comes with Redis. [[R|This module implements Vector Sets for Redis]]
+# scene
+rows: ["q", "t", "a b c d", "r"]
+nodes:
+  q: {t: "VSIM like \"cat\"", k: actor}
+  t: {t: "Upper level", s: "few members, long connections", c: mem, k: strip, cells: "car|dog|sun"}
+  a: {t: "wolf", c: mem}
+  b: {t: "dog", c: mem}
+  c: {t: "lynx", c: mem}
+  d: {t: "tiger", c: mem}
+  r: {t: "Nearest found", k: strip, cells: ".|.|."}
+steps:
+- {t: "The search starts above, where there are few members. \"dog\" is nearest to \"cat\" there. [[H|Find entry point for target layer by descending through levels.]]", on: "q t", fl: "q>t", set: {t: {cells: "car|dog^|sun"}}}
+- {t: "It goes down at \"dog\", and its neighbors are examined. [[H|Search the specified layer starting from the specified entry point to collect 'ef' nodes that are near to 'query'.]]", on: "t b a c", fl: "t>b b>a b>c", set: {r: {cells: "dog|.|."}}}
+- {t: "\"lynx\" is closer. So the search goes on with its neighbors. [[R|Graph traversal time scales logarithmically with the number of elements]]", on: "c d", fl: "b>c c>d", set: {r: {cells: "lynx|dog|."}}}
+- {t: "No neighbor is closer any more. The best ones found are the answer. [[R|once the specified amount of elements is reached and the quality check of the other candidates trigger an early stop]]", on: "r q", fl: "d>r r>q", set: {r: {cells: "lynx|tiger|dog"}}}
