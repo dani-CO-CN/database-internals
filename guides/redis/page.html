@@ -1,0 +1,463 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Redis internals atlas</title>
+<meta name="claude:search" content="Visual guide to how Redis 8.12 works inside: event loop, I/O threads, hash tables, listpacks, sorted sets, streams, vector sets, expiration, eviction, memory allocator, fork and copy-on-write, append-only file, fsync, snapshots, file systems, replication, Sentinel, cluster slots, failover, access control and TLS. Step-by-step diagrams, a live simulation of log and snapshots, a settings catalog, and a quoted source for every claim.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+@font-face{font-family:Archivo;src:url(fonts/archivo.woff2) format("woff2");font-weight:100 900;font-stretch:62% 125%;font-display:swap}
+@font-face{font-family:JBMono;src:url(fonts/mono.woff2) format("woff2");font-weight:100 800;font-display:swap}
+:root{
+--bg:#fff;--ink:#14171c;--soft:#545b66;--line:#d6d9de;--panel:#f3f4f6;--hero:#ff9db0;--on-hero:#240d13;--mark:#ffd9e0;--link:#1d4db8;
+--dirty:#ffb38a;--dirty-l:#bf4300;--disk:#a5dfc4;--disk-l:#0a6c49;--mem:#c2d5fb;--mem-l:#2456c4;--idle:#e8eaed;--idle-l:#7f8794;--paper:#fff;
+color-scheme:light}
+:root[data-look=dark]{
+--bg:#111418;--ink:#eef1f5;--soft:#aab2bf;--line:#333a44;--panel:#1a1f26;--hero:#ff9db0;--on-hero:#240d13;--mark:#74263a;--link:#9dbdff;
+--dirty:#8a3509;--dirty-l:#ff9763;--disk:#0f553b;--disk-l:#4fce9c;--mem:#213f83;--mem-l:#86abff;--idle:#2b313a;--idle-l:#8b94a3;--paper:#151920;
+color-scheme:dark}
+:root[data-look=outline]{
+--bg:#13141c;--ink:#f0f1f6;--soft:#b0b4c6;--line:#383b4d;--panel:#1a1c27;--hero:#13141c;--on-hero:#f0f1f6;--mark:transparent;--link:#ffa9ba;
+--dirty:transparent;--dirty-l:#ff9763;--disk:transparent;--disk-l:#4fdba5;--mem:transparent;--mem-l:#8fb4ff;--idle:transparent;--idle-l:#8b90a6;--paper:#13141c;
+color-scheme:dark}
+*{box-sizing:border-box}
+html{scroll-padding-top:76px;-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.6 Archivo,"Helvetica Neue",Arial,sans-serif}
+a{color:var(--link);text-underline-offset:3px;text-decoration-thickness:1px}
+h1,h2,h3{font-stretch:112%;line-height:1.12;text-wrap:balance;margin:0}
+h1{font-weight:780;letter-spacing:-.02em;font-size:clamp(2.1rem,5vw,3.5rem)}
+h2{font-weight:720;font-size:1.55rem}
+h3{font-weight:680;font-size:1.1rem}
+code,pre{font-family:JBMono,Menlo,Consolas,monospace}
+code{font-size:.86em;overflow-wrap:anywhere}
+button,input,select{font:inherit;color:inherit}
+button{cursor:pointer}
+:focus-visible{outline:3px solid var(--mem-l);outline-offset:2px;border-radius:4px}
+.wrap{max-width:1240px;margin:0 auto;padding:0 24px}
+header.top{position:sticky;top:0;z-index:20;background:var(--hero);color:var(--on-hero)}
+:root[data-look=outline] header.top{border-bottom:1px solid var(--line)}
+header.top .wrap{display:flex;align-items:center;gap:4px 18px;min-height:60px}
+header.top a{color:inherit;text-decoration:none;display:inline-flex;align-items:center;min-height:44px}
+header.top nav a:hover{text-decoration:underline}
+.brand{font-weight:780;font-stretch:112%;font-size:1.06rem;margin-right:auto;white-space:nowrap}
+header nav{display:flex;gap:18px}
+.tool{background:transparent;border:1.5px solid currentColor;border-radius:8px;min-height:44px;padding:0 14px}
+select.tool{font-size:16px;padding:0 8px}
+select.tool option{color:#240d13;background:#fff}
+.hero{background:var(--hero);color:var(--on-hero);padding:34px 0 44px}
+.hero .wrap{display:grid;gap:24px}
+.hero h1{max-width:17ch}
+.hero .lead{max-width:60ch;margin:14px 0 0;font-size:1.12rem;line-height:1.5}
+.intro{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(0,1fr);gap:12px 48px;align-items:end}.intro .lead{margin:0 0 6px}
+.hero .lead a{color:inherit;font-weight:650}
+.sim{background:var(--paper);color:var(--ink);border-radius:14px;padding:20px 22px}
+:root[data-look=outline] .sim{border:1px solid var(--line)}
+.sim-grid{display:grid;grid-template-columns:minmax(0,7fr) minmax(0,5fr);gap:18px 36px;align-items:start}
+.sim h2{font-size:1.02rem;margin-bottom:8px}
+.sim p{margin:0}
+.see{font-size:1.3rem;line-height:1.35;font-weight:560;border:2px solid var(--ink);border-radius:10px;padding:10px 14px;margin:0 0 18px!important;font-variant-numeric:tabular-nums}
+.see span{color:var(--soft);font-size:1rem;font-weight:400;display:block}
+.ky{display:grid;grid-template-columns:repeat(8,1fr);gap:5px}
+.ky i{height:34px;border-radius:5px;background:var(--mem);border:1.5px solid var(--mem-l);font:600 15px/31px Archivo,Arial,sans-serif;text-align:center;font-variant-numeric:tabular-nums}
+.ky i.d{background:var(--dirty);border-color:var(--dirty-l)}
+.ky i.off{background:none;border:1.5px dashed var(--line)}
+.ky i.c{border:3px solid var(--ink);line-height:28px}
+.ky i.h{text-decoration:underline;text-decoration-thickness:2px;text-underline-offset:3px}
+.wl{display:grid;grid-template-columns:repeat(40,1fr);gap:2px;grid-auto-rows:12px;min-height:68px;align-content:start}
+.wl i{border-radius:2px;background:var(--disk);border:1px solid var(--disk-l)}
+.wl i.u{background:var(--dirty);border-color:var(--dirty-l)}
+.wl .sub{grid-column:1/-1;margin:0!important}
+.dk{display:grid;grid-template-columns:repeat(24,1fr);gap:3px}
+.dk i{height:12px;border-radius:3px;background:var(--disk);border:1.5px solid var(--disk-l)}
+#cp i{background:var(--mem);border-color:var(--mem-l)}#cp i.off{background:none;border:1px solid var(--line)}.wl{margin-top:12px}
+.dk i.off{background:none;border:1px solid var(--line)}
+.sub{font-size:.88rem;color:var(--soft);line-height:1.4;margin-top:8px!important;font-variant-numeric:tabular-nums}
+.gap{margin-top:18px}
+.say{min-height:3.1em;margin-top:16px!important;font-weight:560;border-top:1px solid var(--line);padding-top:12px}
+.ctl{display:flex;flex-wrap:wrap;gap:10px 14px;align-items:center;margin-top:8px}
+.btn{background:var(--ink);color:var(--bg);border:1.5px solid var(--ink);border-radius:8px;min-height:44px;padding:0 16px;font-weight:600}
+.btn.alt{background:transparent;color:var(--ink)}
+.btn:disabled{opacity:.45;cursor:default}
+.ctl label{display:flex;align-items:center;gap:10px;min-height:44px}
+.ctl select{min-height:44px;border:1.5px solid var(--idle-l);border-radius:8px;background:var(--bg);padding:0 8px;font-size:16px}
+.ctl select option{color:#240d13;background:#fff}
+input[type=range]{accent-color:var(--dirty-l);width:150px;height:44px}
+.legend{display:flex;flex-wrap:wrap;gap:4px 18px;font-size:.88rem;color:var(--soft);margin:12px 0 0;padding:0;list-style:none}
+.legend i{display:inline-block;width:14px;height:14px;border-radius:3px;border:1.5px solid;margin-right:7px;vertical-align:-2px}
+.legend .d{background:var(--dirty);border-color:var(--dirty-l)}.legend .k{background:var(--disk);border-color:var(--disk-l)}.legend .m{background:var(--mem);border-color:var(--mem-l)}.legend .f{background:transparent;border:2.5px solid var(--ink)}.legend .g{background:transparent;border:1.5px dashed var(--idle-l)}
+.sec{display:grid;grid-template-columns:minmax(180px,3fr) 9fr;gap:8px 40px;padding:34px 0;border-top:1px solid var(--line)}
+.sec:first-child{border-top:0}
+.sec ul{list-style:none;margin:0;padding:0;columns:2;column-gap:40px}
+.sec li{break-inside:avoid;padding:0 0 18px}
+.sec li a{font-weight:660;font-size:1.06rem;display:inline-block;padding:4px 0;color:var(--ink);text-decoration-color:var(--idle-l)}
+.sec li a:hover{background:var(--mark)}
+.sec li span{display:block;color:var(--soft);font-size:.96rem;line-height:1.45}
+.page{display:grid;grid-template-columns:230px minmax(0,1fr);gap:48px;padding-top:28px;padding-bottom:60px}
+.side{position:sticky;top:78px;max-height:calc(100vh - 90px);overflow:auto;font-size:.95rem;align-self:start;padding-right:8px}
+.side details{border-bottom:1px solid var(--line)}
+.side summary{cursor:pointer;padding:9px 0;font-weight:640}
+.side a{display:block;padding:5px 0 5px 14px;color:var(--soft);text-decoration:none;line-height:1.35}
+.side a:hover{color:var(--ink);text-decoration:underline}
+.side a[aria-current]{color:var(--ink);font-weight:680}
+.crumb{font-size:.95rem;color:var(--soft);margin:0 0 10px}
+.sum strong,.see b{background:var(--mark);-webkit-box-decoration-break:clone;box-decoration-break:clone;padding:.06em .18em;margin:0 -.1em;border-radius:3px;font-weight:660}
+:root[data-look=outline] .sum strong{border-bottom:2px solid var(--hl,#ffa9ba);border-radius:0}
+.sum{font-size:1.2rem;line-height:1.5;max-width:62ch;margin:16px 0 28px}
+.scene{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:28px;background:var(--panel);border-radius:14px;padding:22px;margin:0 0 40px}
+:root[data-look=outline] .scene{border:1px solid var(--line)}
+.stage svg{display:block;width:100%;height:auto;overflow:visible}
+.steps{list-style:none;margin:0;padding:0;font-size:1rem;line-height:1.45}
+.steps li{display:grid;grid-template-columns:44px 1fr;gap:4px;border-radius:10px;padding:4px 10px 4px 0;color:var(--soft)}
+.steps li>button{width:44px;height:44px;border:0;background:transparent;font-weight:680;border-radius:10px;font-variant-numeric:tabular-nums}
+.steps li>div{padding:10px 0 8px;cursor:pointer}
+.steps li.now{background:var(--bg);color:var(--ink)}
+.steps li.now>button{color:var(--link)}
+.bar{display:flex;gap:10px;margin-top:14px;align-items:center;flex-wrap:wrap}
+.bar span{font-size:.92rem;color:var(--soft)}
+.body{display:grid;grid-template-columns:minmax(0,68ch) minmax(190px,1fr);gap:44px}
+.tier{margin:0 0 38px}
+.tier h2{margin-bottom:12px}
+.tier p{margin:0 0 14px}
+.tier ul{margin:0;padding:0 0 0 20px}
+.tier li{margin:0 0 12px;padding-left:2px}
+.tier li.in{margin-left:24px}.tier li::marker{color:var(--dirty-l)}
+pre{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px 16px;overflow-x:auto;font-size:.86rem;line-height:1.55;margin:16px 0}
+.cite{border:0;background:transparent;color:var(--link);font-size:13px;font-weight:660;line-height:1;padding:7px 4px;margin:-7px 0;vertical-align:super;text-decoration:underline;text-underline-offset:2px;font-variant-numeric:tabular-nums}
+.cite[aria-expanded=true]{background:var(--link);color:var(--bg);border-radius:4px}
+aside.rail{font-size:.96rem}
+.rail h2{font-size:1.05rem;margin:0 0 6px}
+.rail section{margin-bottom:28px}
+.rail a{display:block;padding:7px 0;line-height:1.35;overflow-wrap:anywhere}
+.refs{padding-left:30px;margin:12px 0 0;font-size:.95rem;line-height:1.5}
+.refs li{margin-bottom:16px;padding-left:4px}
+.refs q{display:block;color:var(--ink);overflow-wrap:anywhere}
+.refs .from{color:var(--soft);overflow-wrap:anywhere}
+.pn{display:flex;justify-content:space-between;gap:20px;border-top:1px solid var(--line);padding-top:18px;margin-top:36px;flex-wrap:wrap}
+.pn a{min-height:44px;display:inline-flex;align-items:center;font-weight:640}
+#pop{position:absolute;z-index:40;width:min(420px,calc(100vw - 32px));background:var(--bg);color:var(--ink);border:1.5px solid var(--ink);border-radius:12px;padding:16px 18px;font-size:.98rem;line-height:1.5;box-shadow:0 10px 30px rgba(0,0,0,.22)}
+#pop q{display:block;margin-bottom:8px;overflow-wrap:anywhere;max-height:40vh;overflow:auto}
+#pop p{margin:0;color:var(--soft);overflow-wrap:anywhere}
+#pop .x{float:right;border:0;background:transparent;min-width:44px;min-height:44px;margin:-12px -14px 0 4px}
+.filters{display:flex;flex-wrap:wrap;gap:12px;margin:22px 0}
+.field{min-height:48px;border:1.5px solid var(--idle-l);border-radius:8px;background:var(--bg);padding:0 14px;font-size:17px;min-width:0}
+.filters input{flex:1 1 280px}
+.filters select{flex:0 1 260px}
+.prm{border-top:1px solid var(--line);padding:16px 0;display:grid;grid-template-columns:minmax(0,5fr) minmax(0,3fr);gap:4px 32px}
+.prm p{overflow-wrap:anywhere}.prm h2{font:640 .98rem/1.4 JBMono,Menlo,monospace;overflow-wrap:anywhere;letter-spacing:0}
+.prm p{margin:4px 0 0}
+.prm dl{margin:0;font-size:.95rem;display:grid;grid-template-columns:auto 1fr;gap:2px 12px;align-content:start}
+.prm dt{color:var(--soft)}.prm dd{margin:0;overflow-wrap:anywhere}
+.simple{padding-top:36px;padding-bottom:70px}
+.simple>p{max-width:68ch}
+.srcs{list-style:none;padding:0;margin:14px 0 36px}
+.srcs li{border-top:1px solid var(--line);padding:12px 0;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 20px}
+.srcs span{color:var(--soft);overflow-wrap:anywhere}
+.srcs div{overflow-wrap:anywhere}
+dialog{border:1.5px solid var(--ink);border-radius:14px;background:var(--bg);color:var(--ink);width:min(680px,calc(100vw - 32px));padding:18px;margin-top:9vh;max-height:78vh}
+dialog::backdrop{background:rgba(10,12,16,.55)}
+dialog .row{display:flex;gap:10px}
+dialog input{flex:1}
+.hits{list-style:none;margin:12px 0 0;padding:0}
+.hits a{display:block;padding:10px 8px;color:inherit;text-decoration:none;border-radius:8px}
+.hits a:hover,.hits a:focus{background:var(--panel)}
+.hits b{display:block}.hits span{color:var(--soft);font-size:.94rem;display:block;overflow-wrap:anywhere}
+footer{border-top:1px solid var(--line);padding:26px 0 50px;color:var(--soft);font-size:.96rem}
+footer p{max-width:76ch;margin:0 0 8px}
+#app:focus{outline:none}
+svg text{font-family:Archivo,"Helvetica Neue",Arial,sans-serif;fill:var(--ink)}
+svg .t{font-size:15px;font-weight:660}svg .s{font-size:14px;fill:var(--soft)}svg .cl{font-size:14px;font-variant-numeric:tabular-nums}
+svg .s.dk{fill:var(--ink)}
+svg .edge{fill:none;stroke:var(--ink);stroke-width:2.5;stroke-dasharray:7 6;animation:run .7s linear infinite}
+@keyframes run{to{stroke-dashoffset:-13}}
+svg rect{transition:fill .3s,stroke .3s,width .4s}
+@media (max-width:1080px){.page{grid-template-columns:minmax(0,1fr)}.side{display:none}}
+@media (max-width:900px){
+.intro{grid-template-columns:minmax(0,1fr)}.sec{grid-template-columns:1fr;padding:28px 0}.body{grid-template-columns:minmax(0,1fr);gap:0}
+.scene{grid-template-columns:minmax(0,1fr);padding:16px}
+.sim-grid{grid-template-columns:minmax(0,1fr)}
+.steps li:not(.now){display:none}.steps{min-height:120px}
+.prm{grid-template-columns:minmax(0,1fr)}}
+@media (max-width:740px){header.top .wrap{flex-wrap:wrap;padding-top:6px;padding-bottom:6px;gap:6px 10px}header nav{order:3;flex:1 1 calc(100% - 120px);justify-content:space-between;gap:8px}#look{order:4}header.top{position:static}}
+@media (max-width:640px){
+.wrap{padding-left:16px;padding-right:16px}.sec ul{columns:1}
+
+.brand{font-size:.95rem;letter-spacing:-.01em}header.top .wrap{gap:6px 8px}header.top{position:static}.hero{padding:20px 0 28px}
+.sim{padding:16px 14px;border-radius:12px}.see{font-size:1.12rem}.ky{gap:5px 4px}.ky i{height:30px;line-height:27px;font-size:14px}.ky i.c{line-height:24px}.dk{gap:2px}
+}
+@media (prefers-reduced-motion:reduce){svg .edge{animation:none}*{transition:none!important}}
+</style>
+<script>
+(function(){var r=document.documentElement,k=null;try{k=localStorage.getItem('look')}catch(e){}
+function auto(){var t=r.getAttribute('data-theme');return t==='dark'||t==='light'?t:(matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light')}
+window.setLook=function(v){k=v;try{v?localStorage.setItem('look',v):localStorage.removeItem('look')}catch(e){}r.setAttribute('data-look',v||auto())};
+window.getLook=function(){return k||''};
+r.setAttribute('data-look',k||auto());
+new MutationObserver(function(){if(!k)r.setAttribute('data-look',auto())}).observe(r,{attributes:true,attributeFilter:['data-theme']});
+matchMedia('(prefers-color-scheme:dark)').addEventListener('change',function(){if(!k)r.setAttribute('data-look',auto())});
+})();
+</script>
+</head>
+<body>
+<header class="top"><div class="wrap">
+<a class="brand" href="#home">Redis internals atlas</a>
+<nav aria-label="Main"><a href="#topics">Topics</a><a href="#all-settings">Settings</a><a href="#sources">Sources</a></nav>
+<button class="tool" id="find">Search</button>
+<select class="tool" id="look" aria-label="Theme"><option value="">Auto</option><option value="light">Light</option><option value="dark">Dark</option><option value="outline">Outline</option></select>
+</div></header>
+<main id="app" tabindex="-1"></main>
+<footer><div class="wrap">
+<p>Written for Redis 8.12.2. Other versions, Redis Software, Redis Cloud, and forks such as Valkey can differ.</p>
+<p>This is an unofficial learning project and is not affiliated with Redis Ltd. The idea of the format comes from <a href="https://dbinternals.dev/">DB Internals Atlas</a>, which covers PostgreSQL. Text and drawings here are new.</p>
+</div></footer>
+<dialog id="dlg" aria-label="Search"><div class="row"><input class="field" id="q" type="search" placeholder="snapshot, fsync, maxmemory" aria-label="Search topics and settings" autocomplete="off"><button class="btn alt" id="dx">Close</button></div><ul class="hits" id="hits"></ul></dialog>
+<script>
+(function(){
+'use strict';
+var $=function(s,r){return (r||document).querySelector(s)},$$=function(s,r){return [].slice.call((r||document).querySelectorAll(s))};
+var app=$('#app'),T=[],byId={},P=null,PP=null,stop=[],still=matchMedia('(prefers-reduced-motion:reduce)').matches;
+var esc=function(s){return String(s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})};
+function md(s,nocite){
+ return s.split(/(`[^`]+`)/).map(function(p){
+  if(p[0]==='`'&&p.length>1)return '<code>'+esc(p.slice(1,-1))+'</code>';
+  return esc(p).replace(/\{([a-z0-9-]+)(?:\|([^}]*))?\}/g,function(m,id,t){return byId[id]?'<a href="#'+id+'">'+(t||byId[id].title.toLowerCase())+'</a>':(t||id)})
+   .replace(/\s*\[\^(\d+)\]/g,function(m,n){return nocite?'':'\u2060<button class="cite" data-n="'+n+'" aria-expanded="false" aria-label="Source '+n+'">'+n+'</button>'});
+ }).join('').replace(/\*\*(.+?)\*\*/g,'<strong>$1</strong>').replace(/(^|[^*])\*([^*\s][^*]*?)\*/g,'$1<em>$2</em>')}
+function plain(s){return s.replace(/\s*\[\^\d+\]/g,'').replace(/\{([a-z0-9-]+)(?:\|([^}]*))?\}/g,function(m,i,t){return t||(byId[i]?byId[i].title:i)}).replace(/\*\*?|`/g,'')}
+function lead(t){var m=t.sum.match(/\*\*(.+?)\*\*/);return plain(m?m[1]:t.sum)}
+var CATS=[];
+function slug(n){return 'setting-'+n.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'')}
+/* ---------- scene ---------- */
+var cv=document.createElement('canvas').getContext('2d');
+function tw(s,size,w){cv.font=(w||400)+' '+size+'px Archivo,"Helvetica Neue",Arial,sans-serif';return cv.measureText(s).width}
+function wrapT(s,max,size,w){var out=[],l='';String(s).split(' ').forEach(function(x){if(tw(x,size,w)>max){var pc=x.split(/(?<=[-_.])|(?=[A-Z][a-z])/),q='';pc.forEach(function(y,i){if(tw(q+y,size,w)>max&&q){if(l){out.push(l);l=''}out.push(q);q=y}else q+=y});x=q}var t=l?l+' '+x:x;if(l&&tw(t,size,w)>max){out.push(l);l=x}else l=t});if(l)out.push(l);return out}
+function cellsOf(n){return String(n.cells==null?'':n.cells).split('|').map(function(c){if(c==='.')return {t:'',e:1};var m=c.match(/^(.*?)([*+~^])$/);return m&&m[1]?{t:m[1].trim(),k:m[2]}:{t:c.trim()}})}
+function marks(n){var o=[],m=n.m||{};Object.keys(m).forEach(function(k){if(typeof m[k]==='number')o.push([m[k],k]);else o.push([+k,m[k]])});return o.sort(function(a,b){return a[0]-b[0]})}
+function Scene(sc,el){
+ var ids=Object.keys(sc.nodes),states=[],cur={};
+ ids.forEach(function(i){cur[i]=Object.assign({},sc.nodes[i])});
+ states.push(cur);
+ sc.steps.forEach(function(s){var n={};ids.forEach(function(i){n[i]=Object.assign({},cur[i],(s.set||{})[i]||{});if((s.show||[]).indexOf(i)>=0)n[i].hide=false});cur=n;states.push(n)});
+ var W=0,geo={},H=0;
+ function kind(n){return n.k||'box'}
+ function hgt(n,w){
+  var h=10,k=kind(n),tl=wrapT(n.t||'',w-20,15,660).length;
+  h+=tl*18;if(n.s)h+=wrapT(n.s,w-20,14).length*18;
+  if(k==='strip'){var g=grid(n,w);h+=6+g.rows*32}
+  if(k==='gauge'||k==='line')h+=24+labRows(n,w)*17;
+  return Math.max(h+10,k==='strip'?64:46)}
+ function grid(n,w){var c=cellsOf(n),need=26;c.forEach(function(x){need=Math.max(need,tw(x.t,14)+12)});var iw=w-20,per=Math.max(1,Math.min(c.length,Math.floor((iw+3)/(need+3))));if(per<c.length){var r=Math.ceil(c.length/per);per=Math.ceil(c.length/r)}return {c:c,per:per,rows:Math.ceil(c.length/per),cw:(iw-3*(per-1))/per}}
+ function place(n,w){var mx=n.max||100,iw=w-20,ends=[],out=[];marks(n).forEach(function(m){var x=10+iw*Math.min(1,m[0]/mx),l=tw(m[1],14),a=Math.max(10,Math.min(w-10-l,x-l/2)),r=0;while(ends[r]!=null&&ends[r]>a-8)r++;ends[r]=a+l;out.push({x:x,a:a,r:r,t:m[1]})});return {o:out,rows:Math.max(1,ends.length)}}
+ function labRows(n,w){return place(n,w).rows}
+ function layout(){
+  W=Math.max(270,Math.min(640,el.clientWidth||560));var mg=W<420?13:20,y=4;geo={};
+  sc.rows.forEach(function(r,ri){
+   var ws=r.map(function(x){var p=x.split(':');return [p[0],+(p[1]||1)]}),tot=ws.reduce(function(a,b){return a+b[1]},0),gp=ws.length>2?(W<330?6:14):22,av=W-2*mg-gp*(ws.length-1),x=mg,hh=0;
+   ws.forEach(function(q){var w=av*q[1]/tot;if(q[0]!=='.'){var h=0;states.forEach(function(s){h=Math.max(h,hgt(s[q[0]],w))});geo[q[0]]={x:x,w:w,r:ri,y:y};hh=Math.max(hh,h)}x+=w+gp});
+   ws.forEach(function(q){if(geo[q[0]])geo[q[0]].h=hh});y+=hh+30});
+  H=y-24}
+ var C={mem:['--mem','--mem-l'],disk:['--disk','--disk-l'],dirty:['--dirty','--dirty-l'],idle:['--idle','--idle-l'],ghost:['--paper','--idle-l']};
+ function node(i,n,on){
+  if(n.hide)return '';var g=geo[i],k=kind(n),o='',c=C[n.c]||['--paper','--idle-l'],strip=k==='strip'||k==='gauge'||k==='line';
+  if(strip)c=['--paper','--idle-l'];
+  var tc=on.indexOf(i)>=0;
+  o+='<g transform="translate('+g.x+','+g.y+')"><rect width="'+g.w+'" height="'+g.h+'" rx="'+(k==='actor'?Math.min(22,g.h/2):9)+'" style="fill:var('+c[0]+');stroke:var('+(tc?'--ink':c[1])+')" stroke-width="'+(tc?3:1.5)+'"'+(n.c==='ghost'?' stroke-dasharray="5 4"':'')+'/>';
+  var tl=wrapT(n.t||'',g.w-20,15,660),sl=n.s?wrapT(n.s,g.w-20,14):[],ty,hh=(tl.length+sl.length)*18;
+  ty=strip?24:(g.h-hh)/2+14;
+  tl.forEach(function(l){o+='<text class="t" x="'+(strip?10:g.w/2)+'" y="'+ty+'"'+(strip?'':' text-anchor="middle"')+'>'+esc(l)+'</text>';ty+=18});
+  sl.forEach(function(l){o+='<text class="s'+(c[0]!=='--paper'?' dk':'')+'" x="'+(strip?10:g.w/2)+'" y="'+ty+'"'+(strip?'':' text-anchor="middle"')+'>'+esc(l)+'</text>';ty+=18});
+  if(k==='strip'){var q=grid(n,g.w),y0=ty-8;
+   q.c.forEach(function(x,j){var cx=10+(j%q.per)*(q.cw+3),cy=y0+Math.floor(j/q.per)*32,f=x.e?['--paper','--line']:C[n.c]||C.idle,ex='';
+    if(x.k==='*')f=C.dirty;if(x.k==='+')f=C.disk;if(x.k==='~')f=['--paper','--idle-l'],ex=' stroke-dasharray="4 3"';if(x.k==='^')f=C.mem;
+    o+='<rect x="'+cx+'" y="'+cy+'" width="'+q.cw+'" height="28" rx="5" style="fill:var('+f[0]+');stroke:var('+f[1]+')" stroke-width="'+(x.k==='^'?2.5:1.5)+'"'+ex+'/>';
+    if(x.t)o+='<text class="cl" x="'+(cx+q.cw/2)+'" y="'+(cy+19)+'" text-anchor="middle"'+(x.k==='~'?' text-decoration="line-through"':'')+'>'+esc(x.t)+'</text>'})}
+  if(k==='gauge'||k==='line'){var by=ty-4,iw=g.w-20,pl=place(n,g.w),mx=n.max||100;
+   if(k==='gauge'){o+='<rect x="10" y="'+by+'" width="'+iw+'" height="12" rx="6" style="fill:var(--idle);stroke:var(--idle-l)"/>';var f2=C[n.tone]||C.mem;o+='<rect x="10" y="'+by+'" width="'+Math.max(2,iw*Math.min(1,(n.v||0)/mx))+'" height="12" rx="6" style="fill:var('+f2[0]+');stroke:var('+f2[1]+')" stroke-width="1.5"/>'}
+   else o+='<path d="M10 '+(by+6)+'H'+(g.w-10)+'" style="stroke:var(--idle-l)" stroke-width="3"/>';
+   pl.o.forEach(function(m){o+='<path d="M'+m.x+' '+(by-3)+'V'+(by+16)+'" style="stroke:var(--ink)" stroke-width="2"/><text class="cl" x="'+m.a+'" y="'+(by+31+m.r*17)+'">'+esc(m.t)+'</text>'})}
+  return o+'</g>'}
+ function edge(f,ix){
+  var p=f.split('>'),a=geo[p[0]],b=geo[p[1]],d;if(!a||!b)return '';
+  var ac=a.x+a.w/2,bc=b.x+b.w/2,down=b.r>a.r;
+  if(a.r===b.r){var L=a.x<b.x?a:b,R=L===a?b:a,mid=Object.keys(geo).some(function(i){var g=geo[i];return g.r===a.r&&g.x>L.x&&g.x<R.x});
+   if(!mid)d=a.x<b.x?'M'+(a.x+a.w)+' '+(a.y+a.h/2)+'H'+(b.x-3):'M'+a.x+' '+(a.y+a.h/2)+'H'+(b.x+b.w+3);
+   else d='M'+ac+' '+(a.y+a.h)+'v13H'+bc+'v-10'}
+  else if(Math.abs(a.r-b.r)===1){var lo=Math.max(a.x,b.x)+16,hi=Math.min(a.x+a.w,b.x+b.w)-16,x=lo<=hi?Math.max(lo,Math.min(hi,(a.w<b.w?ac:bc)+(ix%2?10:-10)*(lo+30<hi?1:0))):null;
+   var y1=down?a.y+a.h:a.y,y2=down?b.y-3:b.y+b.h+3;
+   if(x!=null)d='M'+x+' '+y1+'V'+y2;else{var ym=(y1+y2)/2;d='M'+ac+' '+y1+'V'+ym+'H'+bc+'V'+y2}}
+  else{var left=(ac+bc)/2<W/2,gx=left?(W<420?3:6)+(ix%2)*5:W-(W<420?3:6)-(ix%2)*5,rowA=Object.keys(geo).some(function(i){var g=geo[i];return g.r===a.r&&(left?g.x<a.x:g.x>a.x)}),rowB=Object.keys(geo).some(function(i){var g=geo[i];return g.r===b.r&&(left?g.x<b.x:g.x>b.x)});
+   var s=rowA?'M'+ac+' '+(down?a.y+a.h:a.y)+'v'+(down?14:-14)+'H'+gx:'M'+(left?a.x:a.x+a.w)+' '+(a.y+a.h/2)+'H'+gx;
+   var e=rowB?'V'+(down?b.y-15:b.y+b.h+15)+'H'+bc+'V'+(down?b.y-3:b.y+b.h+3):'V'+(b.y+b.h/2)+'H'+(left?b.x-3:b.x+b.w+3);d=s+e}
+  return '<path class="edge" d="'+d+'" marker-end="url(#ah)"/>'}
+ var at=1;
+ function draw(){var st=states[at],s=sc.steps[at-1];
+  el.innerHTML='<svg viewBox="0 0 '+W+' '+H+'" role="img" aria-label="'+esc('Diagram, step '+at+': '+plain(s.t))+'"><defs><marker id="ah" viewBox="0 0 8 8" refX="6" refY="4" markerWidth="4.5" markerHeight="4.5" orient="auto-start-reverse"><path d="M0 0L8 4L0 8Z" style="fill:var(--ink)"/></marker></defs>'+
+  ids.map(function(i){return geo[i]?node(i,st[i],s.on):''}).join('')+s.fl.map(edge).join('')+'</svg>'}
+ return {n:sc.steps.length,go:function(i){at=i;draw()},fit:function(){layout();draw()},at:function(){return at},box:function(){return geo}}}
+function mountScene(t){
+ var box=$('.scene'),st=$('.stage>div',box),S=Scene(t.scene,st),lis=$$('.steps li',box),pl=$('.play',box),tm=null,info=$('.bar span',box);
+ function go(i){S.go(i);lis.forEach(function(l,j){l.classList.toggle('now',j===i-1);var b=$('button',l);if(j===i-1)b.setAttribute('aria-current','step');else b.removeAttribute('aria-current')});info.textContent='Step '+i+' of '+S.n;$('.prev',box).disabled=i<2;$('.next',box).disabled=i>=S.n}
+ function halt(){clearInterval(tm);tm=null;pl.textContent='Play'}
+ S.fit();go(1);
+ lis.forEach(function(l,j){l.addEventListener('click',function(e){if(e.target.closest('.cite,a'))return;halt();go(j+1)})});
+ $('.prev',box).onclick=function(){halt();go(Math.max(1,S.at()-1))};$('.next',box).onclick=function(){halt();go(Math.min(S.n,S.at()+1))};
+ pl.onclick=function(){if(tm)return halt();if(S.at()>=S.n)go(1);pl.textContent='Pause';tm=setInterval(function(){if(S.at()>=S.n)return halt();go(S.at()+1);if(S.at()>=S.n)halt()},4200)};
+ var w=st.clientWidth,ro=new ResizeObserver(function(){if(Math.abs(st.clientWidth-w)>3){w=st.clientWidth;S.fit()}});ro.observe(st);
+ if(document.fonts&&document.fonts.ready)document.fonts.ready.then(function(){if(document.contains(st))S.fit()});
+ stop.push(function(){halt();ro.disconnect()})}
+/* ---------- views ---------- */
+function refs(t){return '<section class="tier" id="refs"><h2>Sources</h2><ol class="refs">'+t.refs.map(function(r){return '<li><q>'+esc(r.q)+'</q><span class="from">'+esc(r.n)+', line '+r.l+'. '+links(r)+'</span></li>'}).join('')+'</ol></section>'}
+function links(r){return (r.u?'<a href="'+esc(r.u)+'" target="_blank" rel="noopener">Read the page</a> or <a href="'+esc(r.g)+'" target="_blank" rel="noopener">see the line on GitHub</a>':'<a href="'+esc(r.g)+'" target="_blank" rel="noopener">See the line on GitHub</a>')}
+function tier(h,a){return '<section class="tier"><h2>'+h+'</h2>'+block(a)+'</section>'}
+function block(a){var o='',ul=0;a.forEach(function(x){if(x.b!=null){if(!ul){o+='<ul>';ul=1}o+='<li'+(x.n?' class="in"':'')+'>'+md(x.b)+'</li>'}else{if(ul){o+='</ul>';ul=0}o+=x.c!=null?'<pre tabindex="0"><code>'+esc(x.c)+'</code></pre>':'<p>'+md(x.p)+'</p>'}});return o+(ul?'</ul>':'')}
+var LEG='<ul class="legend"><li><i class="d"></i>changed, or not safe yet</li><li><i class="k"></i>safe on disk, or done</li><li><i class="m"></i>in memory, or being read</li><li><i class="g"></i>gone or not used</li></ul>';
+function topic(t){
+ var ix=T.indexOf(t),pv=T[ix-1],nx=T[ix+1];
+ app.innerHTML='<div class="wrap page"><nav class="side" aria-label="Topics">'+CATS.map(function(c){return '<details'+(c===t.cat?' open':'')+'><summary>'+c+'</summary>'+T.filter(function(x){return x.cat===c}).map(function(x){return '<a href="#'+x.id+'"'+(x===t?' aria-current="page"':'')+'>'+esc(x.title)+'</a>'}).join('')+'</details>'}).join('')+'</nav><article>'+
+ '<p class="crumb"><a href="#topics">Topics</a> / '+t.cat+'</p><h1>'+esc(t.title)+'</h1><p class="sum">'+md(t.sum)+'</p>'+
+ '<div class="scene"><div class="stage"><div></div><div class="bar"><button class="btn play">Play</button><button class="btn alt prev">Back</button><button class="btn alt next">Next</button><span aria-live="polite"></span></div>'+LEG+'</div><ol class="steps">'+t.scene.steps.map(function(s,i){return '<li><button aria-label="Go to step '+(i+1)+'">'+(i+1)+'</button><div>'+md(s.t)+'</div></li>'}).join('')+'</ol></div>'+
+ '<div class="body"><div>'+tier('In plain words',t.plain)+tier('For operators',t.ops)+tier('For developers: inside the source',t.dev)+refs(t)+'</div><aside class="rail">'+
+ (t.par.length?'<section><h2>Settings that shape this</h2>'+t.par.map(function(p){return '<a href="#'+slug(p)+'"><code>'+esc(p)+'</code></a>'}).join('')+'</section>':'')+
+ '<section><h2>Related topics</h2>'+t.rel.map(function(r){return '<a href="#'+r+'">'+esc(byId[r].title)+'</a>'}).join('')+'</section></aside></div>'+
+ '<nav class="pn" aria-label="Previous and next">'+(pv?'<a href="#'+pv.id+'">Previous: '+esc(pv.title)+'</a>':'<span></span>')+(nx?'<a href="#'+nx.id+'">Next: '+esc(nx.title)+'</a>':'')+'</nav></article></div>';
+ mountScene(t);
+ var cu=$('.side [aria-current]');if(cu)$('.side').scrollTop=Math.max(0,cu.offsetTop-200)}
+function home(){
+ var n=T.reduce(function(a,t){return a+t.refs.length},0);
+ app.innerHTML='<section class="hero"><div class="wrap"><div class="intro"><h1>How Redis keeps your data in memory and on disk</h1><p class="lead">'+T.length+' illustrated topics on Redis and the file system below it, with '+n.toLocaleString('en')+' quoted sources. New here? Begin with <a href="#big-picture">the big picture</a>.</p></div>'+
+ '<div class="sim" id="sim"><p class="see"><b id="vis"></b> <span id="inv"></span></p><div class="sim-grid"><div><h2>Memory: each box is a key with its value</h2><div class="ky" id="ky"></div>'+
+ '<h2 class="gap">Child process after a fork</h2><div class="dk" id="cp"></div><p class="sub" id="sh"></p></div>'+
+ '<div><h2>Append-only log</h2><div class="dk" id="bs"></div><p class="sub" id="sb"></p><div class="wl" id="wl"></div><p class="sub" id="sj"></p>'+
+ '<h2 class="gap">Snapshot dump.rdb, on disk</h2><div class="dk" id="sn"></div><p class="sub" id="sd"></p></div></div>'+
+ '<p class="say" id="say" aria-live="off"></p><div class="ctl"><label>Writes <input type="range" id="rate" min="0" max="10" value="4"></label><label>Log flushed <select id="sc"><option value="everysec">every second</option><option value="always">before each answer</option><option value="no">when Linux likes</option><option value="off">log off (default)</option></select></label></div>'+
+ '<div class="ctl"><button class="btn alt" id="sv">Snapshot now</button><button class="btn alt" id="rw">Rewrite the log</button><button class="btn" id="kl">Kill Redis</button><button class="btn" id="cr">Pull the plug</button><button class="btn alt" id="pp">Pause</button></div>'+
+ '<ul class="legend"><li><i class="m"></i>in memory, newest value also on disk</li><li><i class="d"></i>confirmed, but not on disk</li><li><i class="k"></i>safe on disk</li><li><i class="f"></i>changed since the fork</li></ul>'+
+ '<p class="sub">A simplified model. Each key is a counter that grows with INCR. Real snapshots and rewrites come much less often, and the limits are far larger. Linux copies whole pages of memory, not single keys. Details: <a href="#aof">the log</a>, <a href="#aof-fsync">when a write is safe</a>, <a href="#aof-rewrite">rewriting the log</a>, <a href="#rdb">snapshots</a>, <a href="#fork-cow">fork</a>, <a href="#page-cache">page cache</a>, <a href="#loading">loading</a>.</p></div></div></section>'+
+ '<div class="wrap" id="topics">'+CATS.map(function(c){return '<section class="sec"><h2>'+c+'</h2><ul>'+T.filter(function(x){return x.cat===c}).map(function(x){return '<li><a href="#'+x.id+'">'+esc(x.title)+'</a><span>'+esc(lead(x))+'</span></li>'}).join('')+'</ul></section>'}).join('')+'</div>';
+ sim()}
+/* ---------- live server ---------- */
+function sim(){
+ /* 48 counters. rec: one line of the log {k: key, v: new value, u: not flushed yet, t: time} */
+ var N=48,FULL=160,i,E=[],mem=[],base=[],baseT=0,wal=[],logOk=true,snap=[],snapT=0,newer=0,total=0,child=null,t=0,acc=0,lastF=0,mode='run',how='',hold=0,lost=0,rep=[],todo=0,run=!still,msg='',msgT=0,hot={};
+ function box(id,n){var p=$(id),o=[];for(var j=0;j<n;j++){var e=document.createElement('i');p.appendChild(e);o.push(e)}return o}
+ var K=box('#ky',N),B=box('#bs',N),R=box('#sn',N),C=box('#cp',N),W=$('#wl');
+ function note(m,s){msg=m;msgT=t+(s||3.5)}
+ function pol(){return $('#sc').value}
+ function on(){return pol()!=='off'}
+ function open(){return wal.filter(function(x){return x.u})}
+ function sync(){wal.forEach(function(x){x.u=0});lastF=t}
+ function write(){var k=Math.floor(Math.random()*N);mem[k]++;total++;newer++;hot[k]=t;if(child&&child.seen.indexOf(k)<0)child.seen.push(k);
+  if(on())wal.push({k:k,v:mem[k],u:1,t:t})}
+ /* fork: the child keeps the values of this moment. Only one child at a time */
+ function fork(what,why){if(child||mode!=='run')return false;child={what:what,why:why,data:mem.slice(),n:0,seen:[],at:wal.length,t:t,c:newer};return true}
+ function work(){if(!child)return;child.n=Math.min(N,child.n+1);if(child.n<N)return;var c=child;child=null;
+  if(c.what==='log'){base=c.data;baseT=c.t;wal.splice(0,c.at);logOk=true;note('The new base file is complete, and the manifest names it now. The old files are deleted.')}
+  else{snap=c.data;snapT=c.t;newer-=c.c;note('The snapshot is complete. A rename puts it in the place of the old one in a single step.')}}
+ function risk(){return on()&&logOk?open().length:newer}
+ function stopIt(kind){if(mode!=='run')return;how=kind;
+  if(on()&&logOk){if(kind==='power'){lost=open().length;wal=wal.filter(function(x){return !x.u})}else lost=0}else lost=newer;
+  child=null;mode='down';hold=28}
+ function back(){mode='load';mem=[];todo=0;var log=on()&&logOk;rep=log?wal.slice():[];how=log?'log':'snap'}
+ function load(){var src=how==='log'?base:snap,q;
+  if(todo<N){for(q=0;q<4&&todo<N;q++,todo++)mem[todo]=src[todo];return}
+  for(q=0;q<Math.max(1,Math.ceil(wal.length/24))&&rep.length;q++){var x=rep.shift();mem[x.k]=x.v;hot[x.k]=t}
+  if(!rep.length){mode='run';if(how==='snap'){newer=0;if(on()){logOk=false;wal=[]}}else newer=Math.max(0,newer-lost);lastF=t;note(how==='log'?'The server is open again. It read the base file and then every line of the log.':'The server is open again, with the state of the last snapshot.',4)}}
+ function tick(){
+  t+=.125;var r=+$('#rate').value,p=pol(),say,o,n;
+  if(mode==='run'){
+   acc+=r*.15;while(acc>=1){acc--;write()}
+   if(on()){if(p==='always')sync();else if(p==='everysec'&&t-lastF>=1)sync();else if(p==='no'){o=open();if(o.length&&t-o[0].t>=30)sync()}}
+   work();
+   if(!child){if(on()&&!logOk)fork('log','new');else if(on()&&wal.length>=FULL)fork('log','long');else if(newer>=100&&t-snapT>=30)fork('snap','time')}
+   n=risk();
+   say=msgT>t?msg:child?(child.what==='log'?(child.why==='new'?'The log was switched on. A child process first writes a base file with all keys. Until then only the snapshot counts.':'The log has become long. A child process writes a new base file, while new lines still go into the log.'):'A child process writes the snapshot. It sees all values as they were at the fork.')+' Keys with a frame have changed since then, so their memory had to be copied.'
+    :r===0?'No writes. Nothing changes.':p==='off'?'The log is off. Everything written since the last snapshot exists only in memory.':p==='always'?'Before a client gets its OK, the log is on the disk. Every round waits for it.':p==='no'?'Redis hands each line to Linux and never asks for a flush. Linux writes after about 30 seconds.':'Redis hands each line to Linux at once. Once per second a thread has it flushed to the disk.';
+  }else if(mode==='down'){
+   say=how==='kill'&&!on()?'The Redis process is gone, and its memory with it. There is no log, only the last snapshot.':how==='power'?'The power is gone, and with it everything in memory, also the page cache of Linux.':'The Redis process is gone, but Linux still runs. It keeps the lines that Redis had handed over, and writes them later.';
+   say+=lost?' '+lost+(lost===1?' confirmed write is':' confirmed writes are')+' lost.':' No confirmed write is lost.';if(--hold<=0)back()}
+  else{load();say=mode==='load'?(todo<N||how==='snap'?'Restart. Redis reads '+(how==='log'?'the base file of the log':'the snapshot dump.rdb')+' into memory. Clients have to wait.':'Now the lines of the log are executed again, one after the other: '+rep.length+' to go.'):msg}
+  $('#say').textContent=say;paint()}
+ function ago(x){var s=Math.max(0,Math.round(t-x));return s+(s===1?' second':' seconds')+' ago'}
+ function paint(){
+  var dn=mode==='down',bad={},L=on()&&logOk,n=risk(),j,h='',u=open().length;
+  if(L)open().forEach(function(x){bad[x.k]=1});else if(mode==='run')for(j=0;j<N;j++)if(mem[j]!==snap[j])bad[j]=1;
+  for(j=0;j<N;j++){var v=dn?null:mem[j];K[j].textContent=v==null?'':v;K[j].className=v==null?'off':(bad[j]?'d':'')+(child&&child.seen.indexOf(j)>=0?' c':'')+(hot[j]!=null&&t-hot[j]<.3?' h':'');
+   B[j].className=L?'':'off';R[j].className='';C[j].className=child&&j<child.n?'':'off'}
+  $('#vis').textContent=dn?'The server is off':mode==='load'?'The server is loading':n?'A power cut now would lose '+n+(n===1?' write':' writes'):'A power cut now would lose nothing';
+  $('#inv').textContent=dn?'Clients get no answer.':mode==='load'?'Clients get the answer LOADING.':total.toLocaleString('en')+(total===1?' write':' writes')+' confirmed so far, to '+N+' counters in memory.';
+  if(on())wal.forEach(function(x){h+='<i'+(x.u?' class="u"':'')+'></i>'});
+  W.innerHTML=h||'<p class="sub">'+(on()?'No lines yet':'Switched off')+'</p>';
+  $('#sb').textContent=!on()?'No base file is in use.':!logOk?'The first base file is not complete yet.':'Base file: all keys as they were '+ago(baseT)+'.';
+  $('#sj').textContent=!on()?'':wal.length+(wal.length===1?' line':' lines')+' since then. '+(u?u+' only in the page cache of Linux.':'All on the disk.');
+  $('#sd').textContent='All keys as they were '+ago(snapT)+'. '+(newer?newer+(newer===1?' write is':' writes are')+' newer.':'Nothing is newer.');
+  $('#sh').textContent=child?(child.what==='log'?'Writes a new base file: ':'Writes a snapshot: ')+child.n+' of '+N+' keys. '+child.seen.length+(child.seen.length===1?' piece':' pieces')+' of memory copied.':'No child process is running.';
+  $('#sv').disabled=$('#rw').disabled=mode!=='run'||!!child;if(!on())$('#rw').disabled=true;$('#kl').disabled=$('#cr').disabled=mode!=='run';$('#sc').disabled=mode!=='run'}
+ for(i=0;i<N;i++)mem.push(1+Math.floor(Math.random()*40));base=mem.slice();snap=mem.slice();
+ for(i=0;i<92;i++)tick();msgT=0;paint();
+ var iv=setInterval(function(){if(run&&!document.hidden)tick()},125);
+ var pp=$('#pp');function go(){run=true;pp.textContent='Pause'}
+ pp.textContent=run?'Pause':'Run';pp.onclick=function(){run=!run;pp.textContent=run?'Pause':'Run'};
+ $('#sv').onclick=function(){go();msgT=0;fork('snap','hand');tick()};$('#rw').onclick=function(){go();msgT=0;fork('log','hand');tick()};
+ $('#kl').onclick=function(){go();stopIt('kill');tick()};$('#cr').onclick=function(){go();stopIt('power');tick()};
+ var was=pol();$('#sc').onchange=function(){go();msgT=0;if(child&&child.what==='log')child=null;if(!on()){wal=[];logOk=false}else if(was==='off'){wal=[];logOk=false}was=pol();lastF=t;tick()};
+ stop.push(function(){clearInterval(iv)})}
+/* ---------- settings ---------- */
+function loadP(){return PP||(PP=fetch('settings.json').then(function(r){if(!r.ok)throw 0;return r.json()}).then(function(d){P=d;return d}).catch(function(e){PP=null;throw e}))}
+var WHEN={run:'while running, with CONFIG SET',start:'only in the file or on the command line, then a restart',protected:'not with CONFIG SET, unless enable-protected-configs allows it'};
+function params(h){
+ app.innerHTML='<div class="wrap simple"><h1>Settings</h1><p>All settings of a Redis 8.12.2 server. Names, defaults and the way to change them come from the source code, the descriptions from the comments in redis.conf. Read the linked lines before you change one.</p><p id="pc">Loading…</p></div>';
+ loadP().then(function(){
+  if(!/^#(all-settings|setting-)/.test(location.hash))return;
+  var one=h!=='all-settings'&&P.filter(function(p){return slug(p.n)===h})[0],cats=[];P.forEach(function(p){if(cats.indexOf(p.c)<0)cats.push(p.c)});cats.sort();
+  $('#pc').outerHTML='<div class="filters"><input class="field" id="pf" type="search" aria-label="Filter settings" placeholder="Filter by name or description" value="'+esc(one?one.n:'')+'"><select class="field" id="ps" aria-label="Category"><option value="">All categories</option>'+cats.map(function(c){return '<option>'+esc(c)+'</option>'}).join('')+'</select></div><p id="pn" aria-live="polite"></p><div id="pl"></div>';
+  var used={};T.forEach(function(t){t.par.forEach(function(p){(used[p]=used[p]||[]).push(t)})});
+  var lim=40;function show(){var q=$('#pf').value.trim().toLowerCase(),c=$('#ps').value,r=P.filter(function(p){return (!c||p.c===c)&&(!q||(p.n+' '+p.d).toLowerCase().indexOf(q)>=0)});
+   if(q)r.sort(function(a,b){return (b.n.toLowerCase()===q)-(a.n.toLowerCase()===q)||(b.n.toLowerCase().indexOf(q)>=0)-(a.n.toLowerCase().indexOf(q)>=0)});
+   $('#pn').textContent=r.length+' of '+P.length+' settings'+(r.length>lim?', first '+lim+' shown':'')+'.';
+   $('#pl').innerHTML=(r.slice(0,lim).map(function(p){return '<div class="prm"><div><h2>'+esc(p.n)+'</h2><p>'+esc(p.d||'The source gives no description.')+'</p>'+(used[p.n]?'<p>See '+used[p.n].map(function(t){return '<a href="#'+t.id+'">'+esc(t.title)+'</a>'}).join(', ')+'</p>':'')+'</div><dl><dt>Default</dt><dd>'+(p.df==null||p.df===''?'none':'<code>'+esc(p.df)+'</code>')+'</dd><dt>Change</dt><dd>'+(WHEN[p.s]||'not stated')+'</dd><dt>Area</dt><dd>'+esc(p.c)+'</dd><dt>Source</dt><dd>'+'<a target="_blank" rel="noopener" href="'+esc(p.u)+'">See '+esc(p.f)+' on GitHub</a></dd></dl></div>'}).join('')||'<p>No setting matches. Try a shorter word.</p>')+(r.length>lim?'<p><button class="btn alt" id="more">Show 100 more</button></p>':'');
+   var m=$('#more');if(m)m.onclick=function(){lim+=100;show()}}
+  $('#pf').oninput=$('#ps').onchange=function(){lim=40;show()};show()
+ }).catch(function(){var e=$('#pc');if(e)e.textContent='The list of settings could not be loaded. Reload the page to try again.'})}
+/* ---------- sources ---------- */
+function sources(){
+ var m={};T.forEach(function(t){t.refs.forEach(function(r){var s=m[r.n]||(m[r.n]={n:r.n,u:r.u||r.g.replace(/\?plain=1/,'').replace(/#L\d+$/,''),c:0,t:[]});s.c++;if(s.t.indexOf(t)<0)s.t.push(t)})});
+ var g=[['Redis docs','The official documentation on redis.io. The quotes come from its source files at one fixed commit.'],['Redis configuration file','The commented files redis.conf and sentinel.conf that come with Redis 8.12.2.'],['Redis source','Code and code comments of Redis 8.12.2, with its modules and libraries.'],['Linux kernel docs','The documentation that comes with the Linux kernel, at tag v7.0.'],['Linux kernel source','Code and code comments of the Linux kernel, at tag v7.0.'],['Linux man pages','The manual pages for system calls.'],['e2fsprogs man pages','The manual pages of the ext4 tools, version 1.47.4.'],['OpenZFS docs','The official documentation of ZFS on Linux and FreeBSD.'],['OpenZFS man pages','The manual pages that come with OpenZFS 2.4.5.'],['OpenZFS source','Code comments of OpenZFS 2.4.5.'],['Btrfs docs','The official documentation of Btrfs.']];
+ app.innerHTML='<div class="wrap simple"><h1>Sources</h1><p>Every paragraph, bullet and diagram step in the topics carries at least one number. Select it to read the sentence behind it. A script matched each quote to its file and line. Formatting marks were removed from the quotes, and long ones were shortened.</p><p>Comparisons and example values in the drawings are made up to explain the idea.</p>'+g.map(function(x){var l=Object.keys(m).filter(function(k){return k.indexOf(x[0]+':')===0}).map(function(k){return m[k]}).sort(function(a,b){return b.c-a.c});return l.length?'<h2>'+x[0]+'</h2><p>'+x[1]+'</p><ul class="srcs">'+l.map(function(s){return '<li><div><a href="'+esc(s.u)+'" target="_blank" rel="noopener">'+esc(s.n.slice(x[0].length+2))+'</a></div><span>'+s.c+(s.c===1?' quote':' quotes')+'</span><div>'+s.t.map(function(t){return '<a href="#'+t.id+'">'+esc(t.title)+'</a>'}).join(', ')+'</div></li>'}).join('')+'</ul>':''}).join('')+'</div>'}
+/* ---------- popover, search, routing ---------- */
+var pop=null,popB=null;
+function shut(){if(pop){pop.remove();pop=null;popB.setAttribute('aria-expanded','false');popB=null}}
+document.addEventListener('click',function(e){
+ var b=e.target.closest('.cite');if(b){var same=popB===b;shut();if(same)return;var t=byId[location.hash.slice(1)];if(!t)return;var r=t.refs[+b.dataset.n-1];
+  pop=document.createElement('div');pop.id='pop';pop.setAttribute('role','dialog');pop.setAttribute('aria-label','Source '+b.dataset.n);pop.innerHTML='<button class="x" aria-label="Close">Close</button><q>'+esc(r.q)+'</q><p>'+esc(r.n)+', line '+r.l+'. '+links(r)+'</p>';document.body.appendChild(pop);
+  var g=b.getBoundingClientRect(),w=pop.offsetWidth,h=pop.offsetHeight,x=Math.max(16,Math.min(document.documentElement.clientWidth-w-16,g.left-30)),y=g.bottom+8;if(y+h>innerHeight&&g.top-h-8>0)y=g.top-h-8;pop.style.left=x+scrollX+'px';pop.style.top=y+scrollY+'px';b.setAttribute('aria-expanded','true');popB=b;$('.x',pop).focus({preventScroll:true});return}
+ if(pop&&(!pop.contains(e.target)||e.target.closest('.x'))){var o=popB;shut();if(e.target.closest('.x'))o.focus({preventScroll:true})}});
+document.addEventListener('keydown',function(e){if(e.key==='Escape'&&pop){var b=popB;shut();b.focus()}
+ if(e.key==='/'&&!/INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName)){e.preventDefault();openS()}});
+var dlg=$('#dlg');function openS(){dlg.showModal();$('#q').value='';hits();$('#q').focus();loadP().then(hits).catch(function(){})}
+/* read-ahead is also found as readahead */
+function unh(x){return x+' '+(x.match(/[a-z]+-[a-z-]+/g)||[]).join(' ').replace(/-/g,'')}
+function hits(){var q=$('#q').value.trim().toLowerCase(),o=[];
+ if(!q){o=T.slice(0,6).map(function(t){return [t.id,t.title,lead(t)]})}
+ else{var sc=T.map(function(t){t._x=t._x||unh(plain([t.sum].concat(t.plain,t.ops,t.dev).map(function(x){return typeof x==='string'?x:(x.p||x.b||x.c||'')}).join(' ')).toLowerCase());var ti=t.title.toLowerCase(),w=q.split(/\s+/),s=0;if(ti.indexOf(q)>=0)s+=50;if(ti.indexOf(q)===0)s+=20;if(lead(t).toLowerCase().indexOf(q)>=0)s+=10;if(w.every(function(x){return (ti+' '+t._x).indexOf(x)>=0}))s+=1+Math.min(9,t._x.split(w[0]).length-1);return [s,t]}).filter(function(x){return x[0]}).sort(function(a,b){return b[0]-a[0]});
+  o=sc.slice(0,8).map(function(x){return [x[1].id,x[1].title,lead(x[1])]});
+  if(P)P.filter(function(p){return p.n.toLowerCase().indexOf(q)>=0}).slice(0,8).forEach(function(p){o.push([slug(p.n),p.n,p.d.slice(0,140)])})}
+ $('#hits').innerHTML=o.map(function(x){return '<li><a href="#'+esc(x[0])+'"><b>'+esc(x[1])+'</b><span>'+esc(x[2])+'</span></a></li>'}).join('')||'<li>Nothing found. Try another word.</li>'}
+$('#find').onclick=openS;$('#dx').onclick=function(){dlg.close()};$('#q').oninput=hits;
+$('#q').onkeydown=function(e){if(e.key==='Enter'){var a=$('#hits a');if(a){a.click()}}};
+$('#hits').onclick=function(e){if(e.target.closest('a'))dlg.close()};
+$('#look').value=getLook();$('#look').onchange=function(){setLook(this.value)};
+var first=true;
+function route(){
+ shut();stop.forEach(function(f){f()});stop=[];
+ var h=decodeURIComponent(location.hash.slice(1)),b='Redis internals atlas';
+ if(byId[h]){topic(byId[h]);document.title=byId[h].title+' · '+b}
+ else if(h==='all-settings'||h.indexOf('setting-')===0){params(h);document.title='Settings · '+b}
+ else if(h==='sources'){sources();document.title='Sources · '+b}
+ else{home();document.title=b}
+ if(h==='topics'){var e=$('#topics');e.scrollIntoView()}else scrollTo(0,0);
+ if(!first)app.focus({preventScroll:true});first=false}
+app.innerHTML='<div class="wrap simple"><p>Loading the topics…</p></div>';
+fetch('topics.json').then(function(r){if(!r.ok)throw 0;return r.json()}).then(function(d){T=d;d.forEach(function(t){byId[t.id]=t;if(CATS.indexOf(t.cat)<0)CATS.push(t.cat)});window.addEventListener('hashchange',route);route()}).catch(function(){app.innerHTML='<div class="wrap simple"><h1>The topics could not be loaded</h1><p>Reload the page to try again.</p></div>'});
+})();
+</script>
+</body>
+</html>

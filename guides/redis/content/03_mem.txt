@@ -1,0 +1,287 @@
+@ keyspace | The table of keys | Memory
+sum: **All keys stand in one large hash table. Key, value and time of expiry lie together in one piece of memory if they are small.** So one look finds everything. [[K|a specific use of robj that additionally embeds the key (and optional metadata) alongside the value]] [[K|for small strings, the value is stored inline after the key]] [[K|Class 0 is reserved for expiration time.]]
+src: K=s:object.h D=s:dict.c V=s:kvstore.c C=s:cluster.c B=s:db.c O=s:object.c G=f:redis M=d:optimization/memory-optimization S=d:reference/cluster-spec Q=d:get-started/faq T=d:commands/select H=d:commands/scan Y=d:security/_index
+rel: rehashing, strings, listpack, expiration, eviction, allocator, cluster-slots, life-of-a-read
+par: databases, activerehashing
+# plain
+Think of a cloakroom with numbered hooks. From the name on the ticket a formula calculates the number of the hook. So nobody has to search, no matter how many coats hang there. Sometimes two coats end up on the same hook. Then you look at both names. [[D|moving a bucket (that may have more than one key as we use chaining)]]
+At small things Redis is thrifty. It does not hang up a bag with a note "the value is over there", but sews name, value and expiry date into the coat itself. [[K|embedded key: the key string is stored inline after the struct.]] [[K|embedded value: for small strings, the value is stored inline after the key.]]
+# ops
+- **Every key costs something,** even with a tiny value. One million small keys with short texts need about 85 MB. Objects with a few fields are better kept in one {hashes|hash} than in many keys. [[Q|1 Million small Keys -> String Value pairs use ~ 85MB of memory.]] [[M|a few keys use a lot more memory than a single key containing a hash with a few fields]]
+- **Short key names help** only if there are very many of them. What counts more is how many keys there are. [[M|instead of using different keys for name, surname, email, password, use a single hash with all the required fields]]
+- **Look at all keys with `SCAN`,** never with `KEYS`. `SCAN` gives back a few keys and a cursor to go on with. Keys that are there the whole time are certain to appear, but some may appear twice. [[H|A full iteration always retrieves all the elements that were present in the collection from the start to the end of a full iteration.]] [[H|A given element may be returned multiple times.]]
+- **Sixteen databases** exist from the start, numbered 0 to 15. They separate names, nothing else: they share the memory, the files and the one thread. A cluster has only number 0. For separate applications use separate servers. [[G|databases 16]] [[T|all databases are still persisted in the same RDB or AOF file]] [[T|Don’t use them to run multiple unrelated applications in a single Redis instance.]] [[T|When using Redis Cluster, the SELECT command cannot be used, since Redis Cluster only supports database zero.]]
+# dev
+- **The entry** (`kvobj`) begins with a head: type, encoding, time of the last access, a reference counter and a pointer to the value. Behind it follow one extra byte, the key and, if it is short, the value. Long values lie elsewhere, and the pointer leads to them. [[K|type: one of OBJ_STRING, OBJ_LIST, OBJ_SET, OBJ_ZSET, OBJ_HASH, OBJ_STREAM, OBJ_MODULE, ...]] [[K|encoding: an implementation detail of how the value is represented in memory for the given type]] [[K|lru: either LRU information (relative to the global LRU clock) or LFU data when LFU is enabled.]] [[K|refcount: reference counting for object lifetime management.]] [[K|one extra byte that follows the robj]]
+- **The expiry stands in front of the head,** 8 bytes, and only for keys that have one. So setting an expiry can mean that the entry is allocated anew. For entries with a long name Redis leaves room for it from the start. [[K|Metadata blocks are placed before the kvobj itself, in reverse class order.]] [[K|each storing one 8-byte field]] [[O|For objects with large embedded keys, we reserve space for an expire field, so if expire is set later, we don't need to reallocate the object.]]
+- **The type is not the encoding.** A set can be stored as a list of numbers or as a hash table. Redis changes the encoding by itself when the value grows. `OBJECT ENCODING key` shows which one it is. See {listpack}. [[K|Some kinds of objects (strings, hashes, sets, zsets, lists) have multiple possible in-memory encodings optimized for memory footprint and speed.]] [[M|If a specially encoded value overflows the configured max size, Redis will automatically convert it into normal encoding.]]
+- **The hash function is SipHash,** with a new random start value at every start. So an attacker cannot prepare thousands of keys that all land in the same place. [[D|The default hashing function uses SipHash implementation in siphash.c.]] [[Y|To prevent this specific attack, Redis uses a per-execution, pseudo-random seed to the hash function.]]
+- **In a {cluster-slots|cluster} there is one table per slot,** up to 16384 of them. So Redis can tell how many keys a slot has without going through all the others. [[B|Return slot-specific dictionary for key based on key's hash slot when cluster mode is enabled, else 0.]] [[V|Create an array of dictionaries num_dicts_bits is the log2 of the amount of dictionaries needed]] [[C|return kvstoreDictSize(server.db->keys, slot);]]
+- **`SCAN` packs its position into one number:** the place in the table and the number of the table. The server remembers nothing. [[H|No server side state is taken at all.]] [[V|48 upper bits in the cursor are used for positioning in the HT]] [[V|Following lower bits are used for the dict index number]]
+# scene
+rows: ["c", "h", "b0 b1", "b2 b3", "e"]
+nodes:
+  c: {t: "Client", s: "GET user:42", k: actor}
+  h: {t: "Hash function", s: "SipHash", k: actor}
+  b0: {t: "Place 0", k: strip, cells: "user:7"}
+  b1: {t: "Place 1", k: strip, cells: "."}
+  b2: {t: "Place 2", k: strip, cells: "user:42|cart:9"}
+  b3: {t: "Place 3", k: strip, cells: "user:99"}
+  e: {t: "One piece of memory", c: mem, k: strip, cells: "expiry|head|key|value"}
+steps:
+- {t: "A formula turns the key into a number. Its last bits say at which place the key belongs. [[D|The default hashing function uses SipHash implementation in siphash.c.]] [[D|The tables sizes are powers of two, so we simply mask the bucket index]]", on: "c h", fl: "c>h"}
+- {t: "Two keys lie at place 2. The names are compared. [[D|a bucket (that may have more than one key as we use chaining)]]", on: "h b2", fl: "h>b2", set: {b2: {cells: "user:42^|cart:9"}}}
+- {t: "The entry holds everything: head, key and the short value. In front of it stands the expiry. [[K|for small strings, the value is stored inline after the key]] [[K|Metadata blocks are placed before the kvobj itself]]", on: "b2 e", fl: "b2>e", set: {e: {cells: "expiry^|head^|key^|value^"}}}
+- {t: "Is the time up? No. So the value goes to the client. [[B|A key gets expired if it reached it's TTL.]]", on: "e c", fl: "e>c", set: {c: {s: "Ada"}, e: {cells: "expiry|head|key|value"}}}
+
+@ rehashing | How the table grows | Memory
+sum: **When the table is full, Redis creates one twice as large and moves the keys a little at a time.** For a while there are two tables. So nobody has to wait for millions of keys to move. [[D|If we reached the 1:1 ratio, and we are allowed to resize the hash table (global setting) or we should avoid it but the ratio between elements/buckets is over the "safe" threshold, we resize doubling the number of buckets.]] [[D|Performs N steps of incremental rehashing.]]
+src: D=s:dict.c G=f:redis S=s:server.c E=s:evict.c F=d:get-started/faq
+rel: keyspace, fork-cow, event-loop, eviction, allocator
+par: activerehashing, hz, dynamic-hz
+# plain
+A library gets a second, larger set of shelves. It could close for a day and move all the books. Instead it stays open. Whenever somebody asks for a book, the librarian takes the chance to carry one old shelf over. And in quiet moments a few more. [[D|the hash table automatically migrates from H1 to H2 while it is actively used]] [[G|Active rehashing uses 1 millisecond every 100 milliseconds of CPU time]]
+During the move you may have to look in both places. New books only go to the new shelves. [[D|the bucket is always returned in the context of the second (new) hash table]]
+# ops
+- **For a moment more memory is needed.** Each place holds a pointer of 8 bytes. So when a table with 64 million places doubles, the new one alone needs 1 GB. [[F|pointers take 8 bytes in 64-bit systems]] This can push Redis over `maxmemory` at once. Then the {eviction} starts. [[E|This can happen if there is a large allocation (like a hash table resize)]] [[D|Because we may need to allocate huge memory chunk at once when dict resizes, we will check this allocation is allowed or not]]
+- **`activerehashing yes`** is the default and right for nearly everybody. If you cannot accept even a delay of 2 ms now and then, set it to `no`. [[G|use "activerehashing no" if you have hard latency requirements and it is not a good thing in your environment that Redis can reply from time to time to queries with 2 milliseconds delay]]
+- **The table also shrinks again** when many keys are gone. [[D|If we reached below 1:8 elements/buckets ratio, and we are allowed to resize the hash table (global setting) or we should avoid it but the ratio is below 1:32, we'll trigger a resize of the hash table.]]
+# dev
+- **Sizes are powers of two.** When the table doubles, exactly one more bit of the hash value counts. So the keys of an old place are spread over two new ones. [[D|The tables sizes are powers of two]]
+- **One step moves one place** with all its keys. Every access to the table does such a step as well. [[D|a rehashing step consists in moving a bucket]] [[D|This function is called by common lookup or update operations in the dictionary]]
+- **The timer helps.** Ten times per second Redis spends up to 1 ms on moving, even if nobody uses the table. [[G|Active rehashing uses 1 millisecond every 100 milliseconds of CPU time in order to help rehashing the main Redis hash table]] [[S|Incremental rehashing of the DBs hash tables.]]
+- **Not while a child process is saving.** Moving changes many pages of memory, and Linux would have to copy each of them, see {fork-cow}. So during a snapshot the table grows only if there are more than four keys per place. [[D|This is very important for Redis, as we use copy-on-write and don't want to move too much memory around when there is a child performing saving operations.]] [[D|If expanding, the threshold is dict_force_resize_ratio which is 4.]]
+- **`SCAN` survives a move.** It counts through the places with the bits in reverse order. So it misses no key when the table gets larger in the middle of it, but it may return one twice. [[D|the bits of the cursor are reversed, then the cursor is incremented, and finally the bits are reversed again]] [[D|The function guarantees all elements present in the dictionary get returned between the start and end of the iteration.]] [[D|However it is possible some elements get returned multiple times.]]
+# scene
+rows: ["c", "a", "b"]
+nodes:
+  c: {t: "Commands", k: actor}
+  a: {t: "Old table", s: "4 places, full", c: mem, k: strip, cells: "k1,k5|k2|k3|k4"}
+  b: {t: "New table", s: "not there yet", c: ghost, k: strip, cells: ".|.|.|.|.|.|.|."}
+steps:
+- {t: "There are more keys than places. A table twice as large is created, still empty. [[D|we resize doubling the number of buckets]] [[D|Prepare a second hash table for incremental rehashing.]]", on: "a b", set: {b: {s: "8 places", c: mem}}}
+- {t: "With each command one place is moved along. [[D|This function performs just a step of rehashing]]", on: "c a b", fl: "c>a a>b", set: {a: {cells: ".|k2|k3|k4"}, b: {cells: "k1*|.|.|.|k5*|.|.|."}}}
+- {t: "A new key goes into the new table at once. [[D|the bucket is always returned in the context of the second (new) hash table]]", on: "c b", fl: "c>b", set: {b: {cells: "k1|.|.|.|k5|.|k6*|."}}}
+- {t: "The timer moves more of them, 1 ms at a time. [[G|Active rehashing uses 1 millisecond every 100 milliseconds of CPU time]]", on: "a b", fl: "a>b", set: {a: {cells: ".|.|.|k4"}, b: {cells: "k1|k2*|.|k3*|k5|.|k6|."}}}
+- {t: "All moved. The new table takes the place of the old one. [[D|Copy the new ht onto the old one]]", on: "b", set: {a: {cells: ".|.|.|.", s: "freed", c: ghost}, b: {cells: "k1|k2|.|k3|k5|.|k6|k4", s: "the only table"}}}
+
+@ allocator | Getting and giving back memory | Memory
+sum: **Redis does not ask Linux for every small piece of memory. A library called jemalloc takes large blocks and deals out pieces of fixed sizes.** After many deletions there can be gaps that Linux does not get back. [[M|Redis will not always free up (return) memory to the OS when keys are removed.]] [[G|compact the spaces left between small allocations and deallocations of data in memory]]
+src: M=d:optimization/memory-optimization G=f:redis Z=s:zmalloc.c D=s:defrag.c I=d:commands/info O=s:object.c S=s:sds.c
+rel: keyspace, fork-cow, eviction, monitoring, lazy-free, strings
+par: activedefrag, active-defrag-ignore-bytes, active-defrag-threshold-lower, active-defrag-cycle-max, jemalloc-bg-thread, maxmemory
+# plain
+Think of boxes for eggs with room for ten each. If you take out nine of ten eggs from every box, you have few eggs but still all the boxes. Nobody can throw a box away while one egg is in it. [[M|often most of the removed keys were allocated on the same pages as the other keys that still exist]]
+So after deleting, `used_memory` falls, but what Linux counts (RSS) hardly does. That is not a leak. New keys go into the free places first. [[M|the Resident Set Size (also known as the RSS, which is the number of memory pages consumed by the process) will probably still be around 5GB, even if Redis will claim that the user memory is around 3GB]] [[M|allocators are smart and are able to reuse free chunks of memory]]
+# ops
+- **Plan for the peak.** If you need 10 GB once a day, the machine needs room for 10 GB. [[M|you need to provision memory based on your peak memory usage]]
+- **Read the ratio with care.** `mem_fragmentation_ratio` is RSS divided by `used_memory`. After a large deletion it is high, without anything being wrong. [[M|the fragmentation ratio is not reliable when you had a memory usage that at the peak is much larger than the currently used memory]] [[I|Ratio between used_memory_rss and used_memory.]]
+- **A ratio below 1** is worse: then part of Redis lies in the swap area on the disk. Expect delays. [[I|part of Redis memory has been swapped off by the operating system: expect some significant latencies]]
+- **Clear the gaps while running:** `CONFIG SET activedefrag yes`. It starts when at least 100 MB and 10 % are wasted, and uses 1 to 25 % of the processor. Leave it off if you have no problem with gaps. [[G|active-defrag-ignore-bytes 100mb]] [[G|active-defrag-threshold-lower 10]] [[G|active-defrag-cycle-min 1]] [[G|active-defrag-cycle-max 25]] [[G|You never need to enable this feature if you don't have fragmentation issues.]]
+# dev
+- **Redis counts for itself.** Every piece that is taken or given back is added to or subtracted from `used_memory`. So that several threads do not get in each other's way, each of them has a counter of its own. [[Z|each get a private slot and can use the cheap single-writer atomic operation]] [[Z|Snapshot of global used memory across all threads.]]
+- **Sizes are rounded up.** jemalloc knows only certain sizes. Redis asks how much it really got and uses the rest as spare room, for example for a text that will grow. And values that are kept in one piece with their entry are chosen so that they fit into 64 bytes. [[S|allocators like jemalloc may return a buffer larger than requested]] [[O|will still fit into the 64 byte arena of jemalloc]]
+- **How the gaps are cleared:** Redis goes through all keys and asks jemalloc for every piece whether moving it would help. If so, it allocates a new one, copies, and corrects the pointer. This needs a jemalloc that was changed for Redis. [[D|scanning the keyspace and for each pointer we have, we can try to ask the allocator if moving it to a new address will help reduce fragmentation]] [[D|this method was added to jemalloc in order to help us understand which pointers are worthwhile moving and which aren't]] [[G|only works if you compiled Redis to use the copy of Jemalloc we ship with the source code of Redis]]
+- **In small portions.** Each round has an end time. Large values are put on a list and done later piece by piece. [[D|This is the monotonic time that the function should end and return.]] [[D|large elements are queued for later handling rather than causing a large latency spike while processing a hash table bucket]]
+- **Free pages go back to Linux** through a thread of jemalloc. [[G|Jemalloc background thread for purging will be enabled by default]]
+# scene
+rows: ["r", "p1 p2 p3", "l"]
+nodes:
+  r: {t: "Redis", s: "used 12, held 12", k: actor}
+  p1: {t: "Page 1", s: "4 kB", c: mem, k: strip, cells: "a|b|c|d"}
+  p2: {t: "Page 2", s: "4 kB", c: mem, k: strip, cells: "e|f|g|h"}
+  p3: {t: "Page 3", s: "4 kB", c: mem, k: strip, cells: "i|j|k|l"}
+  l: {t: "Linux", s: "sees 3 pages", k: actor}
+steps:
+- {t: "Twelve small values fill three pages of memory. [[M|which is the number of memory pages consumed by the process]]", on: "p1 p2 p3 l"}
+- {t: "Eight of them are deleted. Every page still holds something, so Linux gets nothing back. [[M|often most of the removed keys were allocated on the same pages as the other keys that still exist]]", on: "r p1 p2 p3", set: {r: {s: "used 4, held 12"}, p1: {cells: "a|.|.|d"}, p2: {cells: ".|f|.|."}, p3: {cells: ".|.|k|."}}}
+- {t: "New values go into the gaps. The memory is not lost, only reserved. [[M|allocators are smart and are able to reuse free chunks of memory]]", on: "r p1", fl: "r>p1", set: {r: {s: "used 5, held 12"}, p1: {cells: "a|m*|.|d"}}}
+- {t: "With activedefrag Redis moves the few values of a page to another one. [[D|move this allocation to a new allocation.]]", on: "p1 p2 p3", fl: "p2>p1 p3>p2", set: {p1: {cells: "a|m|f*|d"}, p2: {cells: "k*|.|.|."}, p3: {cells: ".|.|.|."}}}
+- {t: "Page 3 is empty and goes back to Linux. [[G|Jemalloc background thread for purging will be enabled by default]]", on: "p3 l", fl: "p3>l", set: {p3: {c: ghost, s: "given back"}, l: {s: "sees 2 pages"}, r: {s: "used 5, held 8"}}}
+
+@ expiration | Keys with an end | Memory
+sum: **A key with an expiry disappears in one of two ways: when somebody asks for it, or when a regular search finds it.** So an expired key can stay in memory for a while, but no client ever gets to see it. [[X|Redis keys are expired in two ways: a passive way and an active way.]] [[X|A key is passively expired when a client tries to access it and the key is timed out.]] [[X|periodically, Redis tests a few keys at random amongst the set of keys with an expiration]]
+src: X=d:commands/expire L=d:optimization/latency N=d:whats-new/8-12 E=s:expire.c G=f:redis B=s:db.c H=s:t_hash.c U=s:ebuckets.h R=d:replication K=s:object.h S=d:commands/set
+rel: keyspace, eviction, hashes, sets, replication, event-loop, lazy-free, aof
+par: active-expire-effort, lazyfree-lazy-expire, hz
+# plain
+Milk in a shop has a date. There are two ways to get rid of old milk. At the till, when somebody wants to buy it: "sorry, this is too old". And by walking along the shelf now and then and taking out what is past its date. Redis does both. [[X|A key is passively expired when a client tries to access it and the key is timed out.]] [[X|there are expired keys that will never be accessed again]]
+The walk does not check everything. It takes samples. If many of them are too old, it goes on. If few are, it stops. [[E|The algorithm used is adaptive and will use few CPU cycles if there are few expiring keys, otherwise it will get more aggressive]]
+# ops
+- **Set an expiry together with the value:** `SET key value EX 60`. A later `SET` without it removes the expiry again. [[S|Set the specified expire time, in seconds (a positive integer).]] [[S|Any previous time to live associated with the key is discarded on successful SET operation.]]
+- **Times are absolute.** Redis stores the moment of the end, in milliseconds. So the time also runs while Redis is switched off, and a wrong clock can make keys disappear at once. [[X|Keys expiring information is stored as absolute Unix timestamps]] [[X|This means that the time is flowing even when the Redis instance is not active.]] [[X|set your computer time 2000 seconds in the future, the key will be expired immediately]]
+- **Spread the ends out.** If a million keys end in the same second, Redis has much to do at that moment. Add a random amount to the expiry. [[L|if the database has many, many keys expiring in the same second]]
+- **About a tenth may be out of date.** Redis tries to have no more than 10 % expired keys in memory. `active-expire-effort` (1 to 10) makes it try harder, at the price of processor time. [[G|will try to avoid having more than ten percent of expired keys still in memory]] [[G|active-expire-effort 1]]
+- **Single fields can end, too:** fields of a {hashes|hash}, and since version 8.12 members of a {sets|set}. [[H|Hash Field Expiration (HFE) Feature]] [[N|You can now set an expiration on individual set members]]
+# dev
+- **Where is the end stored?** In front of the entry of the key, 8 bytes. In addition the key stands in a second table that holds only keys with an expiry. The walk takes its samples from there. [[K|Class 0 is reserved for expiration time.]] [[E|stored in the hash table entry 'de' of the 'expires' hash table of a Redis database]]
+- **The slow walk** is part of the timer, 10 times per second. It may use only a certain share of the time. [[E|this happens with the "server.hz" frequency (usually 10 hertz)]] [[E|the time limit is a percentage of the REDIS_HZ period]]
+- **The fast walk** can run before each sleep of the {event-loop}. It is skipped unless the last walk ran out of time or Redis suspects that many old keys are left. [[E|the function is also invoked to perform a fast cycle at every event loop cycle, in the beforeSleep() function]] [[E|Don't start a fast cycle if the previous cycle did not exit for time limit, unless the percentage of estimated stale keys is too high.]]
+- **A comment that contradicts the code.** The long comment above the function says that the fast walk does not run if the slow one ran out of time. The condition further down does the opposite, as described here. [[E|The cycle will also refuse to run at all if the latest slow cycle did not terminate because of a time limit condition.]] [[E|if (!timelimit_exit &&]]
+- **Only the master deletes.** It sends a `DEL` to its replicas and to the log. A replica that finds an expired key says "not there" but keeps it until the `DEL` arrives. Otherwise two servers with different clocks would have different data. [[X|when a key expires, a DEL operation is synthesized in both the AOF file and gains all the attached replicas nodes]] [[R|Replicas don't expire keys, instead they wait for masters to expire the keys.]] [[B|we can correctly report a key is expired on replicas even if the master is lagging expiring our key]]
+- **Fields and members** have a different structure. For each value Redis keeps a tree sorted by time, and a second one over all values says which has the next end. So it finds the due ones without samples. [[H|Each hash instance maintains its own set of hash field expiration within its private ebuckets DS.]] [[H|a global ebuckets DS with expiration time value that reflects their next minimum time to expire]] [[U|The expiration time of the items are used as the key to traverse rax-tree.]]
+# scene
+rows: ["c", "s", "k", "r"]
+nodes:
+  c: {t: "Client", k: actor}
+  s: {t: "Redis", s: "12:00:00", k: actor}
+  k: {t: "Keys with an expiry", c: mem, k: strip, cells: "a 12:01|b 12:02|c 12:02|d 13:00"}
+  r: {t: "Log and replicas", c: disk, k: strip, cells: ".|.|."}
+steps:
+- {t: "Four keys, each with the exact time of its end. [[X|Keys expiring information is stored as absolute Unix timestamps]]", on: "k"}
+- {t: "At 12:01:30 a client asks for a. Its time is up: Redis deletes it and answers \"not there\". [[X|A key is passively expired when a client tries to access it and the key is timed out.]]", on: "c s k", fl: "c>s s>k", set: {s: {s: "12:01:30"}, c: {s: "GET a: nothing"}, k: {cells: "a~|b 12:02|c 12:02|d 13:00"}}}
+- {t: "The deletion goes into the log and to the replicas. [[X|a DEL operation is synthesized in both the AOF file and gains all the attached replicas nodes]]", on: "s r", fl: "s>r", set: {k: {cells: ".|b 12:02|c 12:02|d 13:00"}, r: {cells: "DEL a|.|."}}}
+- {t: "At 12:03 nobody asks for b and c. They are old but still use memory. [[X|there are expired keys that will never be accessed again]]", on: "k", set: {s: {s: "12:03:00"}, c: {s: ""}, k: {cells: ".|b 12:02*|c 12:02*|d 13:00"}}}
+- {t: "The regular walk takes samples, finds both and deletes them. [[X|periodically, Redis tests a few keys at random amongst the set of keys with an expiration]]", on: "s k r", fl: "s>k s>r", set: {k: {cells: ".|.|.|d 13:00"}, r: {cells: "DEL a|DEL b|DEL c"}}}
+
+@ eviction | When the memory is full | Memory
+sum: **When `maxmemory` is reached, a setting decides: refuse writes, or throw keys away.** Redis does not search for the very best key to throw away. It looks at a few random ones and takes the worst of them. That costs no extra memory and is nearly as good. [[D|Keys are not evicted but the server will return an error when you try to execute commands that cache new data.]] [[D|It samples a small number of keys at random and then evicts the ones with the longest time since last access.]] [[D|the approximation is virtually equivalent for an application using Redis]]
+src: D=d:reference/eviction/index E=s:evict.c G=f:redis S=s:server.c B=s:db.c K=s:object.h
+rel: first-settings, expiration, lazy-free, allocator, client-buffers, replication, monitoring, keyspace
+par: maxmemory, maxmemory-policy, maxmemory-samples, maxmemory-eviction-tenacity, lfu-log-factor, lfu-decay-time, replica-ignore-maxmemory, lazyfree-lazy-eviction
+# plain
+The fridge is full and you want to put something in. You could take out everything and sort it by age. Or you look at five things, take the oldest of them, and look at five more the next time. If you also remember the oldest ones from last time, this works almost as well. [[E|we sample N keys (with N very small, usually in around 5) to populate a pool of best keys to evict]] [[D|the algorithm also tracks a pool of good candidates for eviction]]
+If the things in the fridge must not be lost, you do something else: you take nothing more in. That is the default. [[G|noeviction -> Don't evict anything, just return an error on write operations.]]
+# ops
+- **Which policy?** [[D|You should choose an eviction policy that fits the way your app accesses keys.]]
+  - `noeviction` (default): for data that exists only here. Reading still works. [[D|Note that commands that only read existing data still work as normal.]] [[G|maxmemory-policy noeviction]]
+  - `allkeys-lru`: throws away what nobody has used for the longest time. A good choice for a cache. [[D|Evict the least recently used (LRU) keys.]] [[D|allkeys-lru is a good default option if you have no reason to prefer any others]]
+  - `allkeys-lfu`: throws away what is used rarely. One look at an old key does not make it important. [[D|Evict the least frequently used (LFU) keys.]] [[D|Redis will try to track the frequency of access of items, so the ones used rarely are evicted]]
+  - `allkeys-lrm`: throws away what has not been changed for the longest time. Reading does not count. [[D|Evict the least recently modified (LRM) keys.]] [[G|LRM only updates the timestamp on write (SET, INCR, etc.) operations]]
+  - `volatile-…`: the same, but only for keys with an expiry. `volatile-ttl` takes those that end soonest. If no key has an expiry, writes are refused. [[D|Evict keys with an associated expiration (TTL) that have the shortest remaining TTL value.]] [[D|The volatile-xxx policies behave like noeviction if no keys have an associated expiration.]]
+- **A cache and a store do not belong into the same server.** Use two. [[D|you should consider running two separate Redis instances in a case like this, if possible]]
+- **Leave memory free above the limit.** The buffers for replicas and for the log do not count towards `maxmemory`. `INFO memory` shows them as `mem_not_counted_for_evict`. [[D|The memory used by this buffer is not included in the total that is compared to maxmemory to see if eviction is required.]] [[D|we recommend that you set maxmemory to leave a little RAM free to store the buffers]]
+- **Replicas do not throw anything away themselves.** They wait for the `DEL` of the master. So they can use more memory than the limit. [[G|by default a replica will ignore its maxmemory setting]] [[G|it may end using more memory than the one set via maxmemory]]
+- **More samples** make the choice better and cost processor time. 10 comes very close to an exact choice. [[G|10 Approximates very closely true LRU but costs more CPU.]]
+- **New in 8.12: protected keys.** With `BLESS SET key NO-EVICT` a key is never thrown away. If only such keys are left, Redis tolerates 1.25 times the limit. [[D|A protected key is never chosen as an eviction candidate, whichever eviction policy is active]] [[E|When eviction can't free memory because blessed (NO-EVICT) keys hold it, tolerate used memory up to 1.25x maxmemory.]]
+# dev
+- **When?** Before each command. If too much memory is in use, Redis frees some first. It does not work until everything is fine, but for 0.5 ms at most in the default setting. Then a timer goes on with it. [[E|This should be called before execution of commands.]] [[E|A linear progression from 0..500us]] [[G|maxmemory-eviction-tenacity 10]] [[E|an aeTimeProc will be started which will continue to evict items until memory limits are achieved or nothing more is evictable]]
+- **The pool** holds the best candidates so far, sorted. Each time five random keys are compared with them. The worst key of the pool goes. Because the pool stays, Redis slowly gets to know the old keys. [[E|Keys with idle time bigger than one of the current keys are added.]] [[E|Go backward from best to worst element to evict.]] [[E|The pool persists across performEvictions() calls]]
+- **24 bits per key** are all Redis remembers. With LRU it is the time of the last access. The clock starts again from zero at some point, and then a few keys look younger than they are. [[S|We have just LRU_BITS bits per object for LRU information.]] [[S|even if the counter wraps it's not a big problem]]
+- **With LFU** the 24 bits are divided: 16 for the time, 8 for a counter up to 255. The higher the counter, the less often it is raised. About one million uses fill it. And it falls by one for every minute without use. [[E|We have 24 total bits of space in each object in order to implement an LFU (Least Frequently Used) eviction policy, since we re-use the LRU field for this purpose.]] [[E|So the remaining 16 bits are used in order to store the "access time"]] [[E|The greater is the current counter value the less likely is that it gets really incremented.]] [[D|Saturate the counter at, around, one million requests.]] [[D|Decay the counter every one minute.]]
+- **New keys start at 5,** not at 0. Otherwise they would be thrown away before anybody can use them twice. [[G|The counter initial value is 5 in order to give new objects a chance to accumulate hits.]]
+- **Why the buffers do not count:** every key thrown away sends a `DEL` into them. If they counted, throwing away would use memory, and more keys would have to go, until nothing is left. [[D|the resulting feedback loop could evict many items from the cache unnecessarily]] [[E|Propagate the DEL command]]
+# scene
+rows: ["m", "k", "s", "p", "x"]
+nodes:
+  m: {t: "Used memory", k: gauge, v: 101, max: 120, tone: dirty, m: [[100, "maxmemory"]]}
+  k: {t: "All keys", s: "number = minutes without use", c: mem, k: strip, cells: "3|90|12|1|45|60|7|200"}
+  s: {t: "Random sample", k: strip, cells: ".|.|."}
+  p: {t: "Pool of candidates", s: "sorted, stays for the next time", k: strip, cells: ".|.|.|."}
+  x: {t: "Thrown away", c: ghost, k: strip, cells: ".|."}
+steps:
+- {t: "A write is about to be executed, but the limit is reached. [[E|This should be called before execution of commands.]]", on: "m"}
+- {t: "Redis looks at a few random keys, five in the default setting, three in this picture. [[G|By default Redis will check five keys and pick the one that was used least recently]]", on: "k s", fl: "k>s", set: {k: {cells: "3|90^|12|1^|45^|60|7|200"}, s: {cells: "90|1|45"}}}
+- {t: "They go into the pool, sorted by the time without use. [[E|We insert keys on place in ascending order]]", on: "s p", fl: "s>p", set: {k: {cells: "3|90|12|1|45|60|7|200"}, p: {cells: "1|45|90|."}}}
+- {t: "The one with the longest time goes. It was not the oldest of all, but old enough. [[E|After the pool is populated, the best key we have in the pool is expired.]]", on: "p x m", fl: "p>x", set: {k: {cells: "3|~|12|1|45|60|7|200"}, s: {cells: ".|.|."}, p: {cells: "1|45|.|."}, x: {cells: "90|."}, m: {v: 99, tone: dirty}}}
+- {t: "Next time other samples join the pool. Now the oldest key is found as well. [[E|The pool persists across performEvictions() calls]]", on: "k s p x", fl: "k>s s>p p>x", set: {s: {cells: "200|7|60"}, p: {cells: "1|7|45|60"}, x: {cells: "90|200"}, k: {cells: "3|~|12|1|45|60|7|~"}, m: {v: 96, tone: disk}}}
+
+@ lazy-free | Deleting without waiting | Memory
+sum: **Deleting a value with millions of elements can stop Redis for seconds if the main thread does it. `UNLINK` only takes the key out of the table, and another thread frees the memory.** By default all other deletions are still done by the main thread. [[G|if the key is associated with an aggregated value containing millions of elements, the server can block for a long time (even seconds) in order to complete the operation]] [[U|the command performs the actual memory reclaiming in a different thread, so it is not blocking, while DEL is]] [[G|In all the above cases the default is to delete objects in a blocking way, like if DEL was called.]]
+src: G=f:redis U=d:commands/unlink Z=s:lazyfree.c L=s:bio.c
+rel: background-threads, event-loop, eviction, expiration, allocator, full-sync, latency
+par: lazyfree-lazy-eviction, lazyfree-lazy-expire, lazyfree-lazy-server-del, lazyfree-lazy-user-del, lazyfree-lazy-user-flush, replica-lazy-flush
+# plain
+A large shelf has to go. You can take it apart screw by screw while the customers wait. Or you carry it to the yard as it is, and somebody takes it apart there. For a small box it is not worth the trouble. You throw that away yourself. [[G|Another thread will incrementally free the object in the background as fast as possible.]] [[Z|If the value is composed of a few allocations, to free in a lazy way is actually just slower...]]
+# ops
+- **Use `UNLINK` instead of `DEL`** for anything that can be large. For small values there is no difference. If you cannot change the application, set `lazyfree-lazy-user-del yes`. Then `DEL` behaves like `UNLINK`. [[G|to modify the default behavior of the DEL command to act exactly like UNLINK]]
+- **Empty a database** with `FLUSHALL ASYNC`. [[G|the ASYNC option of FLUSHALL and FLUSHDB commands, in order to reclaim memory in background]]
+- **Redis also deletes by itself,** and each case has a switch. All of them are off by default: [[G|the Redis server sometimes has to delete keys or flush the whole database as a side effect of other operations]]
+  - `lazyfree-lazy-eviction`: the memory is full, see {eviction}. [[G|On eviction, because of the maxmemory and maxmemory policy configurations, in order to make room for new data]]
+  - `lazyfree-lazy-expire`: the time of a key is up, see {expiration}. [[G|Because of expire: when a key with an associated time to live (see the EXPIRE command) must be deleted from memory.]]
+  - `lazyfree-lazy-server-del`: a command replaces an existing value, for example `RENAME` or `SET`. [[G|Because of a side effect of a command that stores data on a key that may already exist.]]
+  - `replica-lazy-flush`: a replica empties itself before a {full-sync|complete copy}. [[G|the content of the whole database is removed in order to load the RDB file just transferred]]
+- **The memory is free a little later.** If you delete a lot at once to make room, watch `lazyfree_pending_objects`. [[U|The actual removal will happen later asynchronously.]] [[Z|Return the number of currently pending objects to free.]]
+# dev
+- **First an estimate.** Redis asks how many steps the freeing will take: for a list the number of blocks, for a hash table the number of elements, for a text always 1. Only above a limit does the value go to the other thread. [[Z|Return the amount of work needed in order to free an object.]] [[Z|For strings the function always returns 1.]] [[Z|under a certain limit we just free the object synchronously]]
+- **Nobody else may hold the value.** If it is used in two places, it is freed the normal way. [[Z|Note that if the object is shared, to reclaim it now it is not possible.]]
+- **For `FLUSHALL ASYNC`** the main thread puts a new, empty table in place and gives the whole old one away. That takes the same short time whether it holds ten keys or ten million. [[Z|The 'db' pointer is the database which was substituted with a fresh one in the main thread when the database was logically deleted.]] [[G|Those commands are executed in constant time.]]
+- **Replies need care.** With {io-threads} a reply can point directly to a value instead of copying it. Before the values go to another thread, such replies get a copy of their own. [[Z|Duplicate client reply objects that reference database objects to avoid race conditions with bio threads during async flushdb.]]
+# scene
+rows: ["c", "t", "k", "q", "w"]
+nodes:
+  c: {t: "Other clients", s: "served", k: actor}
+  t: {t: "Main thread", k: actor}
+  k: {t: "Table of keys", c: mem, k: strip, cells: "a|big: 5 million|b"}
+  q: {t: "List for the other thread", k: strip, cells: ".|."}
+  w: {t: "bio_lazy_free", k: actor}
+steps:
+- {t: "DEL big: the main thread frees five million pieces itself. All the others wait. [[G|the server can block for a long time (even seconds) in order to complete the operation]]", on: "t k c", fl: "t>k", set: {t: {s: "DEL big …"}, c: {s: "wait"}, k: {cells: "a|big: 5 million~|b"}}}
+- {t: "Now the same with UNLINK. The key is taken out of the table at once. [[U|the command just unlinks the keys from the keyspace]]", on: "t k", fl: "t>k", set: {t: {s: "UNLINK big"}, c: {s: "served"}, k: {cells: "a|.|b"}}}
+- {t: "The value goes on the list of the other thread. [[Z|it may be put into a lazy free list instead of being freed synchronously]]", on: "t q", fl: "t>q", set: {q: {cells: "5 million*|."}}}
+- {t: "The main thread serves clients again, while the other one frees the memory. [[G|Another thread will incrementally free the object in the background as fast as possible.]]", on: "q w c t", fl: "q>w", set: {t: {s: "GET a"}, w: {s: "frees …"}, q: {cells: ".|."}}}
+
+@ client-buffers | The memory of the clients | Memory
+sum: **Answers that a client does not fetch pile up in the memory of Redis.** For normal clients there is no limit by default. For replicas and for listeners there is one, and whoever exceeds it is disconnected. [[C|Redis needs to handle a variable-length output buffer for every client]] [[C|Normal clients have a default limit of 0, that means, no limit at all]] [[C|When the limit is reached the client connection is closed and the event logged in the Redis log file.]]
+src: C=d:reference/clients G=f:redis S=s:server.c N=s:networking.c
+rel: connections, pubsub, replication, full-sync, eviction, monitoring
+par: client-output-buffer-limit, client-query-buffer-limit, maxmemory-clients, maxclients, proto-max-bulk-len
+# plain
+In a restaurant the kitchen puts the meals on the counter. If a waiter does not collect them, the counter fills up. At some point there is no room to cook, even though only one waiter is slow. So there is a rule: if too much is waiting for you for too long, everything is thrown away and you have to start again. [[C|a client sends more commands producing more output to serve at a faster rate than that which Redis can send the existing output to the client]]
+# ops
+- **Three kinds of clients,** each with a hard limit and a soft one. At the hard limit the connection is cut at once, at the soft one only if it is exceeded for some time: [[C|Different kind of clients have different default limits]] [[G|A client is immediately disconnected once the hard limit is reached, or if the soft limit is reached and remains reached for the specified number of]]
+  - normal clients: no limit [[G|client-output-buffer-limit normal 0 0 0]]
+  - replicas: 256 MB, or 64 MB for 60 seconds [[G|client-output-buffer-limit replica 256mb 64mb 60]]
+  - listeners of {pubsub}: 32 MB, or 8 MB for 60 seconds [[G|client-output-buffer-limit pubsub 32mb 8mb 60]]
+- **A replica that is cut off again and again** during its first copy usually needs a higher limit. A limit below `repl-backlog-size` is treated as if it were that size. [[G|Any non-zero limit below repl-backlog-size is treated as repl-backlog-size.]] [[G|Otherwise, the replica may be disconnected even after a successful partial sync.]]
+- **A limit for all together:** `maxmemory-clients 5%`. If it is exceeded, Redis first cuts off the clients that use the most memory. Connections of masters and replicas are not touched. It is off by default. [[C|The mechanism first attempts to disconnect clients that use the most memory.]] [[C|Note that replica and master connections aren't affected by the client eviction mechanism.]] [[C|client eviction is turned off by default]]
+- **Protect your monitoring** with `CLIENT NO-EVICT on`, so that it is not cut off just when you need it. [[C|It is possible to flag a specific client connection to be excluded from the client eviction mechanism.]]
+- **Without this limit the clients push out your data.** Their buffers count towards `maxmemory`, and the {eviction} starts. [[C|the aggregate memory consumption can be extremely high, leading to data eviction or out-of-memory errors]]
+- **Input also has a limit:** 1 GB per client, and one single value may have 512 MB. [[G|client-query-buffer-limit 1gb]] [[G|bulk requests, that are, elements representing single strings, are normally limited to 512 mb]]
+# dev
+- **Documentation and code.** The page about clients says that the limit of 1 GB for input cannot be changed. In version 8.12 it can, with `client-query-buffer-limit`. [[C|This is a non-configurable hard limit that will close the connection when the client query buffer (that is the buffer we use to accumulate commands from the client) reaches 1 GB]] [[G|However you can configure it here if you have very special needs]]
+- **Two buffers for output.** Each client has a small fixed one. What does not fit goes into a chain of blocks of at least 16 kB. [[S|Default bulk size is 16k]] [[N|Create a new node, make sure it is allocated to at least PROTO_REPLY_CHUNK_BYTES]]
+- **The sum is always known.** Redis cannot go through thousands of clients for every command. So each client is visited about once per second, and its size is corrected in the total. [[S|Iterating all the clients in getMemoryOverheadData() is too slow and in turn would make the INFO command too slow.]] [[S|track the (not instantaneous but updated to the second) total memory used by clients]]
+- **Replicas share one buffer.** Ten replicas do not need ten copies of the same stream. Each has only its own position in it. See {partial-resync}. [[G|This has no additional memory cost, since replica clients share the]] [[S|they just reference the global replication buffer but don't cost real memory]]
+# scene
+rows: ["p", "r", "a b", "c1 c2"]
+nodes:
+  p: {t: "Publisher", s: "1,000 messages/s", k: actor}
+  r: {t: "Redis", k: actor}
+  a: {t: "Buffer of listener 1", k: gauge, v: 0, max: 40, m: [[8, "soft"], [32, "hard"]]}
+  b: {t: "Buffer of listener 2", k: gauge, v: 0, max: 40, m: [[8, "soft"], [32, "hard"]]}
+  c1: {t: "Listener 1", s: "fast", k: actor}
+  c2: {t: "Listener 2", s: "slow", k: actor}
+steps:
+- {t: "Every message goes into the buffer of each listener. [[G|subscribers and replicas receive data in a push fashion]]", on: "p r a b", fl: "p>r r>a r>b", set: {a: {v: 1}, b: {v: 2}}}
+- {t: "Listener 1 fetches its messages at once. Listener 2 does not keep up. [[C|This is especially true with Pub/Sub clients in case a client is not able to process new messages fast enough.]]", on: "a b c1 c2", fl: "a>c1 b>c2", set: {a: {v: 0}, b: {v: 9, tone: dirty}}}
+- {t: "More than 8 MB are waiting. From now on the clock runs: 60 seconds. [[C|Pub/Sub clients have a default hard limit of 32 megabytes and a soft limit of 8 megabytes per 60 seconds.]]", on: "b", set: {b: {v: 20, tone: dirty}}}
+- {t: "At 32 MB the connection is cut at once. The memory is free again, the messages are lost. [[C|The hard limit is a fixed limit that when reached will make Redis close the client connection as soon as possible.]]", on: "b c2", set: {b: {v: 32, tone: dirty}, c2: {s: "disconnected", c: ghost}}}
+
+@ fork-cow | Fork and copy on write | Memory
+sum: **For a snapshot Redis makes a copy of itself with `fork`. The copy shares all the memory with the original. Linux copies a page only when one of the two changes it.** So the copy sees everything as it was at one moment, while the original goes on working. [[Q|Redis forks (creates a child process) that is an exact copy of the parent.]] [[Q|the parent and child process will share the common memory pages]] [[Q|A page will be duplicated only when it changes in the child or in the parent.]]
+src: Q=d:get-started/faq L=d:optimization/latency A=d:admin S=s:server.c D=s:dict.c G=f:redis Y=s:syscheck.c F=n:fork.2 B=s:db.c C=s:childinfo.c V=k:admin-guide/sysctl/vm R=d:persistence I=d:commands/info
+rel: rdb, aof-rewrite, full-sync, rehashing, latency, allocator, first-settings, page-cache
+par: disable-thp, oom-score-adj, oom-score-adj-values, save
+# plain
+Somebody is to copy a large book by hand while others keep writing in it. The trick: at the start both get the same book. If somebody wants to change a page, that page is photocopied first. The writer works on the copy, and the old page stays as it was for the person who copies the book. At the end only the changed pages existed twice. [[F|At the time of fork() both memory spaces have the same content.]] [[F|Memory writes, file mappings (mmap(2)), and unmappings (munmap(2)) performed by one of the processes do not affect the other.]]
+What costs time at the start is the table of contents. It does have to be copied completely, and in the meantime nobody may write. [[L|it involves copying a good number of objects linked to the process]] [[L|This is especially true for the page table associated to the virtual memory mechanism.]]
+# ops
+- **The fork itself stops everything.** For 24 GB Linux has to copy a page table of 48 MB. On physical machines the documentation measured about 9 to 13 ms per GB, on old virtual ones with Xen over 200. [[L|a large 24 GB Redis instance requires a page table of 24 GB / 4 kB * 8 = 48 MB]] [[L|6.9GB RSS forked into 62 milliseconds (9 milliseconds per GB)]] [[L|6.1GB RSS forked in 80 milliseconds (13.1 milliseconds per GB)]] [[L|Linux VM on EC2, old instance types (Xen) 6.1GB RSS forked in 1460 milliseconds (239.3 milliseconds per GB).]]
+- **More memory during the snapshot.** The more different pages are changed while the copy runs, the more exist twice, in the extreme case all of them. Plan for this if you write a lot. [[A|Redis can use up to 2 times the memory normally used]] [[A|The additional memory used is proportional to the number of memory pages modified by writes during the saving process]]
+- **How much was it?** `INFO persistence` shows `rdb_last_cow_size` and `aof_last_cow_size`, `INFO stats` shows `latest_fork_usec`. [[I|The size in bytes of copy-on-write memory during the last RDB save operation]] [[I|Duration of the latest fork operation in microseconds]]
+- **`vm.overcommit_memory = 1`.** Linux cannot know that the copy will need little memory. In the default setting it refuses if the sum looks too large. With 1 it agrees. [[Q|Linux can't tell in advance how much memory the child will take]] [[V|the kernel compares the userspace memory request size against total memory plus swap and rejects obvious overcommits]] [[Q|Setting overcommit_memory to 1 tells Linux to relax and perform the fork in a more optimistic allocation fashion]]
+- **Huge pages off.** With pages of 2 MB instead of 4 kB, one changed byte makes Linux copy 2 MB. A few thousand commands are enough to copy almost everything. [[L|causing the copy on write of almost the whole process memory]] [[L|This will result in big latency and big memory usage.]] [[G|disable-thp yes]]
+- **Only one at a time.** A snapshot and a rewrite of the log never run together. [[R|makes sure to avoid triggering an AOF rewrite when an RDB snapshotting operation is already in progress, or allowing a BGSAVE while the AOF rewrite is in progress]]
+# dev
+- **Who is killed first if memory runs out?** Linux chooses a process. If you allow it, Redis marks the child as the first choice, then replicas, and the master last. [[G|this directive controls the specific values used for master, replica and background child processes]] [[G|oom-score-adj-values 0 200 800]] [[S|Adjust OOM score before everything else to assist the OOM killer if memory resources are low.]]
+- **The original avoids unnecessary changes** while a child is running: [[S|as we want to avoid resizing the hash tables when there is a child in order to play well with copy-on-write]]
+  - the hash table is not enlarged if that can be avoided, see {rehashing} [[S|otherwise when a resize happens lots of memory pages are copied]]
+  - reading a key does not note the time of the access [[B|Don't do it if we have a saving child, as this will trigger a copy on write madness.]]
+- **The child gives memory back.** What it does not need, such as the buffers of the clients, it releases at once. After a large value is written, its pages are released, too. Then Linux need not copy them if the original changes them. [[S|In the child process, we don't need some buffers anymore, and these are likely to change in the parent when there's heavy write traffic.]] [[S|Try to release pages back to the OS directly (bypassing the allocator), in an effort to decrease CoW during fork.]]
+- **The child reports its state** through a pipe: how many keys are done and how much was copied. Counting the copied pages is expensive, so it does that rarely. [[C|When called to report current info, we need to throttle down CoW updates as they can be very expensive.]]
+- **If the original dies, the child ends, too.** It notices when it writes to the pipe. [[S|if the parent crashes, the child will get a write error and exit]]
+# scene
+rows: ["p c", "m", "x", "f"]
+nodes:
+  p: {t: "Redis", s: "serves clients", k: actor}
+  c: {t: "Child process", s: "", k: actor, hide: true}
+  m: {t: "Memory pages", s: "4 kB each", c: mem, k: strip, cells: "A|B|C|D"}
+  x: {t: "Copied pages", s: "only for changes", c: mem, k: strip, cells: ".|.|.|."}
+  f: {t: "New snapshot", c: disk, k: strip, cells: ".|.|.|."}
+steps:
+- {t: "fork: a second process appears. Only the page table was copied. The memory is shared. [[Q|the parent and child process will share the common memory pages]]", on: "p c m", show: "c", fl: "p>c", set: {c: {s: "sees the same memory"}}}
+- {t: "The child writes page after page into the new file. [[Q|The child process dumps the DB on disk and finally exits.]]", on: "c m f", fl: "m>c c>f", set: {f: {cells: "A*|.|.|."}}}
+- {t: "A client changes something on page C. Linux copies the page first. Redis goes on with the copy. [[Q|A page will be duplicated only when it changes in the child or in the parent.]]", on: "p x m", fl: "m>x p>x", set: {x: {cells: ".|.|C new*|."}}}
+- {t: "The child still sees the old page C and writes that. The snapshot shows exactly one moment. [[F|performed by one of the processes do not affect the other]]", on: "c m f", fl: "m>c c>f", set: {f: {cells: "A*|B*|C*|D*"}}}
+- {t: "The child ends, and the old page C is free. At the peak one page existed twice. [[A|The additional memory used is proportional to the number of memory pages modified by writes during the saving process]]", on: "p m f", set: {c: {s: "ended", c: ghost}, m: {cells: "A|B|C new|D"}, x: {cells: ".|.|.|."}, f: {cells: "A+|B+|C+|D+"}}}

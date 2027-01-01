@@ -1,0 +1,325 @@
+@ fs-path | From memory to disk | File system
+sum: **Redis answers from memory. It only touches files in order to find everything again after a restart. And it writes files in just two ways: appending at the end, or replacing a whole file.** It never changes anything in the middle of a file. Most file systems like that. [[P|Redis guarantees that it only appends to files in this directory, or completely replaces them if necessary]] [[P|the RDB is never modified once produced]]
+src: P=d:persistence Q=d:get-started/faq A=s:aof.c R=s:rdb.c I=s:rio.c U=s:util.c G=f:redis W=n:write.2 Y=n:fsync.2 N=n:rename.2 X=s:config.h
+rel: aof, rdb, page-cache, fsync, file-systems, loading, life-of-a-write
+par: dir, appenddirname, dbfilename
+# plain
+A change goes through several rooms until it is safe. In each one it can get stuck. [[W|A successful return from write() does not make any guarantee that data has been committed to disk.]]
+1. **The memory of Redis:** here it counts at once, for all clients. [[P|every time Redis receives a command that changes the dataset (e.g. SET) it will append it to the AOF]]
+2. **The buffer `aof_buf`:** the command as a line, still in Redis. If the process crashes, it is gone. [[A|we accumulate all the AOF writes in a memory buffer]]
+3. **The {page-cache} of Linux:** a crash of Redis does no harm any more, a power failure does. [[G|this can't happen when Redis itself crashes or aborts but the operating system still works correctly]]
+4. **The file system:** it notes that the file has become longer and where its blocks are. See {fs-ext4}, {fs-xfs}, {fs-zfs} and {fs-btrfs}. [[Y|fsync() also flushes the metadata information associated with the file]]
+5. **The disk,** with a small memory of its own. Only when that has been written, too, is the change safe. [[Y|writing through or flushing a disk cache if present]]
+# ops
+- **What is in the directory `dir`?** `dump.rdb`, the folder `appendonlydir` with the files of the log, `temp-….rdb` while a snapshot is being made, and `nodes.conf` in a cluster. [[G|The DB will be written inside this directory, with the filename specified above using the 'dbfilename' configuration directive.]] [[G|The Append Only File will also be created inside this directory.]] [[G|cluster-config-file nodes-6379.conf]]
+- **How much room is needed?** While a snapshot is being made, the old and the new one exist at the same time. While the log is being rewritten, the old and the new log do. So plan for everything twice. [[P|The child starts to write the dataset to a temporary RDB file.]] [[P|a completely new one is produced with the minimal set of operations needed to create the current data set]]
+- **Files named `temp-….rdb`** are snapshots that are not finished. The number in the name is the process that writes the file. If this process no longer exists, the file is a leftover. [[R|snprintf(tmpfile,256,"temp-%d.rdb", (int) getpid());]]
+- **If you need no files at all,** for a pure cache: `save ""` and `appendonly no`. Then Redis starts empty. [[P|You can disable persistence completely.]]
+# dev
+- **The log:** opened once with `O_APPEND`, then `write` again and again, and `fdatasync` according to the setting. See {aof-fsync}. [[A|server.aof_fd = open(aof_filepath, O_WRONLY|O_APPEND|O_CREAT, 0644);]] [[X|#define redis_fsync(fd) fdatasync(fd)]]
+- **Whole files** (snapshot, manifest, `BASE`): write under a temporary name, `fsync`, `rename`, `fsync` for the directory. The code names this pattern itself. [[U|Usually a portable and safe pattern to overwrite existing files would be like]] [[U|rename the temp file to the appropriate name]] [[U|fsync() the containing directory]]
+- **The temporary file must be in the same file system.** `rename` does not work across two of them. So never put `dump.rdb` alone on another disk with a link. [[U|create a new temp file (on the same file system!)]] [[N|oldpath and newpath are not on the same mounted filesystem]]
+- **Redis reads files only at the start,** and when a replica needs the snapshot. All answers come from its own memory. [[P|When you restart Redis it will re-play the AOF to rebuild the state.]] [[Q|data served from memory, disk used for storage]]
+# scene
+rows: ["r", "b", "pc", "fs", "d"]
+nodes:
+  r: {t: "1 Memory of Redis", c: mem, k: strip, cells: "stock = 9*"}
+  b: {t: "2 aof_buf", k: strip, cells: "."}
+  pc: {t: "3 Page cache of Linux", k: strip, cells: "."}
+  fs: {t: "4 File system", s: "how long is the file, where is it?", k: strip, cells: "."}
+  d: {t: "5 Disk", c: disk, k: strip, cells: "."}
+steps:
+- {t: "The value is changed in memory and can be read by everybody. [[P|every time Redis receives a command that changes the dataset]]", on: "r"}
+- {t: "As a line it stands in the buffer. If Redis crashes now, it is lost. [[A|we accumulate all the AOF writes in a memory buffer]]", on: "r b", fl: "r>b", set: {b: {cells: "SET stock 9*"}}}
+- {t: "write hands it to Linux. Redis may crash now, but the power must not fail. [[W|does not make any guarantee that data has been committed to disk]]", on: "b pc", fl: "b>pc", set: {b: {cells: "."}, pc: {cells: "SET stock 9*"}}}
+- {t: "fdatasync: the line goes to the disk, and the file system notes the new length of the file. [[Y|unless that metadata is needed in order to allow a subsequent data retrieval to be correctly handled]]", on: "pc fs d", fl: "pc>d fs>d", set: {fs: {cells: "length +30*"}, d: {cells: "SET stock 9^"}}}
+- {t: "The disk empties its own cache and reports that it is done. Only now is the change safe. [[Y|blocks until the device reports that the transfer has completed]]", on: "d", set: {r: {cells: "stock = 9"}, pc: {cells: "SET stock 9+"}, fs: {cells: "length +30+"}, d: {cells: "SET stock 9+"}}}
+
+@ page-cache | The page cache of Linux | File system
+sum: **Everything Redis writes first goes into the memory of Linux, the page cache. For answering clients Redis does not use it.** But it can get in the way: if too much unwritten data piles up there, or if a large file pushes everything else out. So Redis clears up behind itself. [[I|so that the kernel's buffer cache never has too many dirty pages at once]] [[I|This feature can reduce the cache footprint backed by the file.]]
+src: I=s:rio.c Y=n:fsync.2 G=f:redis L=d:optimization/latency A=s:aof.c R=s:rdb.c V=k:admin-guide/sysctl/vm F=n:posix_fadvise.2 S=n:sync_file_range.2 U=s:util.c Z=o:module/os/linux/zfs/zpl_file.c D=s:server.h C=s:config.h
+rel: fsync, aof-fsync, rdb, allocator, fs-path, latency, fork-cow
+par: rdb-save-incremental-fsync, aof-rewrite-incremental-fsync, no-appendfsync-on-rewrite
+# plain
+Linux does not put data on the disk at once. It collects it in free memory, like dishes next to the sink. That is quick for the one who puts it there. But if the pile gets too high, somebody has to wash up before anything else can be put down. Then `write`, which is otherwise very fast, suddenly stands still. [[V|Contains the amount of dirty memory at which a process generating disk writes will itself start writeback.]] [[L|when the output buffers are full and the kernel requires to flush on disk in order to accept new writes]]
+For Redis this is dangerous, because the main thread does the `write`. While it stands still, nobody gets an answer. [[L|Both the write(2) and fdatasync(2) calls can be source of latency.]]
+# ops
+- **Redis gives this memory back on purpose.** After it has written or read large files, it asks Linux to free their pages. [[F|attempts to free cached pages associated with the specified region]] [[A|Reclaim page cache memory used by the AOF file in background.]]
+- **A snapshot writes very much at once.** Leave `rdb-save-incremental-fsync` and `aof-rewrite-incremental-fsync` on `yes`. Then it goes to the disk in portions. [[G|This is useful in order to commit the file to the disk more incrementally and avoid big latency spikes.]]
+- **How high may the pile get?** That is decided by Linux, with `vm.dirty_background_bytes` (from here on it writes in the background) and `vm.dirty_bytes` (from here on the writer has to help). The documentation of Redis recommends no values. [[V|Contains the amount of dirty memory at which the background kernel flusher threads will start writeback.]] [[V|Contains the amount of dirty memory at which a process generating disk writes will itself start writeback.]]
+- **Other programs on the same disk** slow Redis down in the same way. Take a disk of its own for the log if delays matter. [[L|especially in the case of some other process doing I/O]]
+# dev
+- **Three calls, three promises:** [[S|None of these operations writes out the file's metadata]]
+  - `sync_file_range` starts the writing of a part of a file. It does not write the notes of the file system. So it is no safety, only a way to spread the work. [[S|None of these operations writes out the file's metadata]] [[I|Start writeout asynchronously.]]
+  - `fdatasync` waits until data and the necessary notes are on the disk. This one counts. See {fsync}. [[Y|does not flush modified metadata unless that metadata is needed in order to allow a subsequent data retrieval to be correctly handled]] [[A|redis_fsync is defined as fdatasync() for Linux in order to avoid flushing metadata.]]
+  - `posix_fadvise` with `DONTNEED` says: I do not need these pages any more. Linux leaves out pages that have not been written yet. So this comes after the writing. [[I|In the Linux implementation POSIX_FADV_DONTNEED skips the dirty pages]]
+- **When does Redis clear up?** After writing a snapshot, after loading the files at the start, and when it closes an old file of the log. [[R|reclaimFilePageCache(fileno(fp), 0, 0)]] [[R|Reclaim the cache backed by rdb]] [[A|Reclaim page cache memory used by the AOF file in background.]]
+- **When loading,** Redis tells Linux that it will read from beginning to end. Then Linux reads further ahead. [[A|The file is read sequentially: let the kernel use a larger read-ahead window.]]
+- **ZFS has its own cache,** the ARC. What is said here about the page cache does not hold there. See {fs-zfs}. [[Z|by design zfs bypasses the Linux page cache and leaves all caching up to the ARC]]
+# scene
+rows: ["c r", "pc", "g", "d"]
+nodes:
+  c: {t: "Child process", s: "writes a snapshot", k: actor}
+  r: {t: "Redis", s: "writes its log", k: actor}
+  pc: {t: "Page cache", k: strip, cells: ".|.|.|.|.|."}
+  g: {t: "Not yet on disk", k: gauge, v: 0, max: 100, m: [[80, "writers must help"]], tone: disk}
+  d: {t: "Disk", c: disk, k: strip, cells: ".|.|.|.|.|."}
+steps:
+- {t: "Without precautions: the child writes gigabytes, and they pile up. [[I|so that the kernel's buffer cache never has too many dirty pages at once]]", on: "c pc g", fl: "c>pc", set: {pc: {cells: "s1*|s2*|s3*|s4*|s5*|."}, g: {v: 82, tone: dirty}}}
+- {t: "The limit is reached. Now Redis wants to write one line of its log and has to wait. Nobody gets an answer. [[L|the kernel requires to flush on disk in order to accept new writes]]", on: "r pc", fl: "r>pc", set: {r: {s: "stands still"}}}
+- {t: "With precautions: after every 4 MB the writing is started. The pile stays small. [[D|Sync file every 4MB.]]", on: "c pc d g", fl: "c>pc pc>d", set: {r: {s: "writes its log"}, pc: {cells: "s1+|s2+|s3*|.|.|."}, d: {cells: "s1+|s2+|.|.|.|."}, g: {v: 8, tone: disk}}}
+- {t: "What has been written is thrown out of the cache. So the snapshot does not push out other files. [[I|This feature can reduce the cache footprint backed by the file.]]", on: "pc", set: {pc: {cells: ".|.|s3*|log*|.|."}}}
+
+@ fsync | What fsync promises, and what happens when it fails | File system
+sum: **`fsync` waits until the data is really on the disk, even through the cache of the disk. Only after that does a power failure do no harm.** If it reports an error, Redis either ends or takes no more writes, depending on the setting. [[Y|so that all changed information can be retrieved even if the system crashes or is rebooted]] [[Y|This includes writing through or flushing a disk cache if present.]] [[A|we should exit if failed to fsync AOF]] [[S|Don't accept writes: AOF errors.]]
+src: Y=n:fsync.2 A=s:aof.c R=s:rdb.c S=s:server.c U=s:util.c G=f:redis E=k:admin-guide/ext4 B=s:bio.c P=d:persistence L=d:optimization/latency
+rel: aof-fsync, page-cache, file-systems, background-threads, remote-storage, fs-path
+par: appendfsync, stop-writes-on-bgsave-error
+# plain
+A registered letter: you wait at the counter until you hold the receipt. That takes longer than throwing the letter into the box. But then you know. [[Y|blocks until the device reports that the transfer has completed]]
+For a new file one receipt is not enough. The content is safe, but the name of the file stands in the directory, and that is another entry. If it is missing after a power failure, nobody finds the file. So the directory needs a receipt of its own. [[Y|does not necessarily ensure that the entry in the directory]] [[Y|explicit fsync() on a file descriptor for the directory is also needed]]
+# ops
+- **If `fsync` of the log fails:** [[S|AOF fsync error.]]
+  - with `always` Redis ends at once [[A|Can't persist AOF for fsync error when the]]
+  - with `everysec` it refuses writes until a later call succeeds. [[S|Don't accept writes: AOF errors.]] [[B|atomicSet(server.aof_bio_fsync_status,C_OK);]]
+- **After such an error:** check the disk. Then have the log written anew with `BGREWRITEAOF`, because the memory still has everything. [[Y|EIO An error occurred during synchronization.]] [[P|Whenever you issue a BGREWRITEAOF, Redis will write the shortest sequence of commands needed to rebuild the current dataset in memory.]]
+- **If a snapshot fails,** the old one stays, and by default Redis refuses writes. [[R|Use RENAME to make sure the DB file is changed atomically only if the generate DB file is ok.]] [[G|stop-writes-on-bgsave-error yes]]
+- **Leave write barriers on.** They take care that the cache of the disk is emptied in the right order. On ext4 they are on by default. [[E|ext4 enables write barriers by default]] [[E|making volatile disk write caches safe to use]]
+- **How long does it take?** With `strace` you can watch every call. On a busy disk it can take seconds. [[L|it can take from a few milliseconds to a few seconds to complete]] [[L|sudo strace -p $(pidof redis-server) -T -e trace=fdatasync]]
+# dev
+- **Which calls, and where:** [[U|Given the filename, sync the corresponding directory.]]
+  - the log: `fdatasync`, in the main thread (`always`) or in the thread `bio_aof` (`everysec`) [[A|Starts a background task that performs fsync() against the specified file descriptor (the one of the AOF file) in another thread.]]
+  - snapshot: `fflush`, then `fsync`, in the child process [[R|Make sure data will not remain on the OS's output buffers]]
+  - after every `rename`: `fsync` for the directory [[U|Given the filename, sync the corresponding directory.]]
+- **Some errors are ignored on purpose.** If the log is on something that knows no `fsync`, such as a pipe, this is not an error. [[B|We just ignore these errno because aof fsync did not really fail.]]
+- **The disk may be full only now.** Some file systems, such as NFS, do not reserve the space at the `write`. Then only `fsync` reports it. [[Y|which does not allocate space at the time of a write]]
+# scene
+rows: ["r", "pc", "f n", "x"]
+nodes:
+  r: {t: "Child process", s: "makes a new snapshot", k: actor}
+  pc: {t: "Page cache", k: strip, cells: ".|."}
+  f: {t: "Content on disk", c: disk, k: strip, cells: "old+|."}
+  n: {t: "Directory on disk", c: disk, k: strip, s: "the name dump.rdb", cells: "name → old+"}
+  x: {t: "After a power failure", k: line, s: "the old snapshot"}
+steps:
+- {t: "The new file is written. So far it is only in memory. [[Y|modified buffer cache pages]]", on: "r pc", fl: "r>pc", set: {pc: {cells: "new*|."}}}
+- {t: "fsync for the file: its content is on the disk now. [[R|Make sure data will not remain on the OS's output buffers]]", on: "pc f", fl: "pc>f", set: {pc: {cells: "new+|."}, f: {cells: "old+|new+"}}}
+- {t: "rename: the name points to the new file. But this is only in memory as well. [[R|Use RENAME to make sure the DB file is changed atomically]]", on: "r pc", fl: "r>pc", set: {pc: {cells: "new+|name → new*"}, x: {s: "the old snapshot or the new one"}}}
+- {t: "fsync for the directory. Only now is the new snapshot certain to be found. [[Y|explicit fsync() on a file descriptor for the directory is also needed]]", on: "pc n x", fl: "pc>n", set: {pc: {cells: "new+|name → new+"}, n: {cells: "name → new+"}, x: {s: "the new snapshot"}}}
+
+@ file-systems | ext4, XFS, Btrfs and ZFS compared | File system
+sum: **Redis never overwrites anything in the middle of a snapshot or a log. So the greatest differences between the file systems hardly matter to it.** What remains: how long an `fsync` takes, whether damage is noticed, and whether snapshots of the whole directory are possible. The documentation of Redis recommends no file system. [[P|Redis guarantees that it only appends to files in this directory, or completely replaces them if necessary]]
+src: P=d:persistence J=k:filesystems/ext4/journal E=k:admin-guide/ext4 X=k:admin-guide/xfs D=k:filesystems/xfs/xfs-delayed-logging-design W=z:Basic~Concepts/Copy-on-write V=z:Basic~Concepts/Operations/Scrub~and~Resilver B=b:Defragmentation H=b:ch-checksumming K=k:filesystems/ext4/checksums R=k:filesystems/xfs/xfs-self-describing-metadata T=k:filesystems/tmpfs G=f:redis L=d:optimization/latency S=b:ch-subvolume-intro C=b:ch-mount-options Z=z:Performance~and~Tuning/Workload~Tuning A=s:aof.c Y=n:fsync.2 F=c:fs/ext4/fsync.c M=c:fs/xfs/xfs_file.c N=c:fs/btrfs/file.c
+rel: fs-ext4, fs-xfs, fs-zfs, fs-btrfs, fsync, remote-storage, backup, fs-path
+par: dir, appendfsync, rdbchecksum
+# plain
+There are two families. The first one, **ext4 and XFS**, writes changes where the old data was, and keeps a small diary of its own notes, so that these are never half finished. The second one, **ZFS and Btrfs**, always writes to a new place and switches over afterwards. It also checks the content of files. [[J|only writes filesystem metadata through the journal]] [[E|This mode provides a similar level of journaling as that of XFS and JFS in its default mode - metadata journaling.]] [[W|a block that is in use is never overwritten]] [[B|has to be handled by creating a new copy]] [[V|Every read verifies the block's checksum]] [[H|Data and metadata are checksummed by default]]
+For databases that change pages in the middle of large files, this difference is large. Such a page can be half written in the first family, and files get scattered in the second. Redis does not do that. It adds lines at the end, and a half-written last line is cut off at the next start. [[Z|an in place filesystem such as ext4 can have half of a 8KB record be old while the other half would be new]] [[G|a truncated AOF file is loaded and the Redis server starts emitting a log to inform the user of the event]]
+# ops
+- **Damage that nobody notices.** ext4 and XFS check only their own notes, not your data. For the snapshot Redis has a {rdb-format|checksum} of its own. For the lines of the log we found none in the code: loading checks only whether they have the right form. So a flipped letter in a value would not be noticed there. ZFS and Btrfs notice it when reading. [[K|metadata checksums were added to all major ext4 and jbd2 data structures]] [[R|adding CRC32c validation to the metadata block]] [[G|a CRC64 checksum is placed at the end of the file]] [[A|Bad file format reading the append only file]] [[V|Every read verifies the block's checksum]] [[H|Data and metadata are checksummed by default]]
+- **Snapshots of the directory** are possible with ZFS and Btrfs at once and with hardly any additional space. See {backup}. [[W|Snapshots are nearly free.]] [[S|A snapshot and the original it was taken from initially share all of the same data blocks]]
+- **Switch off access times** with `noatime`. Then reading a file no longer causes a write. [[C|specifying noatime significantly improves performance because no new access time information needs to be written]]
+- **Not on `tmpfs`.** This file system lies in memory. When it is unmounted, for example at a restart of the machine, everything is gone. Check where `dir` points, especially in containers. [[T|Tmpfs is a file system which keeps all of its files in virtual memory.]] [[T|everything stored therein is lost]]
+- **With `appendfsync always`** the file system and the disk decide how many writes per second are possible. Measure with your own disk. [[L|it is strongly recommended to use a fast disk and a file system implementation that can perform the fsync in short time]]
+```sh
+findmnt -T /var/lib/redis -o SOURCE,FSTYPE,OPTIONS
+redis-cli CONFIG GET dir
+```
+# dev
+- **What happens at `fdatasync` of a longer file?** The new length has to be noted, otherwise the new end could not be read. So with Redis almost every `fdatasync` also needs the diary of the file system. [[Y|does not flush modified metadata unless that metadata is needed in order to allow a subsequent data retrieval to be correctly handled]]
+  - ext4 writes its journal and waits for it: {fs-ext4}. [[F|What we do is just kick off a commit and wait on it]]
+  - XFS writes its log up to the right place: {fs-xfs}. [[M|we just have to push the journal to the required sequence number]]
+  - ZFS writes the lines into its intent log: {fs-zfs}. [[W|it records synchronous writes immediately so they can be replayed if the system dies before the txg commits]]
+  - Btrfs writes a note into its tree log: {fs-btrfs}. [[N|This logs the inode into the tree log instead of forcing full commits whenever possible]]
+- **Redis does not create its log in full size beforehand.** It opens the file and only ever adds to the end. With `everysec` this hardly matters: it is one call per second, in another thread. [[A|server.aof_fd = open(aof_filepath, O_WRONLY|O_APPEND|O_CREAT, 0644);]] [[L|It uses a different thread]]
+# scene
+rows: ["r", "a b", "x"]
+nodes:
+  r: {t: "Redis", s: "adds a line at the end", k: actor}
+  a: {t: "ext4, XFS: write in place", c: disk, k: strip, cells: "L1+|L2+|.|."}
+  b: {t: "ZFS, Btrfs: write to a new place", c: disk, k: strip, cells: "L1+|L2+|.|."}
+  x: {t: "After a power failure", k: line, s: ""}
+steps:
+- {t: "Redis adds line 3. Nothing that was there before is touched, in neither family. [[P|it only appends to files in this directory]]", on: "r a b", fl: "r>a r>b", set: {a: {cells: "L1+|L2+|L3*|."}, b: {cells: "L1+|L2+|L3*|."}}}
+- {t: "The power fails in the middle of writing. Lines 1 and 2 are intact. Of line 3 perhaps half is there. [[G|This may happen when the system where Redis is running crashes]]", on: "a b x", set: {a: {cells: "L1+|L2+|L…*|."}, b: {cells: "L1+|L2+|~|."}, x: {s: "the last line is incomplete or missing"}}}
+- {t: "At the start Redis cuts off an incomplete line. So both families end in the same state. [[G|load as much data as possible (the default now) and start if the AOF file is found to be truncated at the end]]", on: "r a b x", set: {r: {s: "starts"}, a: {cells: "L1+|L2+|.|."}, b: {cells: "L1+|L2+|.|."}, x: {s: "lines 1 and 2 are loaded"}}}
+
+@ fs-ext4 | How ext4 works | File system
+sum: **ext4 writes data in place and keeps a journal for its own notes. The log of Redis gets longer with every write, so almost every `fdatasync` has to write that journal, too.** When a snapshot is replaced, ext4 even helps. [[J|only writes filesystem metadata through the journal]] [[F|What we do is just kick off a commit and wait on it]] [[E|the data blocks of the new file are forced to disk before the rename() operation is committed]]
+src: J=k:filesystems/ext4/journal A=k:filesystems/ext4/allocators E=k:admin-guide/ext4 I=k:filesystems/ext4/inode_table K=k:filesystems/ext4/checksums F=c:fs/ext4/fsync.c H=c:fs/ext4/ext4.h N=c:fs/ext4/inode.c C=c:fs/jbd2/commit.c U=t:misc/tune2fs.8.in Y=n:fsync.2 G=f:redis L=s:aof.c R=s:rio.c D=s:rdb.c V=s:util.c S=n:sync_file_range.2
+rel: file-systems, fs-xfs, fsync, aof-fsync, rdb, loading
+par: appendfsync, aof-load-truncated, no-appendfsync-on-rewrite
+# plain
+**Where the data goes.** ext4 divides the disk into groups of 128 MB. It decides late where new data is to go, only when it really has to be written. By then it knows how much there is and can put it in one piece. That suits a snapshot, which is written from front to back. [[A|the disk volume is cut up into 128MB block groups]] [[A|the filesystem defers deciding the exact placement on the disk until all the dirty buffers are being written out to disk]]
+**What the journal is for.** When a file grows, ext4 has to change several notes: length, blocks, free space. If the power fails in between, they would contradict each other. So it writes them into the journal first. After a crash it repeats what is complete there and throws away the rest. [[J|employs a journal to protect the filesystem against metadata inconsistencies]] [[J|the transaction will be discarded during replay]]
+**What this means for the log of Redis.** A new line makes the file longer. `fdatasync` may leave out the time of the change, but not the length: without it, the end of the file could not be found. So ext4 has to finish its current package of notes and wait for the disk. [[Y|unless that metadata is needed in order to allow a subsequent data retrieval to be correctly handled]] [[F|What we do is just kick off a commit and wait on it]]
+# ops
+- **Keep `data=ordered`.** It is the default. The content goes to the disk before the notes that point to it. The configuration file of Redis warns explicitly: without it the end of the log is damaged more often after a crash. [[E|All data are forced directly out to the main file system prior to its metadata being committed to the journal]] [[G|especially when an ext4 filesystem is mounted without the data=ordered option]]
+- **Do not use `data=journal`** without a reason: every line of the log and every snapshot is then written twice. [[E|All new data is written to the journal first, and then to its final location]]
+- **Snapshots and the log disturb each other,** because the whole file system has one journal. An `fdatasync` of the log can have to wait for notes about other files. If delays matter, put the log on a disk or file system of its own. [[E|logically groups metadata information related to data changes with the data blocks into a single unit called a transaction]] [[C|Now start flushing things to disk, in the order they appear on the transaction lists]]
+- **Fast commits** make the journal shorter and can speed up `fdatasync`. You have to switch them on yourself. [[U|Enable fast commit journaling feature to improve fsync latency]] [[J|fast commits which help reduce commit latency significantly]]
+- **Checksums** protect only the notes of ext4, not your data. [[K|metadata checksums were added to all major ext4 and jbd2 data structures]]
+```sh
+findmnt -T /var/lib/redis -o SOURCE,FSTYPE,OPTIONS
+tune2fs -l /dev/sdX1 | grep -i features
+```
+# dev
+- **A sync, step by step.** ext4 writes the changed pages of this file and waits. Then it takes the number of the last transaction that this file needs, lets it be written up to there, and waits again. At the end, if necessary, it empties the cache of the disk. [[F|ret = file_write_and_wait_range(file, start, end)]] [[F|tid_t commit_tid = datasync ? ei->i_datasync_tid : ei->i_sync_tid]] [[F|return ext4_fc_commit(journal, commit_tid)]] [[F|err = blkdev_issue_flush(inode->i_sb->s_bdev)]]
+- **Two numbers:** one for `fsync` and one for `fdatasync`. The second is raised only if something changes that is needed for reading, such as the length. With a growing log that is the case each time. [[H|Transactions that contain inode's metadata needed to complete fsync and fdatasync, respectively]] [[N|if (READ_ONCE(ei->i_disksize) != ext4_isize(inode->i_sb, raw_inode))]] [[N|need_datasync = 1;]]
+- **Replaced by `rename`.** ext4 recognizes the pattern "write a new file, rename it over the old one" and writes the data out first. Redis does not rely on it: it calls `fsync` itself before the `rename`, and then for the directory. [[E|detect the replace-via-rename]] [[D|if (fsync(fileno(fp))) { err_op = "fsync"; goto werr; }]] [[V|fsync() the containing directory]]
+- **`sync_file_range` writes only data.** After every 4 MB the content of the snapshot goes to the disk, but not the notes about it. They follow with the `fsync` at the end. That is enough, because before the `rename` nobody needs the file. [[R|Start writeout asynchronously.]] [[S|None of these operations writes out the file's metadata]]
+# scene
+rows: ["r", "pc", "t", "f j"]
+nodes:
+  r: {t: "Redis", s: "appends to its log", k: actor}
+  pc: {t: "Page cache", k: strip, cells: ".|."}
+  t: {t: "Package of notes, in memory", k: strip, cells: ".|."}
+  f: {t: "incr.aof on disk", c: disk, k: strip, cells: "L1+|L2+|.|."}
+  j: {t: "Journal of ext4", c: disk, k: strip, cells: ".|."}
+steps:
+- {t: "write: line 3 is in the page cache. The file has become longer, and that is noted in memory. [[E|logically groups metadata information related to data changes with the data blocks into a single unit called a transaction]]", on: "r pc t", fl: "r>pc", set: {pc: {cells: "L3*|."}, t: {cells: "length of incr.aof*|."}}}
+- {t: "Meanwhile the child process makes the snapshot longer. That goes into the same package. [[C|Now start flushing things to disk, in the order they appear on the transaction lists]]", on: "t", set: {t: {cells: "length of incr.aof*|length of temp.rdb*"}}}
+- {t: "fdatasync: first line 3 goes to its place on the disk. [[F|ret = file_write_and_wait_range(file, start, end)]]", on: "pc f", fl: "pc>f", set: {pc: {cells: "L3+|."}, f: {cells: "L1+|L2+|L3+|."}}}
+- {t: "Then the whole package goes into the journal, also the note about the snapshot. Only then is the call finished. [[F|What we do is just kick off a commit and wait on it]]", on: "t j r", fl: "t>j", set: {t: {cells: ".|."}, j: {cells: "both lengths+|commit+"}, r: {s: "line 3 is safe"}}}
+
+@ fs-xfs | How XFS works | File system
+sum: **XFS divides the disk into regions that work independently of each other, and it collects its own notes before it writes them.** It reserves room behind growing files. That suits a log that only ever grows. [[O|the physical space is split into pieces known as allocation groups]] [[D|XFS is doing aggregation of transactions in memory]] [[F|XFS aggressively preallocates post-EOF space to generate contiguous allocations]]
+src: O=k:filesystems/xfs/xfs-online-fsck-design D=k:filesystems/xfs/xfs-delayed-logging-design X=k:admin-guide/xfs R=k:filesystems/xfs/xfs-self-describing-metadata F=c:fs/xfs/xfs_file.c I=c:fs/xfs/xfs_iomap.c Y=n:fsync.2 A=s:aof.c P=d:persistence E=k:admin-guide/ext4
+rel: file-systems, fs-ext4, fsync, aof-fsync, aof-rewrite, backup
+par: appendfsync
+# plain
+**Several regions.** Like a supermarket with several tills: work at one does not hold up the others. That helps most where very much happens at the same time. [[O|the physical space is split into pieces known as allocation groups]] [[O|Sharding enables better performance on highly parallel systems]]
+**Notes in batches.** XFS also has a diary for its own notes, here it is called the log. A change is first noted in memory. Many are collected and written together. Somebody waits for it only when a program asks for it, for example with `fdatasync`. [[D|all high level transactions are asynchronous by default]] [[D|only when a user operation requires a synchronisation point to occur (e.g. fsync)]]
+**Room behind the file.** When a file grows, XFS reserves more than is needed at the moment. The larger the file, the more. So the blocks of the log lie next to each other, although it grows by only a few lines at a time. [[I|dynamically increase the preallocation size as the size of the file grows]]
+# ops
+- **`du` shows more than `ls`?** That is the reserved room. When space gets tight, XFS gives it back. [[F|try to free up some lingering preallocated space before returning an error]] [[I|The closer the filesystem is to being full, the smaller the maximum preallocation]]
+- **`fstrim` instead of `discard`.** When the log is rewritten, large files are deleted regularly. With the mount option `discard` the disk is told about the space that became free. The kernel documentation advises against it. [[X|Enable/disable the issuing of commands to let the block device reclaim space freed by the filesystem.]] [[X|It is currently recommended that you use the fstrim application to discard unused blocks rather than the discard mount option because the performance impact of this option is quite severe]] [[A|Delete the history files use bio]]
+- **Your data is not checked.** The checksums of XFS cover only its own structures. [[R|adding CRC32c validation to the metadata block]]
+```sh
+findmnt -T /var/lib/redis -o SOURCE,FSTYPE,OPTIONS
+fstrim -v /var/lib/redis
+```
+# dev
+- **A sync, step by step.** XFS writes the changed pages and waits. Then it looks whether notes about this file are still waiting, and writes its log up to the last of them. With a log that has become longer there is always one. [[F|error = file_write_and_wait_range(file, start, end)]] [[F|we just have to push the journal to the required sequence number than holds the updates]] [[F|return xfs_log_force_seq(ip->i_mount, seq, XFS_LOG_SYNC]]
+- **When would it be free?** Only if blocks that already exist are overwritten. Redis never does that with its log. [[F|This can only happen for fdatasync/O_DSYNC if we were overwriting an already allocated file and thus do not have any metadata to commit]] [[P|it only appends to files in this directory]]
+- **Others can go on.** While one batch is being written, XFS already collects the next one. So a long `fdatasync` of the log does not stop the notes of other files. [[D|allows new transactions to be issued while we are formatting the checkpoint into the log]]
+- **Separate numbers for `fsync` and `fdatasync`.** So `fdatasync` does not wait because of a new time of change. [[F|We track datasync commits separately to full sync commits]]
+# scene
+rows: ["r", "a b", "c", "l"]
+nodes:
+  r: {t: "Redis", s: "appends to its log", k: actor}
+  a: {t: "Region 1: incr.aof", c: disk, k: strip, cells: "L1+|L2+|free|free|free"}
+  b: {t: "Region 2: temp.rdb", c: disk, k: strip, cells: "s1+|s2+|free|free|free"}
+  c: {t: "Notes, collected in memory", k: strip, cells: ".|.|."}
+  l: {t: "Log of XFS", c: disk, k: strip, cells: ".|.|."}
+steps:
+- {t: "Behind both files room is reserved. They can grow without being scattered. [[F|XFS aggressively preallocates post-EOF space to generate contiguous allocations]]", on: "a b"}
+- {t: "Line 3 goes into the reserved room. The new length is noted in memory. [[D|XFS is doing aggregation of transactions in memory]]", on: "r a c", fl: "r>a", set: {a: {cells: "L1+|L2+|L3*|free|free"}, c: {cells: "length of incr.aof*|.|."}}}
+- {t: "fdatasync: line 3 is written to the disk, then the notes up to this length. [[F|we just have to push the journal to the required sequence number than holds the updates]]", on: "a c l", fl: "c>l", set: {a: {cells: "L1+|L2+|L3+|free|free"}, l: {cells: "length of incr.aof+|.|."}, c: {cells: ".|.|."}}}
+- {t: "At the same time the next batch is already being collected, for the snapshot. [[D|allows new transactions to be issued while we are formatting the checkpoint into the log]]", on: "b c", set: {b: {cells: "s1+|s2+|s3*|free|free"}, c: {cells: "length of temp.rdb*|.|."}, r: {s: "line 3 is safe"}}}
+
+@ fs-zfs | How ZFS works | File system
+sum: **ZFS never overwrites a block that is in use, checks everything it reads, and has a cache and a log of its own.** For Redis the check is the greatest gain, because loading its log checks only the form of the lines. The price is memory for the cache. [[W|a block that is in use is never overwritten]] [[V|Every read verifies the block's checksum]] [[X|Bad file format reading the append only file]] [[K|ZFS has one read cache in RAM (the ARC)]]
+src: W=z:Basic~Concepts/Copy-on-write K=z:Basic~Concepts/Pool~Structure/Caching Z=z:Performance~and~Tuning/Workload~Tuning V=z:Basic~Concepts/Operations/Scrub~and~Resilver S=z:Basic~Concepts/Datasets/Snapshots~and~Clones M=o:man/man4/zfs.4 P=o:man/man7/zfsprops.7 I=o:module/zfs/zil.c R=d:persistence X=s:aof.c G=f:redis Q=z:Basic~Concepts/Datasets/Quotas~and~Reservations L=d:admin
+rel: file-systems, fs-btrfs, page-cache, fsync, backup, first-settings, fork-cow
+par: appendfsync, maxmemory, rdbcompression
+# plain
+**Always to a new place.** ZFS collects changes for about five seconds and writes them to free places as one group. Then it switches over. After a power failure you find the state before or after the group, never something in between. [[W|A group closes when zfs_txg_timeout elapses — 5 seconds by default — or when enough dirty data has accumulated.]] [[W|commits atomically or not at all]]
+**And what about `fdatasync`?** The log of Redis cannot wait five seconds. So ZFS writes these lines at once into a log of its own, the **ZIL**. It is read only after a crash. A little later the lines go to their real place together with the group. [[W|it records synchronous writes immediately so they can be replayed if the system dies before the txg commits]] [[I|will be replayed when that dataset is first instantiated]]
+**The cache needs memory, and Redis needs memory.** ZFS keeps what it has read and written in the ARC. By default that may become very large. Redis hardly gains from it, because it reads its files only at the start. [[K|ZFS has one read cache in RAM (the ARC)]] [[M|The larger of all_system_memory - 1 GiB and 5/8 × all_system_memory will be used as the limit]] [[R|When you restart Redis it will re-play the AOF to rebuild the state.]]
+# ops
+- **Limit the ARC** with `zfs_arc_max`. Otherwise `maxmemory`, the reserve for the {fork-cow|fork} and the ARC together may be too much. [[M|Max size of ARC in bytes]] [[L|Redis can use up to 2 times the memory normally used]]
+- **Never `sync=disabled`** if the log matters to you. ZFS would then confirm every `fdatasync` without doing anything. [[P|it is very dangerous as ZFS would be ignoring the synchronous transaction demands of applications such as databases or NFS]]
+- **`appendfsync always` is slow?** A separate, quick log device (SLOG) helps. It has to survive a power failure. [[K|It should be a low-latency device with power-loss protection]] [[K|by default it is allocated from blocks in the main pool]]
+- **`recordsize`:** the default of 128K fits, because Redis writes its files from front to back. Small records, as for databases with pages, bring nothing here. [[Z|ZFS datasets use an internal recordsize of 128KB by default]] [[Z|Software that writes in fixed record sizes (e.g. databases) will benefit from the use of a matching recordsize]]
+- **Compression** is on by default in new versions. Snapshots of Redis are usually compressed already. What cannot be made smaller, ZFS stores as it is. [[Z|Since OpenZFS 2.2.0 compression defaults to on]] [[Z|incompressible data will be stored without compression]] [[G|rdbcompression yes]]
+- **Snapshots of ZFS keep old files.** Every rewrite of the log creates completely new files. The old ones stay as long as a snapshot needs them. So with hourly snapshots the space can run out. [[S|blocks only the snapshot references can no longer be freed]] [[Q|an automatic snapshot schedule can make writes fail even though the user deleted files]]
+- **Keep more than 10 % free.** [[Z|Keep pool free space above 10%]]
+```sh
+zfs create -o atime=off tank/redis
+zfs get recordsize,compression,sync,logbias tank/redis
+```
+# dev
+- **Three groups at once:** one accepts new changes, one is being closed, one is being written. So a normal `write` of Redis returns as soon as the data is in memory. [[W|one open and accepting new writes, one quiescing (closed to new writes, waiting for stragglers), and one syncing to disk]] [[W|an asynchronous write returns as soon as it is in memory]]
+- **If the disks cannot keep up,** for example during a snapshot, ZFS slows down all writers and finally stops them. That hits the log of Redis as well. [[M|Start to delay each transaction once there is this amount of dirty data]] [[M|Once this limit is exceeded, new writes are halted until space frees up]]
+- **The last record of the log** is written anew several times while it fills up. That is the normal case when appending, and it is over as soon as the record is full. [[W|Changing part of a record means reading the whole record, modifying it, and writing a new one]]
+- **Repair:** with a second copy ZFS corrects damage by itself. Without one it names the file. [[V|fetches a good copy, returns it to the application, and rewrites the bad one]] [[V|Without redundancy, ZFS can still detect the corruption and report exactly which file is affected, but it cannot repair it.]]
+# scene
+rows: ["r", "t z", "p"]
+nodes:
+  r: {t: "Redis", s: "appends to its log", k: actor}
+  t: {t: "Open group, in memory", k: strip, cells: ".|.|."}
+  z: {t: "ZIL: ZFS's own log", c: disk, k: strip, cells: ".|.|."}
+  p: {t: "Pool: the files", c: disk, k: strip, cells: "L1 L2+|.|.|."}
+steps:
+- {t: "write: line 3 is in the open group in memory. [[W|an asynchronous write returns as soon as it is in memory]]", on: "r t", fl: "r>t", set: {t: {cells: "L3*|.|."}}}
+- {t: "fdatasync: ZFS does not wait for the group. It writes line 3 into the ZIL at once. [[W|it records synchronous writes immediately so they can be replayed if the system dies before the txg commits]]", on: "t z r", fl: "t>z", set: {z: {cells: "L3+|.|."}, r: {s: "line 3 is safe"}}}
+- {t: "More lines come in. After about five seconds the group is closed. [[W|A group closes when zfs_txg_timeout elapses]]", on: "r t", fl: "r>t", set: {t: {cells: "L3*|L4*|L5*"}}}
+- {t: "The record is written to a new place, with all the lines. The old block stays valid until the switch. [[W|a block that is in use is never overwritten]]", on: "t p", fl: "t>p", set: {p: {cells: "L1 L2+|L1 to L5*|.|."}}}
+- {t: "Now the new one is valid. What is in the ZIL is no longer needed. [[I|they are committed to the pool by the DMU transaction group (txg), at which point they can be discarded]]", on: "p z", set: {t: {cells: ".|.|."}, z: {cells: ".|.|."}, p: {cells: ".|L1 to L5+|.|."}}}
+
+@ fs-btrfs | How Btrfs works | File system
+sum: **Btrfs also writes changes to a new place and checks all data. Its known weakness, files that are changed in the middle, does not concern Redis.** So the usual advice for databases, to switch off copy on write, is not needed here. [[H|Data and metadata are checksummed by default]] [[B|The fragmentation is caused by rewrites of the same file data in-place]] [[P|it only appends to files in this directory]]
+src: B=b:Defragmentation H=b:ch-checksumming M=b:ch-mount-options A=b:Auto-repair V=b:ch-subvolume-intro K=b:mkfs.btrfs W=b:ch-hardware-considerations U=b:trouble-index R=c:fs/btrfs/file.c Z=b:ch-compression P=d:persistence G=f:redis S=s:aof.c
+rel: file-systems, fs-zfs, fsync, backup, aof-rewrite, loading
+par: appendfsync, rdbcompression
+# plain
+**Copy on write.** If a program changes something in the middle of a file, Btrfs puts the new part elsewhere. After many changes the file lies scattered over the disk. That is bad for databases with pages. Redis only appends, or it writes completely new files. So there is nothing to scatter in this way. [[B|has to be handled by creating a new copy that may lie on a distant location on the physical device]] [[P|Redis guarantees that it only appends to files in this directory, or completely replaces them if necessary]]
+**What you get.** Each block has a checksum. If a bit in the log has flipped, Btrfs reports an error instead of giving Redis wrong data. Loading the log checks only the form of its lines. [[S|Bad file format reading the append only file]] [[H|The checksum is calculated before writing and verified after reading the blocks from devices]] [[W|Read failures are caught on the levels below the filesystem and are returned to the user as EIO]]
+# ops
+- **Leave copy on write on.** With `nodatacow` you would lose the checksums and the compression and gain hardly anything. [[M|Nodatacow implies nodatasum, and disables compression]] [[M|Updates in-place improve performance for workloads that do frequent overwrites]]
+- **"No space left" although there is room?** Btrfs reserves space for data and for its own notes separately. Look at it with `btrfs filesystem usage`. For Redis a full disk means: no more writes. [[K|The separate allocation of block groups leads to a situation where the space is reserved for the other block group type, is not available for allocation and can lead to ENOSPC state]] [[S|set an error to stop accepting writes as long as the error condition is not cleared]]
+- **Snapshots** cost nothing at first. But after each rewrite of the log the old files remain in them. And a snapshot on the same disk is no backup. [[V|A snapshot and the original it was taken from initially share all of the same data blocks]] [[V|A snapshot is not a backup]]
+- **Run a scrub regularly.** Damage in files that nobody reads is not noticed otherwise, and Redis reads its files only at the start. [[A|If there are multiple copies of data and one of them is damaged but not read by the user application, then this is not detected]] [[A|the scrub operation must be initiated manually]]
+- **Not RAID 5 or 6** of Btrfs. [[K|RAID5/6 has known problems and should not be used in production]]
+```sh
+btrfs filesystem usage /var/lib/redis
+btrfs scrub start /var/lib/redis
+```
+# dev
+- **A sync, step by step.** Btrfs writes the new data to a free place, then a short note about this file into the tree log, and that goes to the disk. In most cases it does not have to finish everything else. [[R|This logs the inode into the tree log instead of forcing full commits whenever possible]] [[R|ret = filemap_fdatawait_range(inode->vfs_inode.i_mapping, start, end)]]
+- **The tree log** holds only what has been added since the last full commit. That one comes every 30 seconds in the default setting. [[M|The tree-log contains pending updates to the filesystem until the full commit]] [[M|default: 30]]
+- **Redis reads damaged data as an error.** When loading, the file then ends with a read error, and Redis does not start. That is better than wrong values. [[U|Checksum errors also lead to EIO, there isn't an established error for checksum validation errors]] [[S|Unrecoverable error reading the append only file]]
+- **Compression** is off by default. If you turn it on, it helps with the log. With snapshots that Redis has already compressed, Btrfs notices at the beginning of the file that nothing is gained. [[M|(default: off, level support since: 5.1)]] [[Z|If the first portion of data being compressed is not smaller than the original, the compression of the whole file is disabled]]
+# scene
+rows: ["r", "d", "t", "c"]
+nodes:
+  r: {t: "Redis", s: "appends to its log", k: actor}
+  d: {t: "Data on disk", c: disk, k: strip, cells: "L1+|L2+|.|."}
+  t: {t: "Tree log", s: "short notes since the last commit", c: disk, k: strip, cells: ".|."}
+  c: {t: "Large tree: all files", s: "every 30 seconds", c: disk, k: strip, cells: "incr.aof: L1, L2+"}
+steps:
+- {t: "fdatasync: line 3 goes to a free place, with a checksum. [[H|The checksum is calculated before writing]]", on: "r d", fl: "r>d", set: {d: {cells: "L1+|L2+|L3+|."}}}
+- {t: "A short note about the file goes into the tree log. Now line 3 is safe. [[R|This logs the inode into the tree log]]", on: "t r", fl: "d>t", set: {t: {cells: "incr.aof: L3+|."}, r: {s: "line 3 is safe"}}}
+- {t: "The next one costs just as little. The large tree is not touched. [[R|instead of forcing full commits whenever possible]]", on: "d t", fl: "d>t", set: {d: {cells: "L1+|L2+|L3+|L4+"}, t: {cells: "incr.aof: L3+|incr.aof: L4+"}}}
+- {t: "After 30 seconds everything goes into the large tree, and the tree log is empty again. [[M|The tree-log contains pending updates to the filesystem until the full commit]]", on: "t c", fl: "t>c", set: {t: {cells: ".|."}, c: {cells: "incr.aof: L1 to L4+"}}}
+
+@ remote-storage | Network disks, containers, virtual machines | File system
+sum: **If the disk is at the other end of a network, every `fsync` takes longer, and sometimes very long.** The documentation of Redis advises against NFS for measurements and asks for care with network disks. [[B|Avoid putting RDB or AOF files on NAS or NFS shares]] [[D|The use of Redis persistence with EC2 EBS volumes needs to be handled with care because sometimes EBS volumes have high latency characteristics.]]
+src: B=d:optimization/benchmarks/index D=d:admin A=s:aof.c L=d:optimization/latency Y=n:fsync.2 N=n:rename.2 T=k:filesystems/tmpfs P=d:persistence G=f:redis W=d:commands/waitaof R=d:replication K=s:cluster_legacy.c
+rel: fsync, aof-fsync, file-systems, latency, wait, replication, fork-cow
+par: appendfsync, no-appendfsync-on-rewrite, dir, min-replicas-to-write
+# plain
+Posting a letter in your own house takes a minute. If the letter box is in the next town, every letter takes an hour, and sometimes the road is blocked. As long as you only collect and drive once (`everysec`), that is all right. If you drive for every single letter (`always`), you feel every delay. [[P|fsync every time new commands are appended to the AOF]] [[L|this can be a source of latency]]
+# ops
+- **Network disks (EBS and similar):** start with `everysec`, look at the delays, and read the log of the server for "Asynchronous AOF fsync is taking too long". The documentation proposes trying replication without files if copying to replicas makes trouble. [[A|Asynchronous AOF fsync is taking too long]] [[D|You may want to try the new diskless replication if you have issues when replicas are synchronizing with the master.]] [[L|if the fsync is taking too long Redis will eventually perform the write(2) call even if the fsync is still in progress, and this can be a source of latency]]
+- **NFS:** avoid it. If the disk is full, you may learn it only at `fsync`. If the server crashes at the wrong moment, `rename` can report an error although it worked. [[Y|which does not allocate space at the time of a write]] [[N|you can not assume that if the operation failed, the file was not renamed]]
+- **Never two servers on the same directory.** Only in a cluster does Redis lock a file, `nodes.conf`. For `dump.rdb` and the log we found no lock in the code. So do not rely on Redis stopping a second server with the same `dir`. [[K|Lock the cluster config using flock()]]
+- **Containers:** `dir` has to lie on a volume. If it is on `tmpfs`, it lies in memory, and everything is gone when that is unmounted. [[T|If you unmount a tmpfs instance, everything stored therein is lost.]] [[T|tmpfs lives completely in the page cache and optionally on swap]]
+- **Virtual machines:** a `fork` can take much longer there than on real hardware. Modern ones are far better than the old ones with Xen. Measure it with `INFO`, `latest_fork_usec`. [[L|Linux VM on EC2, old instance types (Xen) 6.1GB RSS forked in 1460 milliseconds (239.3 milliseconds per GB).]] [[L|Linux VM on EC2, new instance types (Xen) 1GB RSS forked in 10 milliseconds (10 milliseconds per GB).]]
+- **Or do it the other way round:** the master writes no files, and a replica with a good disk does. Then you must make sure that the master does not restart by itself: it would be empty, and the replicas would copy that. [[R|a restarting master will start with an empty dataset]] [[R|instances should be configured to avoid restarting automatically]]
+# dev
+- **Why does a slow disk stop Redis at all,** although another thread does the `fsync`? Because `write` to the same file waits for it. Redis holds the write back for 2 seconds at most. After that it writes anyway and stands still, see {aof-fsync}. [[L|since write would block on Linux if a fsync is in progress against the same file]]
+- **Safety through other servers instead of disks:** `WAIT 1 100` waits for a replica, `WAITAOF 0 1 1000` even for its disk. That makes a loss rarer, but it does not rule it out. See {wait}. [[W|WAITAOF does improve real-world data safety]] [[W|does not make Redis a strongly-consistent store]]
+# scene
+rows: ["c", "r", "n", "d"]
+nodes:
+  c: {t: "Client", k: actor}
+  r: {t: "Redis", s: "appendfsync always", k: actor}
+  n: {t: "Network", s: "0.5 ms there and back", k: line}
+  d: {t: "Disk elsewhere", c: disk, k: strip, cells: ".|.|.|."}
+steps:
+- {t: "With always the write waits for the disk at the other end, and the client waits with it. [[P|a single write and a single fsync (before sending the replies)]]", on: "c r n d", fl: "c>r r>n n>d", set: {d: {cells: "W1*|.|.|."}, c: {s: "waits"}}}
+- {t: "The disk confirms, and the client gets its OK. [[Y|blocks until the device reports that the transfer has completed]]", on: "d n r c", fl: "d>n n>r r>c", set: {d: {cells: "W1+|.|.|."}, c: {s: "OK"}}}
+- {t: "Now the network is overloaded for a moment. Every round of the event loop takes that long, for all clients. [[D|sometimes EBS volumes have high latency characteristics]]", on: "n r c", set: {n: {s: "400 ms there and back"}, d: {cells: "W1+|W2*|.|."}, c: {s: "waits, and all others, too"}}}
+- {t: "With everysec the client does not notice it, as long as it lasts less than about two seconds. [[L|Redis uses a buffer to delay the write(2) call up to two seconds]]", on: "r c", fl: "r>c", set: {r: {s: "appendfsync everysec"}, c: {s: "OK"}, d: {cells: "W1+|W2+|W3*|W4*"}}}

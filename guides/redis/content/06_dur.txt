@@ -1,0 +1,266 @@
+@ aof | The append-only file (AOF) | Durability and recovery
+sum: **The append-only file is a diary of all changes. Redis writes every command that changed something at its end.** After a restart it reads the diary and carries out everything once more. It is off by default. [[P|every time Redis receives a command that changes the dataset (e.g. SET) it will append it to the AOF]] [[P|When you restart Redis it will re-play the AOF to rebuild the state.]] [[G|appendonly no]]
+src: P=d:persistence A=s:aof.c G=f:redis S=s:server.c E=s:expire.c W=n:write.2 R=s:rdb.c
+rel: aof-fsync, aof-rewrite, loading, rdb, page-cache, life-of-a-write, replication, fsync
+par: appendonly, appendfsync, appenddirname, appendfilename, aof-timestamp-enabled
+# plain
+A shop writes every sale into a book. If the till breaks, you can calculate from the book what has to be in it. The book is only ever continued at the end. That is quick, because nobody has to leaf through it. [[P|The AOF log is an append-only log, so there are no seeks]]
+One thing is different from many other databases. There the change goes into the log first and only then into the data. Redis changes the memory first and then writes the log, but before it answers the client. So whoever gets an OK knows at least that the line has been handed to Linux. Whether it is already on the disk is another question, see {aof-fsync}. [[A|Since we are required to write the AOF before replying to the client]] [[W|A successful return from write() does not make any guarantee that data has been committed to disk.]]
+# ops
+- **Switch it on while running:** `CONFIG SET appendonly yes`, wait until the first rewrite is done, then put it into the file with `CONFIG REWRITE`. Never only change the file and restart. Redis would then start with an empty log and ignore your snapshot. [[P|you need to convert the data by enabling AOF via CONFIG command on the live server first]] [[P|not following this procedure (e.g. just changing the config and restarting the server) can result in data loss!]]
+- **AOF or snapshot?** With the AOF you lose about a second in a power failure, with {rdb|snapshots} alone minutes. Use both if the data is worth something to you. [[P|so you can only lose one second worth of writes]] [[P|you should be prepared to lose the latest minutes of data]] [[P|you should use both persistence methods is if you want a degree of data safety comparable to what PostgreSQL can provide you]]
+- **If the disk is full,** Redis no longer accepts writes as soon as it cannot write the log. Reading goes on. When there is room again, it recovers by itself. With `appendfsync always` it ends instead. [[A|AOF write error looks solved, Redis can write again.]] [[A|set an error to stop accepting writes as long as the error condition is not cleared]] [[A|Since we have a contract with the user that on acknowledged or observed writes are is synced on disk, we must exit.]]
+- **Deleted everything by mistake?** If `FLUSHALL` is the last command in the log and no rewrite has run since: stop Redis at once, delete that line, start again. [[P|you can still save your data set just by stopping the server, removing the latest command, and restarting Redis again]]
+# dev
+- **Several files in one directory** (since 7.0): `BASE` is a snapshot, `INCR` the commands since then, and the manifest lists them in the right order. [[P|the original single AOF file is split into base file (at most one) and incremental files (there may be more than one)]] [[P|All these files are put in a separate directory and are tracked by a manifest file.]]
+- **The format** is the same as in the network: number of parts, then each part with its length. You can read it with any text editor. [[P|Commands are logged using the same format as the Redis protocol itself.]]
+- **Only what has changed something** is written. And relative times become absolute ones: `EXPIRE k 60` becomes `PEXPIREAT k 1767225660000`. Otherwise the key would get another 60 seconds after every restart. [[E|Propagate as PEXPIREAT millisecond-timestamp]]
+- **The way of a command:** execute, append to a buffer in memory (`aof_buf`), and before the next round of the {event-loop} write everything collected with one single `write`. Only then are the answers sent. [[A|This will be flushed on disk just before of re-entering the event loop, so before the client will get a positive reply about the operation performed.]] [[A|We want to perform a single write.]]
+- **Half written?** If `write` could write only part of the buffer, Redis cuts the file back to the last complete command. [[A|If the ftruncate() succeeded we can set nwritten to -1 since there is no longer partial data into the AOF.]]
+- **The same stream goes to the replicas.** No translation is needed. See {replication}. [[A|All commands should be propagated the same way in AOF as in replication.]]
+# scene
+rows: ["c", "m b", "pc", "d"]
+nodes:
+  c: {t: "Client", s: "SET stock 9", k: actor}
+  m: {t: "Memory", s: "the data", c: mem, k: strip, cells: "stock = 10"}
+  b: {t: "aof_buf", s: "buffer in Redis", k: strip, cells: ".|."}
+  pc: {t: "Page cache", s: "memory of Linux", k: strip, cells: ".|."}
+  d: {t: "appendonly.aof.1.incr.aof", s: "on disk", c: disk, k: strip, cells: "SET stock 10+|."}
+steps:
+- {t: "The command arrives and changes the value in memory at once. [[P|every time Redis receives a command that changes the dataset]]", on: "c m", fl: "c>m", set: {m: {cells: "stock = 9*"}}}
+- {t: "Redis appends the command to a buffer. Nothing has been written yet. [[A|we accumulate all the AOF writes in a memory buffer]]", on: "m b", fl: "m>b", set: {b: {cells: "SET stock 9*|."}}}
+- {t: "Before the next round the whole buffer goes to Linux with one write. [[A|write it on disk using this function just before entering the event loop again]]", on: "b pc", fl: "b>pc", set: {b: {cells: ".|."}, pc: {cells: "SET stock 9*|."}}}
+- {t: "Now the client gets its OK. If Redis crashes, the line survives, because Linux has it. If the power fails now, it is lost. [[W|does not make any guarantee that data has been committed to disk]]", on: "c pc", fl: "b>c", set: {c: {s: "OK"}}}
+- {t: "Once per second another thread orders Linux to write everything to the disk. Now the line is safe. [[P|appendfsync everysec: fsync every second.]]", on: "pc d", fl: "pc>d", set: {pc: {cells: "SET stock 9+|."}, d: {cells: "SET stock 10+|SET stock 9+"}, m: {cells: "stock = 9"}}}
+
+@ aof-fsync | When is a write safe? | Durability and recovery
+sum: **The setting `appendfsync` decides when the log really reaches the disk: after every round, once per second, or whenever Linux likes.** The default is once per second. In a power failure you then lose about a second, in bad cases more. [[G|everysec: fsync only one time every second. Compromise.]] [[P|The suggested (and default) policy is to fsync every second.]] [[A|If the fsync is still in progress we can try to delay the write for a couple of seconds.]]
+src: P=d:persistence A=s:aof.c B=s:bio.c G=f:redis L=d:optimization/latency W=d:commands/waitaof F=n:fsync.2 S=s:server.c
+rel: aof, fsync, page-cache, file-systems, background-threads, latency, wait, life-of-a-write
+par: appendfsync, no-appendfsync-on-rewrite
+# plain
+You write a letter and put it into the tray "Outgoing mail". That is quick. But the letter is not on its way until somebody takes it to the post office. Three rules are possible: after every letter somebody goes at once. Or every hour. Or whenever somebody happens to pass by. If the house burns down, everything in the tray is lost. [[F|so that all changed information can be retrieved even if the system crashes or is rebooted]]
+The tray is the {page-cache} of Linux. "Going to the post office" is the call {fsync}. [[G|The fsync() call tells the Operating System to actually write data on disk instead of waiting for more data in the output buffer.]]
+# ops
+- **The three settings:** [[G|Redis supports three different modes]]
+  - `always`: no confirmed write gets lost. But every round of the event loop waits for the disk. [[P|fsync every time new commands are appended to the AOF]] [[P|a single write and a single fsync (before sending the replies)]]
+  - `everysec`: the main thread does not wait, another one does the work. [[P|fsync is performed using a background thread]]
+  - `no`: Linux decides. As a rule it writes after about 30 seconds. [[P|Normally Linux will flush data every 30 seconds with this configuration, but it's up to the kernel's exact tuning.]]
+- **`always` is not as slow as it sounds** if many clients write at the same time. All commands of a round share one `fsync`. With a single client each write waits for the disk. [[P|it supports group commit, so if there are multiple parallel writes Redis will try to perform a single fsync operation]]
+- **Just this one write safely?** Keep `everysec` and call `WAITAOF 1 0 1000` after important writes. Then only this client waits until the log is on the disk. Check the number in the answer. [[W|the command blocks until the data written to the Redis instance is confirmed to be persisted to the local AOF file]] [[W|the client should check that the returned values are equal or greater than the persistence level required]]
+- **During a snapshot the disk is busy.** With `no-appendfsync-on-rewrite yes` Redis does without `fsync` in that time. This avoids pauses, but up to 30 seconds can be lost. The default is `no`. [[G|it is possible to lose up to 30 seconds of log in the worst scenario (with the default Linux settings)]] [[G|no-appendfsync-on-rewrite no]]
+- **A warning sign** in the log of the server: "Asynchronous AOF fsync is taking too long (disk is busy?)". Then the disk is too slow. In `INFO persistence` the counter `aof_delayed_fsync` rises. [[A|Asynchronous AOF fsync is taking too long (disk is busy?).]] [[A|server.aof_delayed_fsync++]]
+# dev
+- **Redis calls `fdatasync`** on Linux. It leaves out details such as the time of the last change, but writes the new length of the file. [[A|redis_fsync is defined as fdatasync() for Linux in order to avoid flushing metadata.]] [[F|does not flush modified metadata unless that metadata is needed in order to allow a subsequent data retrieval to be correctly handled]]
+- **Why "one second" is not quite right.** Suppose an `fsync` takes long. Then Redis holds back the next `write`, because it would stand still on the same file. It waits up to 2 seconds, and in that time the lines are only in its own memory. So with a slow disk more than one second can be lost. And if Redis itself crashes then, these lines are lost, too, which is normally not the case. [[L|if the fsync is still in progress Redis uses a buffer to delay the write(2) call up to two seconds (since write would block on Linux if a fsync is in progress against the same file)]] [[A|Otherwise fall through, and go write since we can't wait over two seconds.]]
+- **With `always`** the main thread calls `fdatasync` itself. If that fails, Redis ends at once. The change is already in memory and cannot be undone, so it must not tell anybody "OK". [[A|we should exit if failed to fsync AOF]] [[A|the changes to the db can't be rolled back]]
+- **With `everysec`** an error is only noted. New writes are then refused until a later `fsync` succeeds. [[B|atomicSet(server.aof_bio_fsync_status,C_ERR);]] [[S|Don't accept writes: AOF errors.]] [[B|atomicSet(server.aof_bio_fsync_status,C_OK);]]
+- **Replicas know two positions:** how far they have received the stream, and how far they have written it to their disk. That is what `WAITAOF` is based on. [[W|the offset they have processed in the replication stream, and the offset they have fsynced to their AOF]]
+# scene
+rows: ["c", "b", "pc", "d", "v"]
+nodes:
+  c: {t: "Writes", s: "each letter is one", k: strip, cells: ".|.|.|.|.|."}
+  b: {t: "aof_buf", k: strip, cells: ".|.|.|.|.|."}
+  pc: {t: "Page cache", s: "gone when the power fails", k: strip, cells: ".|.|.|.|.|."}
+  d: {t: "Disk", c: disk, k: strip, cells: ".|.|.|.|.|."}
+  v: {t: "Would be lost now", k: gauge, v: 0, max: 3, m: [[1, "1 s"], [2, "2 s"]], tone: disk}
+steps:
+- {t: "everysec: each round hands the new lines to Linux. They are in the page cache. [[L|write(2) that is used in order to write data to the append only file]]", on: "c b pc v", fl: "c>b b>pc", set: {c: {cells: "A|B|.|.|.|."}, pc: {cells: "A*|B*|.|.|.|."}, v: {v: 1, tone: dirty}}}
+- {t: "After a second another thread calls fdatasync. A and B are safe. [[L|for this reason when possible Redis does the fdatasync(2) call in a different thread]]", on: "pc d v", fl: "pc>d", set: {pc: {cells: "A+|B+|.|.|.|."}, d: {cells: "A+|B+|.|.|.|."}, v: {v: 0, tone: disk}}}
+- {t: "C arrives. The next fdatasync starts, but the disk is busy. [[L|it can take from a few milliseconds to a few seconds to complete]]", on: "c pc v", fl: "c>b b>pc", set: {c: {cells: "A|B|C|.|.|."}, pc: {cells: "A+|B+|C*|.|.|."}, v: {v: 1, tone: dirty}}}
+- {t: "D and E stay in the buffer of Redis, because write would block now. Up to two seconds. [[L|Redis uses a buffer to delay the write(2) call up to two seconds]]", on: "c b v", fl: "c>b", set: {c: {cells: "A|B|C|D|E|."}, b: {cells: ".|.|.|D*|E*|."}, v: {v: 2, tone: dirty}}}
+- {t: "At last the disk is done. D and E go to Linux, and the next fdatasync follows. [[A|Starts a background task that performs fsync() against the specified file descriptor]]", on: "b pc d v", fl: "b>pc pc>d", set: {b: {cells: ".|.|.|.|.|."}, pc: {cells: "A+|B+|C+|D*|E*|."}, d: {cells: "A+|B+|C+|.|.|."}, v: {v: 1, tone: dirty}}}
+
+@ aof-rewrite | Rewriting the log | Durability and recovery
+sum: **The log would grow forever. So Redis writes a new, short beginning now and then: a snapshot of the present state. After that only the commands since then are needed.** A child process does this while Redis goes on working. [[P|The AOF gets bigger and bigger as write operations are performed.]] [[P|it is able to rebuild the AOF in the background without interrupting service to clients]] [[P|The child process executes the rewrite logic and generates a new base AOF.]]
+src: P=d:persistence A=s:aof.c G=f:redis N=n:rename.2
+rel: aof, fork-cow, rdb, loading, backup, background-threads, fsync
+par: auto-aof-rewrite-percentage, auto-aof-rewrite-min-size, aof-use-rdb-preamble, no-appendfsync-on-rewrite, aof-rewrite-incremental-fsync
+# plain
+In a bank book there are a hundred lines: +5, −3, +10 … At some point you start a new book with one line: "balance 412". The old one can go into the bin. From then on you continue in the new book. [[P|99 of those entries are not needed to rebuild the current state.]]
+The difficulty: while somebody calculates the balance, new entries keep coming. So these go into another book from the start. In the end both belong together: the balance and what came after it. [[A|the parent open a new INCR AOF file to continue writing]]
+# ops
+- **When?** When the log has doubled since the last rewrite and is larger than 64 MB. Or by hand with `BGREWRITEAOF`. [[G|auto-aof-rewrite-percentage 100]] [[G|auto-aof-rewrite-min-size 64mb]] [[P|Whenever you issue a BGREWRITEAOF, Redis will write the shortest sequence of commands needed to rebuild the current dataset in memory.]]
+- **Plan room on the disk:** during the rewrite the old files and the new ones exist at the same time. [[P|The child starts writing the new base AOF in a temporary file.]] [[A|Delete the history files use bio]]
+- **Plan memory and a short pause** for the `fork`, as with a snapshot. See {fork-cow}. [[P|Log rewriting uses the same copy-on-write trick already in use for snapshotting.]]
+- **If it fails,** nothing is lost: the old files plus the new `INCR` file are still complete. Redis tries again after 1, 2, 4 … minutes, at most every hour. [[P|the old base and increment files (if there are any) plus this newly opened increment file represent the complete updated dataset, so we are safe]] [[A|When AOFRW fails, we delay the execution of the next AOFRW by 1 minute.]] [[A|The next is 4, 8, 16, the maximum delay is 60 minutes (1 hour).]]
+- **Not at the same time as a snapshot.** One of the two waits. [[P|This prevents two Redis background processes from doing heavy disk I/O at the same time.]]
+# dev
+- **Step by step:** [[A|This is how rewriting of the append only file in background works]]
+  - The main thread opens a new `INCR` file. From now on all new commands go there. [[P|The parent opens a new increments AOF file to continue writing updates.]]
+  - `fork`. The child writes everything it sees in memory to a temporary file, in the format of the {rdb|snapshot}. [[A|the child rewrite the append only file in a temp file]] [[G|Using the RDB format is always faster and more efficient]]
+  - When it is done, the main thread gives the file its final name and enters it in a new manifest. The old files are marked there as `HISTORY`. [[A|get a new BASE file name and mark the previous (if we have) as the HISTORY type]]
+  - The new manifest replaces the old one with `rename`. That is the moment that counts: before it the old state is valid, after it the new one. [[P|Now Redis does an atomic exchange of the manifest files so that the result of this AOF rewrite takes effect.]] [[N|If newpath already exists, it will be atomically replaced, so that there is no point at which another process attempting to access newpath will find it missing.]]
+  - Another thread deletes the old files. [[A|Delete the history files use bio]]
+- **The manifest** is written as carefully as a snapshot: temporary file, `fsync`, `rename`, then `fsync` for the directory. [[A|Also sync the directory so the manifest rename is durable.]]
+- **Before version 7.0** it was different: the new commands were collected in memory and appended at the end. The documentation still lists this as a disadvantage of older versions. [[P|these are buffered in memory and written to the new AOF at the end]]
+# scene
+rows: ["p c", "o i1", "n i2", "m"]
+nodes:
+  p: {t: "Redis", s: "serves clients", k: actor}
+  c: {t: "Child process", s: "", k: actor, hide: true}
+  o: {t: "1.base.rdb", c: disk, k: strip, cells: "balance 400+"}
+  i1: {t: "1.incr.aof", c: disk, k: strip, cells: "+5+|−3+|+10+"}
+  n: {t: "2.base.rdb", c: ghost, k: strip, cells: "."}
+  i2: {t: "2.incr.aof", c: ghost, k: strip, cells: ".|.|."}
+  m: {t: "Manifest: what is valid", c: disk, k: strip, cells: "1.base|1.incr"}
+steps:
+- {t: "The log has grown. Redis opens a new INCR file and enters it in the manifest. [[P|the Redis parent process opens a new incremental AOF file to continue writing]]", on: "p i2 m", fl: "p>i2", set: {i2: {c: disk}, m: {cells: "1.base|1.incr|2.incr*"}}}
+- {t: "fork: the child sees the state of this moment, 412, and writes it into a new file. [[P|Redis forks, so now we have a child and a parent process.]]", on: "p c n", show: "c", fl: "p>c c>n", set: {n: {c: disk, s: "temporary file", cells: "balance 412*"}, m: {cells: "1.base|1.incr|2.incr"}}}
+- {t: "Meanwhile new commands go into 2.incr. If the child fails now, everything is still there. [[P|represent the complete updated dataset, so we are safe]]", on: "p i2", fl: "p>i2", set: {i2: {cells: "+7+|−2+|."}}}
+- {t: "The child is done. A new manifest takes the place of the old one in one step. [[P|Redis will perform an atomic replacement operation to make this temporary manifest file take effect.]]", on: "n m", fl: "n>m", set: {n: {s: "", cells: "balance 412+"}, m: {cells: "2.base*|2.incr*"}, c: {s: "ended", c: ghost}}}
+- {t: "The old files are no longer needed. A thread deletes them. [[P|Redis also cleans up the old base file and any unused increment files.]]", on: "o i1", set: {o: {c: ghost, cells: "~", s: "deleted"}, i1: {c: ghost, cells: "~|~|~", s: "deleted"}, m: {cells: "2.base|2.incr"}}}
+
+@ rdb | The snapshot (RDB) | Durability and recovery
+sum: **A snapshot is a photo of all data at one moment, in one single compact file. A child process writes it. Only when it is complete does it replace the old one.** What came after the photo is lost in a crash, unless there is also a log. [[P|RDB is a very compact single-file point-in-time representation of your Redis data.]] [[P|When the child is done writing the new RDB file, it replaces the old one.]] [[P|the latest data written to Redis will be lost]]
+src: P=d:persistence V=d:commands/save R=s:rdb.c G=f:redis I=s:rio.c C=s:config.h U=s:util.c S=s:server.c N=n:rename.2 D=s:server.h
+rel: fork-cow, rdb-format, aof, aof-rewrite, loading, backup, page-cache, fsync, full-sync
+par: save, dbfilename, dir, rdbcompression, rdbchecksum, stop-writes-on-bgsave-error, rdb-save-incremental-fsync
+# plain
+A class photo is taken. It shows exactly this moment, even if everybody runs off afterwards. Developing it takes a while. Only when the new photo is finished and dry is the old one on the wall replaced. So at every moment a whole photo hangs there, never half of one. [[R|Use RENAME to make sure the DB file is changed atomically only if the generate DB file is ok.]]
+# ops
+- **When?** By default after 1 hour with at least 1 change, after 5 minutes with 100, or after 1 minute with 10,000. Each crash can cost you that much. [[G|After 3600 seconds (an hour) if at least 1 change was performed]] [[G|After 300 seconds (5 minutes) if at least 100 changes were performed]] [[G|After 60 seconds if at least 10000 changes were performed]]
+- **Switch it off:** `save ""`. Good for a pure cache. [[G|Snapshotting can be completely disabled with a single empty string argument]]
+- **`BGSAVE` yes, `SAVE` no.** `SAVE` is done by the main thread, and everybody waits until the end. [[V|The SAVE commands performs a synchronous save of the dataset producing a point in time snapshot of all the data inside the Redis instance]] [[V|You almost never want to call SAVE in production environments where it will block all the other clients.]]
+- **If a snapshot fails,** Redis refuses all writes by default. That is meant to attract attention, because otherwise nobody would notice that nothing is being saved. The reason stands in the log of the server, for example that `fork` was refused. [[R|Can't save in background: fork]] [[G|This will make the user aware (in a hard way) that data is not persisting on disk properly, otherwise chances are that no one will notice and some disaster will happen.]]
+- **The file never changes.** You can copy it at any time while Redis is running. [[P|copying the RDB file is completely safe while the server is running]]
+- **Loading it is faster** than working through a log of the same data. [[P|RDB allows faster restarts with big datasets compared to AOF.]]
+# dev
+- **Step by step,** in the child process: [[P|We now have a child and a parent process.]]
+  - Write everything to `temp-<pid>.rdb`. [[P|The child starts to write the dataset to a temporary RDB file.]]
+  - `fflush` and `fsync`, so that nothing remains in any memory. [[R|Make sure data will not remain on the OS's output buffers]]
+  - `rename` to `dump.rdb`. Linux does this in one step. [[R|Use RENAME to make sure the DB file is changed atomically only if the generate DB file is ok.]]
+  - `fsync` for the directory. Otherwise after a power failure the old name could be there again. [[U|Given the filename, sync the corresponding directory.]]
+- **Spread the writing out.** If Linux collected gigabytes and wrote them all at once, the disk would be blocked, and with it the log. So Redis starts the writing after every 4 MB. [[I|so that the kernel's buffer cache never has too many dirty pages at once]] [[D|Sync file every 4MB.]]
+- **Documentation and code.** The configuration file says that an `fsync` is made every 4 MB. On Linux the code calls `sync_file_range` instead. That only starts the writing of this portion. Then Redis waits until the portion before it has been written. So at most about 8 MB are on their way. The real `fsync` comes at the end. [[G|the file will be fsync-ed every 4 MB of data generated]] [[I|Start writeout asynchronously.]] [[I|we should make sure last asynchronous writeout persists into disk]]
+- **Clear up behind itself.** After writing, Redis tells Linux that it does not need the pages of this file any more. Otherwise a 50 GB file would push everything else out of the page cache. [[I|This feature can reduce the cache footprint backed by the file.]]
+- **Keys are written database by database.** What has been written is given back to Linux by the child, so that less has to be copied. [[R|Iterate this DB writing every entry]] [[R|In fork child process, we can try to release memory back to the OS and possibly avoid or decrease COW.]]
+# scene
+rows: ["p c", "m", "pc", "t d"]
+nodes:
+  p: {t: "Redis", s: "serves clients", k: actor}
+  c: {t: "Child process", s: "", k: actor, hide: true}
+  m: {t: "Memory", c: mem, k: strip, cells: "a=1|b=2|c=3"}
+  pc: {t: "Page cache", k: strip, cells: ".|.|."}
+  t: {t: "temp-4711.rdb", c: ghost, k: strip, cells: ".|.|."}
+  d: {t: "dump.rdb", s: "the old photo", c: disk, k: strip, cells: "a=0+|b=2+|."}
+steps:
+- {t: "fork: the child sees the memory as it is at this moment. [[P|We now have a child and a parent process.]]", on: "p c m", show: "c", fl: "p>c"}
+- {t: "It writes the data to a temporary file. Redis goes on and changes a. The photo does not see that. [[P|This method allows Redis to benefit from copy-on-write semantics.]]", on: "c m pc t", fl: "c>pc", set: {m: {cells: "a=5*|b=2|c=3"}, pc: {cells: "a=1*|b=2*|."}, t: {c: disk}}}
+- {t: "After every 4 MB the writing to the disk is started, so that not too much piles up. [[I|so that the kernel's buffer cache never has too many dirty pages at once]]", on: "pc t", fl: "pc>t", set: {pc: {cells: "a=1+|b=2+|c=3*"}, t: {cells: "a=1+|b=2+|."}}}
+- {t: "At the end fsync. Now the new file is complete and safe. [[R|Make sure data will not remain on the OS's output buffers]]", on: "pc t", fl: "pc>t", set: {pc: {cells: ".|.|."}, t: {cells: "a=1+|b=2+|c=3+"}}}
+- {t: "rename: in one step the new photo hangs in the place of the old one. a=5 is not in it. [[R|Use RENAME to make sure the DB file is changed atomically]]", on: "t d", fl: "t>d", set: {t: {c: ghost, cells: ".|.|."}, d: {s: "the new photo", cells: "a=1+|b=2+|c=3+"}, c: {s: "ended", c: ghost}}}
+
+@ rdb-format | Inside a snapshot file | Durability and recovery
+sum: **The file is a sequence of entries: a head, then for each database its keys, and a checksum at the end.** Lengths are packed, texts compressed, and small values are copied as they lie in memory. That makes the file small and quick to load. [[R|Produces a dump of the database in RDB format]] [[H|Lengths up to 63 are stored using a single byte, most DB keys, and may values, will fit inside.]] [[R|if ((n = rdbSaveRawString(rdb,lp,lpBytes(lp))) == -1) return -1;]] [[G|a CRC64 checksum is placed at the end of the file]]
+src: H=s:rdb.h R=s:rdb.c G=f:redis M=d:optimization/memory-optimization K=s:redis-check-rdb.c
+rel: rdb, loading, listpack, hashes, full-sync, modules, fs-path
+par: rdbcompression, rdbchecksum, sanitize-dump-payload
+# plain
+Like a suitcase with a list of contents. On the outside it says which version of the packing rules was used. Inside, one thing follows the other, each with a label: what it is and how large. At the very end is a seal. If something was damaged on the way, the seal does not match. [[G|This makes the format more resistant to corruption]]
+# ops
+- **Look at the head:** `head -c 9 dump.rdb` shows `REDIS0017`. An older Redis refuses to load a file with a newer number. So going back to an older version is often not possible. [[H|#define RDB_VERSION 17]] [[H|When the format changes in a way that is no longer backward compatible this number gets incremented.]] [[R|Can't handle RDB format version %d]]
+- **Check a file** without loading it into a server: `redis-check-rdb dump.rdb`. [[K|Check the specified RDB file.]]
+- **Compression** (`rdbcompression yes`) costs the child some processor time and makes the file smaller. Values that are already compressed gain nothing. [[G|If you want to save some CPU in the saving child set it to 'no' but the dataset will likely be bigger if you have compressible values or keys.]]
+- **The checksum** costs about 10 % when saving and loading. Leave it on. [[G|there is a performance hit to pay (around 10%) when saving and loading RDB files]]
+- **The file works on other machines,** with 32 or 64 bits. [[M|RDB and AOF files are compatible between 32-bit and 64-bit instances]]
+# dev
+- **Order:** the word `REDIS` and the version, notes such as the version of Redis and the time, functions, templates of {hashes}, then for each database its number, its size, and the keys. At the end stand the byte 255 and the checksum with 8 bytes. [[R|Save a few default AUX fields with information about the RDB generated.]] [[R|Write the SELECT DB opcode]] [[R|Write the RESIZE DB opcode.]] [[R|It will be zero if checksum computation is disabled]]
+- **Why the size in front?** When loading, Redis creates the hash table in the right size at once. So it need not grow again and again. [[R|Hint about the size of the keys in the currently selected data base, in order to avoid useless rehashing.]]
+- **One key:** if it has one, its expiry in milliseconds, then the time of the last use, the type, the name and the value. [[R|Save a key-value pair, with expire time, type, key, value.]]
+- **Lengths** need 1, 2, 5 or 9 bytes. The first two bits say which. [[H|we check the most significant 2 bits of the first byte to interpreter the length]] [[H|A full 64 bit len in net byte order will follow]]
+- **Texts from 20 bytes on** are compressed with LZF, one by one. Numbers are stored as numbers. [[R|Try LZF compression - under 20 bytes it's unable to compress even aaaaaaaaaaaaaaaaaa so skip it]]
+- **A {listpack} is written as it is,** in one piece. So loading such a value is hardly more than copying. But a damaged file could then bring Redis down later. With `sanitize-dump-payload` every value is checked when it is loaded. By default this is off. [[R|if ((n = rdbSaveRawString(rdb,lp,lpBytes(lp))) == -1) return -1;]] [[G|This reduces the chances of a assertion or crash later on while processing commands.]] [[G|it is temporarily set to 'no' by default]]
+# scene
+rows: ["h", "a", "k1", "k2", "e"]
+nodes:
+  h: {t: "Head", c: disk, k: strip, cells: "REDIS|0017|redis-ver 8.12.2|ctime"}
+  a: {t: "Database 0", c: disk, k: strip, cells: "select 0|size: 2"}
+  k1: {t: "First key", c: disk, k: strip, cells: "expiry|type|name|value"}
+  k2: {t: "Second key", c: disk, k: strip, cells: "type|name|value, LZF"}
+  e: {t: "End", c: disk, k: strip, cells: "255|CRC64"}
+steps:
+- {t: "The head says which version of the format it is. [[H|When the format changes in a way that is no longer backward compatible this number gets incremented.]]", on: "h", set: {h: {cells: "REDIS^|0017^|redis-ver 8.12.2|ctime"}}}
+- {t: "Number and size of the database. The hash table can be created in the right size at once. [[R|in order to avoid useless rehashing]]", on: "a", set: {h: {cells: "REDIS|0017|redis-ver 8.12.2|ctime"}, a: {cells: "select 0^|size: 2^"}}}
+- {t: "Each key begins with its expiry, if it has one. [[R|Save a key-value pair, with expire time, type, key, value.]]", on: "k1", set: {a: {cells: "select 0|size: 2"}, k1: {cells: "expiry^|type^|name^|value^"}}}
+- {t: "Longer texts are compressed. [[R|Try LZF compression]]", on: "k2", set: {k1: {cells: "expiry|type|name|value"}, k2: {cells: "type^|name^|value, LZF^"}}}
+- {t: "At the end the sum over all bytes. If it does not match when loading, the file is damaged. [[G|a CRC64 checksum is placed at the end of the file]]", on: "e", set: {k2: {cells: "type|name|value, LZF"}, e: {cells: "255^|CRC64^"}}}
+
+@ loading | Starting and loading the data | Durability and recovery
+sum: **At the start Redis reads everything into memory before it serves anybody. If the log is switched on, it reads the log, otherwise the snapshot. Never both.** An incomplete end of the log is cut off, damage in the middle stops the start. [[G|If the AOF is enabled on startup Redis will load the AOF, that is the file with the better durability guarantees.]] [[P|The latest major versions of Redis will be able to load the AOF anyway, just discarding the last non well formed command in the file.]] [[G|if the AOF file will be found to be corrupted in the middle the server will still exit with an error]]
+src: P=d:persistence A=s:aof.c R=s:rdb.c S=s:server.c G=f:redis C=s:redis-check-aof.c X=s:expire.c I=d:commands/info
+rel: aof, rdb, aof-rewrite, startup-shutdown, backup, transactions, expiration
+par: appendonly, aof-load-truncated, aof-load-corrupt-tail-max-size, preload-file
+# plain
+A shop opens in the morning. First the whole warehouse has to be filled from the delivery note. Until that is done, the door stays shut. Whoever knocks gets the answer: "we are still loading". [[S|Return an error if the command has not the CMD_LOADING flag.]]
+If the last line of the note ends in the middle of a word, somebody was interrupted. It is crossed out. But if a line in the middle is unreadable, nobody knows whether the rest is right. Then a human has to look. [[G|when Redis will try to read more data from the AOF file but not enough bytes will be found]]
+# ops
+- **Which file counts?** [[G|AOF and RDB persistence can be enabled at the same time without problems.]]
+  - `preload-file`, if it is set: this one and nothing else [[G|When preload-file is set, Redis loads only the specified file or manifest and its associated files.]]
+  - `appendonly yes`: the directory of the log [[P|the AOF file will be used to reconstruct the original dataset since it is guaranteed to be the most complete]]
+  - otherwise: `dump.rdb` [[P|By default Redis saves snapshots of the dataset on disk, in a binary file called dump.rdb.]]
+- **The trap:** somebody sets `appendonly yes` in the file and restarts. Redis looks for a log, finds none, and starts empty, although `dump.rdb` is there. How to do it right is described under {aof}. [[G|Note that changing this value in a config file of an existing database and restarting the server can lead to data loss.]]
+- **How long will it take?** `INFO persistence` shows `loading_eta_seconds`. [[I|ETA in seconds for the load to be complete]]
+- **The log is damaged:** make a copy first. Then `redis-check-aof` without `--fix` shows where. `--fix` cuts off everything from there on, possibly a great deal. [[P|understand the problem, jump to the given offset in the file, and see if it is possible to manually repair the file]] [[P|all the AOF portion from the invalid part to the end of the file may be discarded]]
+- **Damage at the very end** after a power failure can be cut off automatically, if you allow it with `aof-load-corrupt-tail-max-size 4096`. By default Redis stops. [[G|by truncating the corrupted portion and continuing with startup]] [[G|Setting this to 0 (default) disables automatic recovery from corruption.]]
+# dev
+- **Loading a log:** first the `BASE` file, which usually has the format of a {rdb-format|snapshot}. Then the `INCR` files in the order of the manifest. [[A|Check if the AOF file is in RDB format]] [[A|Load INCR AOFs if needed.]]
+- **A client that does not exist.** Redis executes commands only on behalf of a client. So it creates an artificial one and gives it the commands from the file, one after the other. Its answers go nowhere. [[A|in order to load the append only file we need to create a fake client]] [[A|The fake client should not have a reply]]
+- **Cut off is allowed only in the last file.** If an earlier one is incomplete, or one is missing that stands in the manifest, Redis does not start. [[A|If the truncated file is not the last file, we consider this to be a fatal error.]] [[A|If an AOF exists in the manifest but not on the disk, we consider this to be a fatal error.]]
+- **A transaction without its end** is cut off as a whole, even if all its lines are complete. [[A|we want to remove the unprocessed tail and continue]]
+- **In between Redis answers.** While loading, it looks after the connections now and then, answers with `LOADING`, and accepts a signal to end. [[A|Serve the clients from time to time]] [[S|This function fills in the role of serverCron during RDB or AOF loading]]
+- **If it is stopped while loading,** it does not write a snapshot. Otherwise half the data would replace the whole. [[S|otherwise it could overwrite the current DB with half-read data]]
+# scene
+rows: ["c", "s", "m", "b i1 i2"]
+nodes:
+  c: {t: "Client", k: actor}
+  s: {t: "Redis starts", k: actor}
+  m: {t: "Memory", c: mem, k: strip, cells: ".|.|."}
+  b: {t: "2.base.rdb", c: disk, k: strip, cells: "a=1+|b=2+"}
+  i1: {t: "2.incr.aof", c: disk, k: strip, cells: "SET a 5+|SET c 3+"}
+  i2: {t: "3.incr.aof", c: disk, k: strip, cells: "DEL b+|SET c …*"}
+steps:
+- {t: "Redis reads the manifest. It says which files belong together, and in which order. [[G|manifest files are used to track the files and the order in which they were created and should be applied]]", on: "s b i1 i2"}
+- {t: "First the snapshot. That is quick. Clients have to wait. [[A|Check if the AOF file is in RDB format]]", on: "b m c", fl: "b>m", set: {m: {cells: "a=1|b=2|."}, c: {s: "LOADING"}}}
+- {t: "Then the commands of the first INCR file, one by one. [[A|Read the actual AOF file, in REPL format, command by command.]]", on: "i1 m", fl: "i1>m", set: {m: {cells: "a=5*|b=2|c=3*"}}}
+- {t: "Then the second one. Its last line is incomplete: the power failed in the middle of it. [[G|a truncated AOF file is loaded and the Redis server starts emitting a log to inform the user of the event]]", on: "i2 m", fl: "i2>m", set: {m: {cells: "a=5|~|c=3"}, i2: {cells: "DEL b+|~"}}}
+- {t: "Redis cuts the incomplete line off and opens the door. [[P|the default configuration is to continue regardless of the fact the last command in the file is not well-formed]]", on: "s i2 c", fl: "s>c", set: {s: {s: "ready"}, i2: {cells: "DEL b+|."}, c: {s: "served"}}}
+
+@ backup | Backups and restoring | Durability and recovery
+sum: **A snapshot file can simply be copied at any time. For the log there is a set of commands called `BACKUP` since version 8.10, which pins the files while you copy them.** A replica is no backup: it also copies every mistake at once. [[P|This means that copying the RDB file is completely safe while the server is running.]] [[P|the BACKUP command family produces a self-contained, restorable backup without stopping writes or manually managing AOF rewrites]] [[R|It allows replica Redis instances to be exact copies of master instances.]]
+src: P=d:persistence A=s:aof.c G=f:redis L=n:link.2 R=d:replication
+rel: rdb, aof-rewrite, loading, file-systems, fs-zfs, fs-btrfs, full-sync
+par: backupdirname, backup-sealed-ttl, preload-file, auto-aof-rewrite-percentage
+# plain
+You want to photocopy a diary in which somebody goes on writing. With the snapshot this is easy: it is a finished photo that nobody changes any more. With the log it is harder, because in the middle of copying the old volumes could be thrown away. So you put a second label on each volume. It is thrown away only when the last label is gone. Such a second label for a file is called a hard link. [[A|BASE and INCR are hard-linked to pin the underlying inodes so the files survive AOF rewrites and history GC]]
+# ops
+- **With snapshots:** `BGSAVE`, wait until `rdb_bgsave_in_progress` is 0, copy `dump.rdb` to another place. Once a day at least to another building. [[P|At least one time every day make sure to transfer an RDB snapshot outside your data center or at least outside the physical machine running your Redis instance.]]
+- **With `BACKUP`:** [[P|The typical workflow on a node is]]
+  - `BACKUP START` makes a new snapshot. It also works if the log is switched off. [[P|open a backup window and produce a fresh BASE snapshot]] [[P|This works whether or not AOF persistence is enabled.]]
+  - `BACKUP LIST` names the files. You can start copying the large one right away. [[P|The data plane can begin copying the BASE file while Redis keeps accumulating INCR data.]]
+  - `BACKUP SEAL` closes the backup. This is the moment you get back when you restore. [[P|the restored dataset reflects the state at the seal boundary, not merely the earlier BASE snapshot]]
+  - Copy the rest, then `BACKUP CLEANUP`. If you forget this, the files stay and use up the disk. [[P|remove the sealed files and release the pinned artifacts after the copy is complete]] [[G|so the backup files remain pinned until BACKUP CLEANUP is called explicitly]]
+- **Restore:** start an empty Redis with `preload-file rdb:/path/dump.rdb` or `aof:/path/appendonly.aof.manifest`. [[P|To restore a backup, use the startup-only preload-file configuration setting]]
+- **Test the restoring.** A backup that nobody has ever read back is only a hope. [[P|no backups means huge risk of data disappearing into /dev/null]]
+- **In a cluster** each server makes its own backup. Do not let them all fork at the same moment. There is no common point in time for all of them. [[P|a control plane can stagger BACKUP START across the nodes of a cluster so that they do not all fork at the same time]] [[P|Each node produces its BASE independently]]
+# dev
+- **Why can the log be copied at all?** Redis only appends to these files or replaces them as a whole. So every beginning of a file is valid. [[P|Redis guarantees that it only appends to files in this directory, or completely replaces them if necessary]]
+- **What `SEAL` does:** write what is left in the buffer, `fsync`, set a hard link, write a manifest of its own, and go on in a new `INCR` file. After that nobody changes the linked one any more. [[A|Flush and fsync the current INCR before pinning it.]] [[A|After rotating to a new INCR, the pinned INCR is immutable and sealed.]]
+- **No rewrite while the backup is open.** Otherwise there would be two beginnings. Automatic ones wait until the end. [[A|AOFRW is suppressed while the backup window is open]]
+- **Hard links work only within one file system.** So the directory of the backup lies under `dir`. [[L|oldpath and newpath are not on the same mounted filesystem]] [[G|It must be a directory name only, not an absolute path or a nested path.]]
+- **Snapshots of the file system** ({fs-zfs|ZFS}, {fs-btrfs|Btrfs}, LVM): the documentation of Redis says nothing about them. What follows from the structure: if the whole directory `dir` is frozen at one instant, it looks as after a power failure, and Redis is built to start from that. [[P|When this happens the AOF still contains consistent data representing a given point-in-time version of the dataset]]
+# scene
+rows: ["r", "b i n", "k", "o"]
+nodes:
+  r: {t: "Redis", s: "goes on writing", k: actor}
+  b: {t: "5.base.rdb", c: ghost, k: strip, cells: "."}
+  i: {t: "5.incr.aof", c: ghost, k: strip, cells: ".|."}
+  n: {t: "6.incr.aof", c: ghost, k: strip, cells: ".|."}
+  k: {t: "backupdir", s: "second names for the same files", k: strip, cells: ".|.|."}
+  o: {t: "Another building", c: disk, k: strip, cells: ".|.|."}
+steps:
+- {t: "BACKUP START: a new snapshot is made. New commands go into 5.incr. [[P|open a backup window and produce a fresh BASE snapshot]]", on: "r b i", fl: "r>b r>i", set: {b: {c: disk, cells: "photo+"}, i: {c: disk, cells: "W1+|."}}}
+- {t: "The snapshot gets a second name in backupdir. Copying can start. [[A|a backup is waiting for its snapshot, pin the freshly written BASE file]]", on: "b k o", fl: "b>k k>o", set: {k: {cells: "base|.|."}, o: {cells: "base+|.|."}}}
+- {t: "BACKUP SEAL: 5.incr is written out and gets a second name, too. Redis continues in 6.incr. [[A|rotate the live AOF so the pinned INCR stops growing]]", on: "i n k", fl: "i>k r>n", set: {i: {cells: "W1+|W2+"}, n: {c: disk, cells: "W3*|."}, k: {cells: "base|incr|manifest"}}}
+- {t: "The rest is copied. Even if Redis deletes its files now, those in backupdir remain. [[A|so the files survive AOF rewrites and history GC even after they leave the live appendonlydir]]", on: "k o", fl: "k>o", set: {o: {cells: "base+|incr+|manifest+"}}}
+- {t: "BACKUP CLEANUP removes the second names. [[P|remove the sealed files and release the pinned artifacts after the copy is complete]]", on: "k", set: {k: {cells: ".|.|."}}}

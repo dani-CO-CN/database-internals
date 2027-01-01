@@ -35,6 +35,18 @@
       "settings": "settings.json",
       "settings_word": "settings",
       "settings_link": "#setting-{slug}"
+    },
+    {
+      "id": "redis",
+      "name": "Redis",
+      "brand": "Redis internals atlas",
+      "covers": "Redis 8.12 from the event loop and the data types to replication and cluster, down to the file system.",
+      "color": "#ff9db0",
+      "ink": "#240d13",
+      "scene": "aof",
+      "settings": "settings.json",
+      "settings_word": "settings",
+      "settings_link": "#setting-{slug}"
     }
   ],
   "elsewhere": [
