@@ -38,11 +38,13 @@ h1{font-weight:780;letter-spacing:-.02em;font-size:clamp(2.1rem,4.2vw,3.25rem)}
 #hits b{font-weight:660;overflow-wrap:anywhere}#hits span{display:block;color:var(--soft);font-size:.92rem;line-height:1.4}
 #hits li:not(:has(a)){padding:10px 12px;color:var(--soft)}
 .tiles{display:grid;grid-template-columns:repeat(var(--cols),minmax(0,1fr))}
+/* three in a row: a last row of two or one fills the width */
+@media (min-width:1260px){.tiles.in3{grid-template-columns:repeat(6,minmax(0,1fr))}.in3 .tile{grid-column:span 2}.in3 .tile:nth-child(3n+1):nth-last-child(2),.in3 .tile:nth-child(3n+1):nth-last-child(2)+.tile{grid-column:span 3}.in3 .tile:nth-child(3n+1):last-child{grid-column:1/-1}}
 @media (max-width:1259px){.tiles{grid-template-columns:repeat(2,minmax(0,1fr))}.tile:last-child:nth-child(odd){grid-column:1/-1}}
 @media (max-width:839px){.tiles{grid-template-columns:minmax(0,1fr)}}
-.tile{background:var(--c);color:var(--on);padding:34px 32px 38px;display:flex;justify-content:center}
+.tile{container-type:inline-size;background:var(--c);color:var(--on);padding:34px 32px 38px;display:flex;justify-content:center}
 .in{width:100%;max-width:816px;display:flex;flex-direction:column}
-.tile h2{font-weight:780;letter-spacing:-.02em;font-size:clamp(2.2rem,4.4vw,3.4rem)}
+.tile h2{font-weight:780;letter-spacing:-.02em;font-size:clamp(2rem,12.5cqi,3.4rem)}
 .tile h2 a{color:inherit;text-decoration:none}.tile h2 a:hover{text-decoration:underline;text-decoration-thickness:3px}
 .cov{margin:8px 0 20px;font-size:1.06rem;line-height:1.4}
 .card{background:var(--paper);color:var(--ink);border-radius:14px;padding:18px 20px 16px;display:flex;flex-direction:column;flex:1}
@@ -105,7 +107,7 @@ matchMedia('(prefers-color-scheme:dark)').addEventListener('change',function(){i
 <div class="wrap hero"><h1>See how databases work inside</h1>
 <div><p>Pick a database, or search all {{TOTAL}} topics. Every claim links to a quote from its source, such as the official documentation or the source code.</p>
 <div class="find"><input id="q" type="search" placeholder="fsync, elections, refresh_interval" aria-label="Search all guides" autocomplete="off"><ul id="hits" hidden></ul></div></div></div>
-<div class="tiles" style="--cols:{{COLS}}">
+<div class="tiles in{{COLS}}" style="--cols:{{COLS}}">
 {{TILES}}
 </div>
 <section class="wrap all" id="topics"><h2>All topics</h2><div class="cols">

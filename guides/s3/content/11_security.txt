@@ -1,0 +1,161 @@
+@ access-decision | Who may do what: how S3 decides | Security
+sum: **With every request S3 asks: who is this, and is it allowed? It collects all rules that apply. One "deny" beats everything. Without any "allow" the answer is no.** [[H|it first verifies that the requester has the necessary permissions]] [[E|An explicit deny in either of these policies overrides the allow.]] [[H|If the Amazon S3 permission check fails to find valid permissions, an Access Denied (403 Forbidden)permission denied error is returned.]]
+src: H=u:how-s3-evaluates-access-control O=u:access-control-auth-workflow-object-operation E=w:IAM/latest/UserGuide/reference_policies_evaluation-logic A=u:about-object-ownership G=a:GetObject F=h:files L=u:object-lifecycle-mgmt
+rel: signing, public-access, encryption, audit-logs, buckets, control-plane, express
+par: x-amz-object-ownership, OwnershipControls.Rules.ObjectOwnership, PublicAccessBlockConfiguration.RestrictPublicBuckets
+# plain
+A house with two doormen. One works for your employer and knows what you may do. The other works for the owner of the house and knows who may come in. If both belong to the same company, the word of one is enough. If not, both must nod. And if one says "not this person", it is over. [[H|an IAM principal needs permission from both the parent AWS account to which it belongs and the AWS account that owns the resource]]
+# ops
+- **Within one account, one "allow" is enough:** either on the user or role, or on the bucket. Between two accounts both sides must allow it. So if you get a 403 that you did not expect, look at both sides. [[E|If an action is allowed by an identity-based policy, a resource-based policy, or both, then AWS allows the action.]] [[H|an IAM principal needs permission from both the parent AWS account to which it belongs and the AWS account that owns the resource]]
+- **Leave the old access lists (ACLs) off.** They are off in new buckets. Then everything in the bucket belongs to its owner, and only policies count. [[A|For newly created buckets, ACLs are disabled by default.]] [[A|When ACLs are disabled, the bucket owner owns all the objects in the bucket and manages access to data exclusively using access management policies.]]
+- **403 or 404?** If an object does not exist and you may not list the bucket, S3 says 403. So it does not tell strangers what is there. [[G|If you don’t have the s3:ListBucket permission, Amazon S3 returns an HTTP status code 403 Access Denied error.]]
+- **The company can set limits from above.** What an organization forbids for its accounts, no administrator of an account can allow. [[E|An explicit deny in the identity-based policy, an SCP, or an RCP overrides the allow.]]
+# dev
+- **In three steps:** first the account of the caller, then the owner of the bucket, then the owner of the object. If ACLs are off, the last two are the same. [[O|In each step, it evaluates a subset of policies in three specific contexts—user context, bucket context, and object context]] [[O|With this setting, you as the bucket owner automatically own and have full control over every object in your bucket.]]
+- **The rules are put together anew for each request.** A file system asks once when a file is opened. S3 has no open file, and so there is nothing that remembers the answer for you. Only {express} has sessions. [[H|Converts all the relevant access policies (user policy, bucket policy, and ACLs) at run time into a set of policies for evaluation.]] [[F|often evaluating up front and then using a handle for persistent future access]]
+- **Some things happen without a request of yours.** {lifecycle|Lifecycle rules} delete even if a policy forbids everything to everybody. [[L|even if your bucket policy denies all actions for all principals, your S3 Lifecycle configuration still functions as normal]]
+# scene
+rows: ["c", "u b", "d", "o"]
+nodes:
+  c: {t: "Jill, account 1", s: "GET report.pdf", k: actor}
+  u: {t: "Rules of account 1", s: ""}
+  b: {t: "Rules of the bucket, account 2", s: ""}
+  d: {t: "Decision", s: "no, as long as nobody allows it"}
+  o: {t: "Object", c: disk, k: strip, cells: "report.pdf"}
+steps:
+- {t: "Without any rule the answer is no. [[H|If the Amazon S3 permission check fails to find valid permissions]]", on: "c d"}
+- {t: "Jill's own account allows it. But the bucket belongs to somebody else. [[O|the principal must have permission from the parent AWS account to which it belongs]]", on: "c u", fl: "c>u", set: {u: {s: "allow", c: disk}}}
+- {t: "The owner of the bucket allows it too. Now both agree. [[H|permission from both the parent AWS account to which it belongs and the AWS account that owns the resource]]", on: "u b d o", fl: "u>d b>d d>o", set: {b: {s: "allow", c: disk}, d: {s: "yes", c: disk}, o: {cells: "report.pdf^"}}}
+- {t: "Later one more rule is added to the bucket: deny, if the request does not come over TLS. Jill comes without it. [[E|An explicit deny in either of these policies overrides the allow.]]", on: "b d", fl: "b>d", set: {b: {s: "allow, and one deny", c: dirty}, d: {s: "no: 403", c: dirty}, o: {cells: "report.pdf"}}}
+
+@ signing | Signed requests | Security
+sum: **Your secret key is not sent along. From it you calculate a signature for exactly this one request. AWS calculates the same signature and compares.** So nobody can change the request on the way or use it again later. [[S|The signing key is derived from an AWS secret access key through a series of calculations, with the result of each step fed into the next.]] [[S|To prevent tampering with a request while it's in transit, some of the request elements are used to calculate a hash (digest) of the request]] [[S|When an AWS service receives an authenticated request, it recreates the signature using the authentication information contained in the request.]] [[S|In most cases, a request must reach AWS within five minutes of the time stamp in the request.]]
+src: S=w:IAM/latest/UserGuide/reference_sigv P=u:using-presigned-url
+rel: access-decision, endpoints, express, audit-logs, public-access
+par: x-amz-create-session-mode, x-amz-expected-bucket-owner
+# plain
+A sealed letter. The seal is made with a stamp that only you and the recipient have. But the stamp itself is never sent. If somebody changes a word, the seal no longer fits. [[S|If the values don't match, AWS denies the request.]]
+# ops
+- **Let an SDK do it.** AWS advises against writing the signature yourself without a good reason. [[S|Unless you have a good reason not to, we recommend that you always use an SDK or the CLI.]]
+- **Check the clock of the server.** If it is wrong by more than five minutes, every request is refused, although the keys are right. [[S|a request must reach AWS within five minutes of the time stamp in the request]] [[S|Otherwise, AWS denies the request.]]
+- **A presigned URL is a request that you have already signed for somebody else.** Who has the link may use it, as often as they want, until it runs out. Treat it like a key. [[P|presigned URLs are bearer tokens that grant access to those who possess them]] [[P|You can use the presigned URL multiple times, up to the expiration date and time.]]
+- **How long does a link live?** At most 7 days. If it was made with keys of a role, it dies together with them, even if you have asked for more time. [[P|If you use the AWS CLI or AWS SDKs, the expiration time can be set as high as 7 days.]] [[P|The presigned URL expires when the role session expires, even if you specify a longer expiration time.]]
+# dev
+- **In four steps** (the method is called Signature Version 4): bring the request into a fixed form, make a hash of it, derive a key for the signature, sign. [[S|Creating a canonical request based on the request details.]] [[S|The signing key is a series of calculations, with the result of each step fed into the next.]]
+- **The derived key is valid only for one day, one Region and one service.** So such a key is of no use on another day or in another Region. [[S|derive a key that is scoped to a single AWS service, in a single AWS region, on a particular day]]
+- **For several Regions at once** there is SigV4a. It works with a pair of keys: AWS only needs the public one to check. [[S|Asymmetric signatures are required for multi-region API requests, such as with Amazon S3 Multi-Region Access Points.]] [[S|AWS verifies the signature using only the public half of the keypair]]
+- **A download may run past the end.** S3 looks at the time only when the request begins. But if the connection breaks, you cannot continue. [[P|Amazon S3 checks the expiration date and time of a signed URL at the time of the HTTP request.]] [[P|if the connection drops and the client tries to restart the download after the expiration time passes, the download fails]]
+- **A link for uploading replaces** what is there under the same key. [[P|If an object with the same key already exists in the bucket as specified in the presigned URL, Amazon S3 replaces the existing object with the uploaded object.]]
+# scene
+rows: ["k", "c", "n", "a"]
+nodes:
+  k: {t: "Secret key", s: "stays here", c: mem}
+  c: {t: "Client", s: "", k: actor}
+  n: {t: "Request on the way", k: strip, cells: ".|."}
+  a: {t: "AWS", s: ""}
+steps:
+- {t: "From the secret key, a key for today, this Region and S3 is derived. [[S|derive a key that is scoped to a single AWS service, in a single AWS region, on a particular day]]", on: "k c", fl: "k>c", set: {c: {s: "key for today"}}}
+- {t: "With it the client signs exactly this request. [[S|Calculating a signature using your AWS credentials.]]", on: "c n", fl: "c>n", set: {c: {s: "GET a.pdf, 10:00"}, n: {cells: "GET a.pdf, 10:00|signature 9C"}}}
+- {t: "AWS calculates the signature itself. Both are equal. [[S|If the signatures match, the service processes the request.]]", on: "n a", fl: "n>a", set: {a: {s: "9C, correct"}}}
+- {t: "Somebody changes the request on the way. The signature no longer fits. [[S|Otherwise, it rejects the request.]]", on: "n a", fl: "n>a", set: {n: {cells: "GET b.pdf, 10:00*|signature 9C"}, a: {s: "expected 41: refused"}}}
+- {t: "Somebody sends the old request once more, an hour later. Too late. [[S|In most cases, a request must reach AWS within five minutes of the time stamp in the request.]]", on: "n a", fl: "n>a", set: {n: {cells: "GET a.pdf, 10:00*|signature 9C"}, a: {s: "it is 11:00: refused"}}}
+
+@ public-access | Keeping buckets private | Security
+sum: **New buckets are private, and a second lock makes sure that they stay so: Block Public Access. It beats every policy that would open the bucket to the world.** [[B|By default, new buckets, access points, and objects don't allow public access.]] [[B|S3 Block Public Access settings override these policies and permissions so that you can limit public access to these resources.]]
+src: B=u:access-control-block-public-access P=u:using-presigned-url D=u:optimizing-performance-design-patterns
+rel: access-decision, signing, buckets, acceleration, audit-logs, first-settings
+par: PublicAccessBlockConfiguration.BlockPublicAcls, PublicAccessBlockConfiguration.IgnorePublicAcls, PublicAccessBlockConfiguration.BlockPublicPolicy, PublicAccessBlockConfiguration.RestrictPublicBuckets
+# plain
+A door with a normal lock and a bolt. Somebody may leave the lock open by mistake. As long as the bolt is closed, the door does not open. [[B|If there is an existing block public access setting that prohibits the requested access, Amazon S3 rejects the request.]]
+# ops
+- **Turn on all four settings for the whole account,** not only for each bucket. Otherwise somebody who may change the policy of a bucket can also switch off its bolt. [[B|we recommend that you turn on all four settings for block public access for your account]] [[B|users who have permission to change a bucket policy could insert a policy that allows them to disable the block public access settings for the bucket]]
+- **The four settings:** two against open access lists, two against open policies. In each pair, one refuses new ones, and the other makes existing ones harmless. [[B|Setting this option to TRUE causes Amazon S3 to ignore all public ACLs on a bucket and any objects that it contains.]] [[B|Setting this option to TRUE for a bucket causes Amazon S3 to reject calls to PutBucketPolicy if the specified bucket policy allows public access.]]
+- **It hides, it does not repair.** If you remove the bolt, an old open policy is valid again at once. Clean up the policies before. [[B|removing a block public access setting causes a bucket or object with a public policy or ACL to again be publicly accessible]]
+- **Single files for outsiders?** Use a link with an end: {signing}. Whole websites belong behind a cache such as CloudFront: {acceleration}. [[P|You can use presigned URLs to grant time-limited access to objects in Amazon S3 without updating your bucket policy.]] [[D|Amazon CloudFront is a fast content delivery network (CDN) that transparently caches data from Amazon S3]]
+# dev
+- **What is "public"?** S3 works it out from the text of the policy. It counts as not public only if it is limited to fixed values, such as certain accounts or networks. A star in such a value makes it public. [[B|To be considered non-public, a bucket policy must grant access only to fixed values (values that don't contain a wildcard or an AWS Identity and Access Management Policy Variable)]]
+- **The strictest level wins:** organization, account, bucket, access point. [[B|Amazon S3 applies the most restrictive combination of the access point, bucket, and account settings]]
+- **A side effect of RestrictPublicBuckets:** if a policy is public in one part, access for other accounts stops too, even where they were named one by one. [[B|Amazon S3 blocks public and cross-account access derived from any public access point or bucket policy, including non-public delegation to specific accounts]]
+- **Settings for the account need time** until they are valid in all Regions. [[B|The settings might not take effect in all Regions immediately or simultaneously, but they eventually propagate to all Regions.]]
+# scene
+rows: ["s", "l", "p", "o"]
+nodes:
+  s: {t: "Somebody on the internet", s: "", k: actor}
+  l: {t: "Block Public Access", s: "on", c: disk}
+  p: {t: "Policy of the bucket", s: "private"}
+  o: {t: "Objects", c: disk, k: strip, cells: "a|b|c"}
+steps:
+- {t: "A new bucket: private, and the bolt is on. [[B|By default, new buckets, access points, and objects don't allow public access.]]", on: "l p o"}
+- {t: "Somebody writes a policy that lets everybody read. With BlockPublicPolicy S3 refuses to store it. [[B|reject calls to PutBucketPolicy if the specified bucket policy allows public access]]", on: "l p", fl: "l>p", set: {p: {s: "open to all: refused", c: dirty}}}
+- {t: "Suppose such a policy has been there for years. Then the other setting holds: strangers get nothing. [[B|restricts access to an access point or bucket with a public policy to only AWS service principals and authorized users within the bucket owner's account and access point owner's account]]", on: "s l p", fl: "s>l", set: {s: {s: "GET a: 403"}, p: {s: "open to all, but without effect"}}}
+- {t: "Somebody removes the bolt. At once the old policy is valid, and everybody can read. [[B|removing a block public access setting causes a bucket or object with a public policy or ACL to again be publicly accessible]]", on: "s l p o", fl: "s>p p>o", set: {l: {s: "off", c: ghost}, s: {s: "GET a: 200"}, p: {s: "open to all"}, o: {cells: "a^|b|c"}}}
+
+@ encryption | Encryption on the disks | Security
+sum: **Every new object is encrypted before it lies on a disk, without your doing anything. Each object has its own key, and that key is locked with another one. You choose who keeps that other key.** [[S|Starting January 5, 2023, all new object uploads to Amazon S3 are automatically encrypted at no additional cost and with no impact on performance.]] [[S|Each object is encrypted with a unique key.]] [[S|SSE-S3 encrypts the key itself with a root key that it regularly rotates]]
+src: S=u:serv-side-encryption A=u:UsingServerSideEncryption K=u:UsingKMSEncryption B=u:bucket-key C=u:ServerSideEncryptionCustomerKeys L=u:object-lock-managing M=w:kms/latest/cryptographic-details/intro U=a:UpdateObjectEncryption
+rel: access-decision, audit-logs, object-lock, replication, objects, etag
+par: x-amz-server-side-encryption, x-amz-server-side-encryption-aws-kms-key-id, x-amz-server-side-encryption-bucket-key-enabled, ServerSideEncryptionConfiguration.Rules.BucketKeyEnabled, ServerSideEncryptionConfiguration.Rules.BlockedEncryptionTypes.EncryptionType
+# plain
+Each object lies in a small box with its own key. The key of the box does not lie next to it openly, but in a second box, and only one key opens that. Whoever steals the disk has a lot of closed boxes. [[K|Envelope encryption is the practice of encrypting your plain text data with a data key, and then encrypting that data key with a KMS key.]]
+**What it does not help against:** somebody who has valid keys for your account. S3 decrypts for everyone who may read. [[S|As long as you authenticate your request and you have access permissions, there is no difference in the way you access encrypted or unencrypted objects.]]
+# ops
+- **Who keeps the outer key?** [[S|you have four mutually exclusive options for server-side encryption, depending on how you choose to manage the encryption keys]]
+  - SSE-S3: S3 itself. Costs nothing, and you have nothing to do. This is the default. [[S|The default option for server-side encryption is with Amazon S3 managed keys (SSE-S3).]] [[S|automatically encrypted at no additional cost and with no impact on performance]]
+  - SSE-KMS: the key service of AWS. You decide who may use the key, and each use is logged. [[S|you can view separate keys, edit control policies, and follow the keys in AWS CloudTrail]]
+  - DSSE-KMS: the same with two layers, for rules that demand it. [[S|applies two independent layers of AES-256 encryption instead of one layer]]
+  - SSE-C: you, with every request. If you lose it, the data is lost. It has been off for new buckets since April 2026. [[C|That also means if you lose the encryption key, you lose the object.]] [[S|In April 2026, Amazon S3 deployed an update so all new general purpose buckets have SSE-C encryption disabled for all new write requests.]]
+- **With SSE-KMS turn on the bucket key.** Without it S3 asks the key service for every single object. That costs money. [[B|Using a bucket-level key for SSE-KMS can reduce AWS KMS request costs by up to 99 percent by decreasing the request traffic from Amazon S3 to AWS KMS.]] [[B|Amazon S3 makes a call to AWS KMS every time a request is made against a KMS-encrypted object]]
+- **If you delete the key, you delete the data.** No Object Lock helps against that. [[L|it does not protect against losing access to the encryption keys or encryption keys being deleted]]
+- **Names, tags and your own metadata are not covered.** Do not put secrets into keys. [[A|Server-side encryption encrypts only the object data, not the object metadata.]]
+- **A new default does not change old objects.** You can change them one by one with `UpdateObjectEncryption`. S3 then only locks the key of the object anew, and the data is not copied. [[S|the encryption type of the existing Amazon S3 objects in the bucket is not changed]] [[U|you can atomically update the server-side encryption type of an existing object in a general purpose bucket without any data movement]] [[U|uses envelope encryption to re-encrypt the data key used to encrypt and decrypt your object]]
+# dev
+- **Writing with SSE-KMS:** S3 asks the key service for a new key. It gets it twice, once open and once locked. It encrypts with the open one and throws it away. The locked one is stored with the object. [[K|AWS KMS generates a data key, encrypts it under the KMS key, and sends both the plaintext data key and the encrypted data key to Amazon S3.]] [[K|Amazon S3 stores the encrypted data key as metadata with the encrypted data.]]
+- **Reading:** S3 sends the locked key to the key service, and gets it back open, if the caller may use it. So a reader needs two rights: on the object and on the key. [[K|Amazon S3 sends the encrypted data key to AWS KMS in a Decrypt request.]] [[K|To download an object encrypted with an AWS KMS key, you need kms:Decrypt permissions for the key.]]
+- **The price of the bucket key:** S3 keeps it for a while. In this time the key service is not asked, does not check its rules, and logs nothing for each object. [[B|When Amazon S3 uses a cached S3 Bucket Key, it doesn't call AWS KMS for that key.]] [[B|AWS KMS doesn't check its key policy for that use.]]
+- **The outermost key never leaves its hardware.** It only exists in the memory of special security modules. [[M|These keys are made available only on the HSMs and only in memory for the necessary time needed to process your cryptographic request.]]
+- **The method** is AES with 256 bits in the mode GCM. [[A|Amazon S3 server-side encryption uses 256-bit Advanced Encryption Standard Galois/Counter Mode (AES-GCM) to encrypt all uploaded objects.]]
+# scene
+rows: ["c", "s", "k", "d"]
+nodes:
+  c: {t: "Your program", s: "", k: actor}
+  s: {t: "S3, in memory", c: mem, k: strip, cells: ".|."}
+  k: {t: "Key service (KMS)", s: "the outer key stays here"}
+  d: {t: "On the disks", c: disk, k: strip, cells: ".|."}
+steps:
+- {t: "An object arrives. S3 asks for a key for it. [[K|Amazon S3 requests a plaintext data key and a copy of the key encrypted under the specified KMS key.]]", on: "c s k", fl: "c>s s>k", set: {c: {s: "PUT"}, s: {cells: "object*|."}}}
+- {t: "The key comes back twice: open and locked. [[K|sends both the plaintext data key and the encrypted data key to Amazon S3]]", on: "k s", fl: "k>s", set: {s: {cells: "object*|open key|locked key"}}}
+- {t: "S3 encrypts, stores the result with the locked key and forgets the open one. [[K|removes the plaintext key from memory as soon as possible after use]]", on: "s d", fl: "s>d", set: {s: {cells: ".|."}, d: {cells: "encrypted+|locked key+"}, c: {s: "200"}}}
+- {t: "Somebody steals the disk. Without the key service it is worthless. [[S|encrypts the key itself]]", on: "d"}
+- {t: "A GET: S3 has the key unlocked and decrypts. The reader notices nothing. [[K|AWS KMS decrypts the encrypted data key by using the same KMS key and returns the plaintext data key to Amazon S3.]]", on: "c s k d", fl: "d>s s>k s>c", set: {c: {s: "GET"}, s: {cells: "object|open key"}, d: {cells: "encrypted^|locked key^"}}}
+
+@ audit-logs | Who did it? The logs | Security
+sum: **There are two kinds of logs. CloudTrail records who called what, and it is the one for proofs. The server access log is cheap and detailed, but it may have gaps. For single objects neither is on by default.** [[L|The completeness and timeliness of server logging is not guaranteed.]] [[I|By default, CloudTrail doesn't log data events.]] [[E|By default, Amazon S3 doesn't collect server access logs.]] [[C|AWS CloudTrail is a service that provides a record of actions taken by a user, role, or an AWS service.]]
+src: L=u:ServerLogs F=u:LogFormat C=u:cloudtrail-logging I=u:cloudtrail-logging-s3-info M=u:metadata-tables-overview B=u:bucket-key E=u:enable-server-access-logging
+rel: access-decision, signing, metadata-tables, events, encryption, lifecycle
+par: BucketLoggingStatus.LoggingEnabled.TargetBucket, BucketLoggingStatus.LoggingEnabled.TargetPrefix
+# plain
+At the entrance a guard keeps a book: name, time, what for. In the corridor a counter writes a line for everybody who passes, but on a very busy day it may miss one. For the police you take the book, for the cleaning plan the counter is enough. [[L|server logging is not meant to be a complete accounting of all requests]]
+# ops
+- **Decide before something happens.** If nobody has turned on logs for objects, you cannot find out later who read a file. [[I|The CloudTrail Event history doesn't record data events.]]
+- **CloudTrail for objects costs money** for each event. With billions of reads that is a lot. Choose single buckets or only writes. [[I|Additional charges apply for data events.]] [[I|Data events are often high-volume activities.]]
+- **Changes to buckets are always there,** for 90 days, without your doing anything. For longer you need a trail. [[C|viewable, searchable, downloadable, and immutable record of the past 90 days of recorded management events in an AWS Region]] [[C|For an ongoing record of events in your AWS account past 90 days, create a trail or a CloudTrail Lake event data store.]]
+- **The server access log costs only the space** if it goes into a bucket. It comes after some hours. Set a {lifecycle} rule for it, otherwise it grows forever. [[L|There is no charge for log delivery.]] [[L|Most log records are delivered within a few hours of the time that they are recorded]]
+- **Never let a bucket log into itself.** That makes logs about logs, without an end. [[E|delivering logs to the source bucket will cause an infinite loop of logs and is not recommended]]
+# dev
+- **A line of the access log** stands for one request, with many fields separated by spaces. New fields can be added at the end. So write your program in such a way that it ignores what it does not know. [[F|Each log record represents one request and consists of space-delimited fields.]] [[F|make sure that any of your code that parses server access logs can handle trailing fields that it might not understand]]
+- **Two times in it are useful:** how long the request was under way in all, and how long S3 worked on it. If the first is much larger, the time was lost in the transfer. [[F|The number of milliseconds that the request was in flight from the server's perspective.]] [[F|The number of milliseconds that Amazon S3 spent processing your request.]]
+- **With the bucket key, the log of the key service gets shorter,** because it is no longer asked for each object. Who needs a proof for each read takes the events for objects instead. See {encryption}. [[B|When Amazon S3 uses a cached S3 Bucket Key, it doesn't call AWS KMS for that key.]]
+- **For changes there is a third way:** the journal table knows each new and each deleted object, with the account that did it. But it knows no reads. See {metadata-tables}. [[M|The journal table records new objects and updates to your objects and their metadata (those updates that require either a PUT or a DELETE operation).]]
+# scene
+rows: ["u", "b", "m d", "l"]
+nodes:
+  u: {t: "Requests", s: "", k: actor}
+  b: {t: "Bucket", c: disk, k: strip, cells: "a|b|c"}
+  m: {t: "CloudTrail, changes to buckets", s: "always on, 90 days", c: mem, k: strip, cells: "."}
+  d: {t: "CloudTrail, events of objects", s: "off", c: ghost, k: strip, cells: "."}
+  l: {t: "Server access log", s: "off", c: ghost, k: strip, cells: "."}
+steps:
+- {t: "Somebody changes the policy of the bucket. That is always recorded. [[C|immutable record of the past 90 days of recorded management events]]", on: "u b m", fl: "u>b b>m", set: {u: {s: "PutBucketPolicy"}, m: {cells: "policy, by Kim+"}}}
+- {t: "Somebody reads object a. Nobody writes that down. [[I|By default, CloudTrail doesn't log data events.]]", on: "u b d l", fl: "u>b", set: {u: {s: "GET a"}, b: {cells: "a^|b|c"}}}
+- {t: "Now both logs are turned on, and somebody reads b. [[I|You can log data events for the Amazon S3 resource types]]", on: "u b d l", fl: "u>b b>d b>l", set: {u: {s: "GET b"}, b: {cells: "a|b^|c"}, d: {s: "on", c: disk, cells: "GET b, by Kim+"}, l: {s: "on", c: disk, cells: "."}}}
+- {t: "The line in the access log comes hours later, and now and then one is missing. [[L|Although log records are rarely lost or duplicated, be aware that server logging is not meant to be a complete accounting of all requests.]]", on: "l", set: {l: {cells: "GET b, 200, 31 ms"}}}

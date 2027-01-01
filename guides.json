@@ -47,6 +47,18 @@
       "settings": "settings.json",
       "settings_word": "settings",
       "settings_link": "#setting-{slug}"
+    },
+    {
+      "id": "s3",
+      "name": "Amazon S3",
+      "brand": "Amazon S3 internals atlas",
+      "covers": "Amazon S3 from the request to the disk: index, storage servers, durability, file clients, storage classes and tables.",
+      "color": "#a3e070",
+      "ink": "#16200d",
+      "scene": "soft-updates",
+      "settings": "settings.json",
+      "settings_word": "settings",
+      "settings_link": "#setting-{slug}"
     }
   ],
   "elsewhere": [

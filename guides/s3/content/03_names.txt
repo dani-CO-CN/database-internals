@@ -1,0 +1,224 @@
+@ buckets | Buckets | Names and objects
+sum: **A bucket is a container with a name, a Region and a set of rules. It can hold any number of objects.** Its name belongs to you only as long as the bucket exists, unless you create it in the namespace of your account. [[W|A bucket is a container for objects.]] [[R|There is no max bucket size or limit to the number of objects that you can store in a bucket.]] [[U|When a bucket owner deletes their bucket, the bucket name becomes available again in the global namespace for anyone to re-create.]] [[N|These bucket names can only ever be used by your account.]]
+src: W=u:Welcome R=u:BucketRestrictions U=u:UsingBucket N=u:gpbucketnamespaces S=h:simplicity G=u:security-best-practices P=w:whitepapers/latest/aws-fault-isolation-boundaries/global-services K=u:object-keys
+rel: keys, control-plane, consistency-rules, endpoints, express, s3-tables, s3-vectors, public-access
+par: CreateBucketConfiguration.LocationConstraint, VersioningConfiguration.Status, x-amz-bucket-namespace
+# plain
+A bucket is less like a folder and more like a warehouse with its own address and its own house rules. Inside there are no smaller buckets. [[K|There is no hierarchy of subbuckets or subfolders.]] [[R|you can't create a bucket from within another bucket]]
+- **The rules apply to the whole house:** who may enter, whether old versions are kept, when things are thrown away. [[U|Amazon S3 supports various options for you to configure your general purpose bucket.]] [[U|You can define lifecycle rules for objects in your bucket that have a well-defined lifecycle.]]
+- **There are four kinds.** General purpose buckets are the normal ones. Directory buckets are for {express}, table buckets for {s3-tables}, vector buckets for {s3-vectors}. This guide means the normal kind if it says nothing else. [[W|Amazon S3 supports four types of buckets—general purpose buckets, directory buckets, table buckets, and vector buckets.]] [[W|General purpose buckets are recommended for most use cases and access patterns and are the original S3 bucket type.]]
+# ops
+- **A deleted name can be taken by a stranger.** If programs still write to it, they then send their data to somebody else. Empty the bucket and keep it, rather than delete it. [[N|Other accounts can also re-create bucket names that you previously deleted.]] [[G|We recommend that you empty the bucket and keep it.]]
+- **Or use the namespace of your account.** Such a name ends with the account number, the Region and `-an`. S3 rejects everybody else. [[N|a suffix that contains your 12-digit AWS Account ID, the AWS Region code, and ends with -an]] [[N|If another account attempts to create a bucket with your account regional suffix, the CreateBucket request will be rejected.]]
+- **10,000 buckets per account** are possible without asking. [[R|By default, you can create up to 10,000 general purpose buckets per AWS account.]]
+- **Name and Region are fixed for ever.** So is the owner. [[R|After you create a bucket, you can't change its name or Region.]] [[R|Bucket ownership is not transferable to another account.]]
+- **Do not guess names.** That a bucket has the name you expect does not prove that it is yours. [[N|You should not depend on specific bucket naming conventions for availability or security verification purposes.]]
+# dev
+- **Buckets are kept in a system of their own, Metabucket.** It is separate from the much larger index of objects. [[S|In S3, the bucket metadata system works differently from the much larger namespace that tracks object metadata in S3.]] [[S|That system, which we call “Metabucket”]]
+- **Why was the limit 100 for so long?** The engineers had worked on the number of objects, not of buckets. Then customers wanted to have buckets created by their programs. The system behind it was enlarged, and lists of buckets now come in pages. [[S|Historically, there has been a limit of 100 buckets per account in S3]] [[S|never really worried about customers scaling to large numbers of buckets]] [[S|They wanted buckets to become a programmatic construct.]] [[S|We also introduced a new paged version of the ListBuckets API call]]
+- **Creating and deleting needs `us-east-1`** in the standard partition, because the name must be unique everywhere. See {control-plane}. [[P|all calls to the CreateBucket and DeleteBucket APIs depend on us-east-1 in the aws partition to help make sure name uniqueness]]
+- **Lists of buckets can be out of date.** A bucket that was just deleted may still appear. [[W|If you delete a bucket and immediately list all buckets, the deleted bucket might still appear in the list.]]
+# scene
+rows: ["a x", "g", "n"]
+nodes:
+  a: {t: "You", s: "account 1111", k: actor}
+  x: {t: "A stranger", s: "account 9999", k: actor}
+  g: {t: "Global namespace", s: "one list for the whole partition", k: strip, cells: "logs|data-7|."}
+  n: {t: "Namespace of account 1111", s: "names end with -1111-eu-west-1-an", c: disk, k: strip, cells: ".|."}
+steps:
+- {t: "You create the bucket shop-logs. The name is now taken for everybody. [[U|that bucket name is unavailable for anyone else to create within partition]]", on: "a g", fl: "a>g", set: {g: {cells: "logs|data-7|shop-logs+"}}}
+- {t: "You delete it. The name is free again. [[U|the bucket name becomes available again in the global namespace for anyone to re-create]]", on: "a g", fl: "a>g", set: {g: {cells: "logs|data-7|shop-logs~"}}}
+- {t: "A stranger takes the name. Programs of yours that still write to shop-logs now write to the stranger. [[N|Other accounts can also re-create bucket names that you previously deleted.]]", on: "x g", fl: "x>g", set: {g: {cells: "logs|data-7|shop-logs*"}}}
+- {t: "In the namespace of your account that cannot happen. [[N|Only your account can create general purpose buckets in this namespace.]]", on: "a n", fl: "a>n", set: {n: {cells: "shop-logs+|."}}}
+- {t: "S3 rejects the stranger, even after you delete the bucket. [[N|These buckets can never be re-created by another account.]]", on: "x n", fl: "x>n", set: {x: {s: "rejected"}, n: {cells: "shop-logs~|."}}}
+
+@ keys | Keys and prefixes | Names and objects
+sum: **A key is one long text. There are no folders, although the slashes look like it.** A prefix is simply how a key begins. [[K|The Amazon S3 data model is a flat structure]] [[P|However, prefixes are not directories.]] [[T|A prefix is the set of leading characters in an object key name.]]
+src: K=u:object-keys P=u:using-prefixes T=u:optimizing-performance F=h:files L=u:ListingKeysUsingAPIs D=u:directory-buckets-overview A=a:ListObjectsV2
+rel: listing, partitions, objects-vs-files, copy-rename, buckets, mountpoint
+par:
+# plain
+On a shelf lie cards, sorted by what is written on them. One says `photos/2026/owl.jpg`. There is no box "photos" with a box "2026" in it. There are only cards that begin with the same letters. If you ask for all cards with `photos/`, somebody reads them out from the right place on. [[K|There is no hierarchy of subbuckets or subfolders.]] [[L|Keys are selected for listing by bucket and prefix.]]
+- **Any character can play the part of the slash.** You name it when you ask for the list. Some customers use several. [[P|There is nothing unique about the slash (/) character, but it is a very common prefix delimiter.]] [[F|there are a handful of customers who have built remarkable multi-dimensional naming structures that embed multiple different separators in the same paths]]
+- **A key may even end with a slash.** Then there is something that looks like a folder and has content. Programs that show S3 as a file system have trouble with that. See {mountpoint}. [[F|you can have objects that end with that same slash]] [[F|you can have a thing that looks like a directory but is a file]]
+# ops
+- **At most 1,024 bytes,** in UTF-8. Upper and lower case are different. [[K|encoded in UTF-8, with a maximum length of 1,024 bytes]] [[K|Object key names are case sensitive.]]
+- **Letters, digits and a few signs are safe.** Avoid `.` and `..` as a part between slashes. Many programs resolve them and then look for another key. [[K|The following character sets are generally safe for use in key names]] [[K|Many systems automatically resolve . and .. references, potentially changing the effective path]] [[K|we recommend avoiding period-only path segments in object key names]]
+- **Think about the beginning of the key early.** In a normal bucket you cannot change a key later, only copy the object. And S3 distributes load by the beginning of the key: {partitions}. [[T|You influence this through how you name your keys: spreading requests across many prefixes helps Amazon S3 partition more of them in parallel.]] [[F|S3 has no native rename operation]]
+- **Folders in the console are empty objects.** If you create one there, an object of zero bytes appears whose key ends with a slash. [[K|creating a zero-byte object with the folder prefix and delimiter value as the key]]
+# dev
+- **The slash means nothing to the index.** A prefix for the distribution of load can end anywhere, even in the middle of a word. Neat paths do not make anything faster. [[T|Amazon S3 does not treat the forward slash (/) as a special character, and a prefix does not need to end in /, so organizing keys into folder-like paths does not by itself increase your request rate.]]
+- **A flat space of names suits many clients at the same time.** A fast file system usually keeps all entries of a directory on one server, so that working in it is quick. S3 is built for a very large number of separate requests. Some "folders" there have billions of objects. [[F|The object namespace is completely flat and tends to optimize for very highly parallel point queries and updates.]] [[F|tend to co-locate all the metadata for a directory on a single host]] [[F|individual “directories” have billions of objects in them]]
+- **Directory buckets are the exception.** They have real directories, and `/` is the only separator. See {express}. [[D|Directory buckets use a hierarchical namespace that organizes objects into directories and lets individual directories scale horizontally as your workload grows.]] [[A|For directory buckets, / is the only supported delimiter.]]
+# scene
+rows: ["q", "k", "r"]
+nodes:
+  q: {t: "Question", s: "list everything", k: actor}
+  k: {t: "All keys of the bucket, sorted", k: strip, cells: "a.txt|img/1.png|img/2.png|img/old/3.png|notes/x|z.txt"}
+  r: {t: "Answer", k: strip, cells: ".|.|."}
+steps:
+- {t: "The bucket holds one flat, sorted list of names. [[K|The Amazon S3 data model is a flat structure]] [[L|List results are always returned in UTF-8 binary order.]]", on: "k"}
+- {t: "Which keys begin with img/ ? [[P|Searching by prefix limits the results to only those keys that begin with the specified prefix.]]", on: "q k", fl: "q>k", set: {q: {s: "prefix = img/"}, k: {cells: "a.txt|img/1.png^|img/2.png^|img/old/3.png^|notes/x|z.txt"}}}
+- {t: "Without a separator all three come back. [[L|Keys are selected for listing by bucket and prefix.]]", on: "k r", fl: "k>r", set: {r: {cells: "img/1.png|img/2.png|img/old/3.png"}}}
+- {t: "With the separator / S3 rolls up what lies deeper into one line. Now it looks like a folder. [[P|The delimiter causes a list operation to roll up all the keys that share a common prefix into a single summary list result.]]", on: "q r", fl: "k>r", set: {q: {s: "prefix = img/ and delimiter = /"}, r: {cells: "img/1.png|img/2.png|img/old/ ..."}}}
+- {t: "But nothing in the bucket is called img/old/. The folder exists only in the answer. [[K|you can infer logical hierarchy using key name prefixes and delimiters]]", on: "k", set: {k: {cells: "a.txt|img/1.png|img/2.png|img/old/3.png|notes/x|z.txt"}}}
+
+@ objects | Objects | Names and objects
+sum: **An object is a sequence of bytes with a name and notes about it. It is never changed, only replaced as a whole.** This simple rule is what much of S3 rests on. [[O|An object value can be any sequence of bytes.]] [[W|Objects consist of object data and metadata.]] [[F|The immutability of objects is an assumption that is cooked into APIs and applications.]]
+src: O=u:UsingObjects W=u:Welcome F=h:files M=u:UsingMetadata A=a:PutObject D=u:directory-buckets-objects-append
+rel: versioning, multipart, etag, copy-rename, objects-vs-files, express, conditional-requests
+par: x-amz-storage-class, Content-Type, x-amz-tagging, x-amz-meta-
+# plain
+A printed book cannot be corrected on page 80. You print a new edition. Whoever holds the old one still has a book without a mistake in the middle, and nobody ever sees half a correction. [[F|the idea of writing to the middle of an object while someone else is accessing it is more or less sacrilege]] [[W|you will get either the old data or the new data, but never partial or corrupt data]]
+- **The content** can be empty or up to 50 TB. To be exact, the limit is 53.7 TB: 10,000 {multipart|parts} of 5 GiB. [[O|Objects can range in size from zero to 50 TB.]] [[O|10,000 maximum parts x 5 GiB per part = 50,000 GiB (53.7 TB)]]
+- **The notes** are of several kinds, and only some of them can be changed later: [[M|Amazon S3 supports three types of custom object metadata: annotations, object tags, and user-defined metadata.]]
+  - System metadata. S3 keeps the date and the size itself, others, such as the storage class, you choose. [[M|Amazon S3 maintains object-creation date and size metadata]] [[M|such as the storage class configured for the object and whether the object has server-side encryption enabled]]
+  - Your own headers, `x-amz-meta-...`, up to 2 KB. They are fixed when the object is written. [[M|the user-defined metadata is limited to 2 KB in size]] [[M|After you upload the object, you can't modify this user-defined metadata.]]
+  - Tags: up to 10 pairs, which rules and policies can use. [[M|Each object can have up to 10 tags.]] [[M|You can use tags in IAM and bucket policies, S3 Lifecycle rules, and cost allocation reports.]]
+  - Annotations: texts of up to 1 MB, which you can add and delete at any time. [[M|Each annotation can store up to 1 MB of UTF-8 text]] [[M|You can create, retrieve, list, and delete annotations without modifying the object itself.]]
+# ops
+- **To change one byte or one header, you write the whole object again.** For a header a copy onto itself is enough, and the data does not have to travel to you. See {copy-rename}. [[A|You must put the entire object with updated metadata if you want to update some values.]] [[M|The only way to modify this metadata is to make a copy of the object and set the metadata.]]
+- **A growing log file is a poor fit.** Write many objects instead, one for each piece. Only directory buckets can append. See {express}. [[D|Appending data to objects is only supported for objects in directory buckets]] [[D|You can add data to the end of existing objects stored in the S3 Express One Zone storage class in directory buckets.]] [[F|writing to the middle of an object while someone else is accessing it is more or less sacrilege]]
+- **Everything is private** until you allow something. [[O|Your Amazon S3 resources (for example, buckets and objects) are private by default.]]
+# dev
+- **Programs rely on this rule.** They compare checksums, keep old versions and start work when an object appears. [[F|Tools will download and verify content hashes, they will use object versioning to preserve old copies.]] [[F|they often build sophisticated and complex workflows that are entirely anchored on the notifications that are associated with whole object creation]]
+- **Name, version and bucket lead to exactly one content.** AWS itself describes S3 as a map from these three to an object. [[W|So you can think of Amazon S3 as a basic data map between "bucket + key + version" and the object itself.]]
+- **A PUT is atomic.** The new content takes the place of the old one in a single step, whatever its size. [[W|Updates to a single key are atomic.]] [[A|Amazon S3 never adds partial objects]]
+# scene
+rows: ["w", "o", "r1 r2"]
+nodes:
+  w: {t: "Writer", s: "", k: actor}
+  o: {t: "price.csv", k: strip, c: disk, cells: "A|A|A|A|A"}
+  r1: {t: "Reader 1", k: strip, cells: ".|.|.|.|."}
+  r2: {t: "Reader 2", k: strip, cells: ".|.|.|.|."}
+steps:
+- {t: "Reader 1 starts to read the old content. [[W|you will get either the old data or the new data, but never partial or corrupt data]]", on: "r1 o", fl: "o>r1", set: {r1: {cells: "A|A|.|.|."}}}
+- {t: "Meanwhile somebody sends a new content. Nobody can see it yet. [[A|Amazon S3 never adds partial objects]]", on: "w", set: {w: {s: "sends B B B so far"}}}
+- {t: "The new object is complete. The name now leads to it, in one step. [[W|Updates to a single key are atomic.]]", on: "w o", fl: "w>o", set: {w: {s: "200 OK"}, o: {cells: "B|B|B|B|B"}}}
+- {t: "Reader 2 gets only new data. Reader 1 gets only old data. There is no mixture. [[W|you will get either the old data or the new data, but never partial or corrupt data]]", on: "r1 r2 o", fl: "o>r2", set: {r1: {cells: "A|A|A|A|A"}, r2: {cells: "B|B|B|B|B"}}}
+
+@ versioning | Versions and delete markers | Names and objects
+sum: **With versioning nothing is overwritten and nothing is deleted by a plain command. A new write adds a version, and a DELETE only puts a sign in front.** It is off at first. Once it was on, it can be paused, but never removed. [[V|If you overwrite an object, it results in a new object version in the bucket.]] [[V|if you delete an object, Amazon S3 inserts a delete marker instead of removing the object permanently]] [[V|After you version-enable a bucket, it can never return to an unversioned state.]]
+src: V=u:Versioning X=u:versioning-workflows M=u:DeleteMarker D=a:DeleteObject F=u:MultiFactorAuthenticationDelete C=u:conditional-writes O=u:object-lock S=u:AddingObjectstoVersionSuspendedBuckets A=a:PutObject R=u:ManagingDelMarkers
+rel: lifecycle, object-lock, consistency-rules, eleven-nines, replication, reclamation, objects
+par: VersioningConfiguration.Status, VersioningConfiguration.MFADelete, LifecycleConfiguration.Rules.NoncurrentVersionExpiration.NoncurrentDays
+# plain
+Each name has a pile of sheets. Whoever asks gets the sheet on top. A new version is laid on top. To delete means to lay on a sheet that says "gone". The old sheets still lie below, and if you take away the top one, everything is as before. [[X|By default, GET requests retrieve the most recently stored version.]] [[X|When you DELETE an object, all versions remain in the bucket, and Amazon S3 inserts a delete marker]]
+To destroy a sheet for good, you have to name it by its number. [[D|To permanently delete an object in a versioned bucket, you must include the object’s versionId in the request.]]
+# ops
+- **Without versioning a DELETE is final.** So is an overwrite. [[D|If bucket versioning is not enabled, the operation permanently deletes the object.]] [[C|Without the HTTP If-None-Match header, if you upload or copy an object with an identical key name in an unversioned or version-suspended bucket, the object is overwritten.]]
+- **Each version costs as much as a whole object.** S3 does not store differences. Changing a 1 GB object ten times leaves 10 GB. Let a {lifecycle} rule remove old versions. [[X|Each version of an object is the entire object; it is not a diff from the previous version.]] [[X|Thus, if you have three versions of an object stored, you are charged for three objects.]]
+- **Wait 15 minutes after you switch it on.** Until the setting has arrived everywhere, a new object can briefly answer with `404`. [[X|While this change is propagating, you may encounter intermittent HTTP 404 NoSuchKey errors for requests to objects created or updated after enabling versioning.]] [[X|We recommend that you wait for 15 minutes after enabling versioning before issuing write operations (PUT or DELETE) on objects in the bucket.]]
+- **Delete markers stay too.** Each one costs a little, as much as its key is long. [[M|Delete markers accrue a minimal charge for storage in Amazon S3.]] [[M|The storage size of a delete marker is equal to the size of the key name of the delete marker.]]
+- **Protect the final delete.** With MFA delete, destroying a version needs a code from a device. With {object-lock} in its strict mode nobody can do it before the time is up. [[F|the bucket owner must include two forms of authentication in any request to delete a version or change the versioning state of the bucket]] [[O|In compliance mode, a protected object version can't be overwritten or deleted by any user, including the root user in your AWS account.]]
+# dev
+- **Three states:** unversioned, enabled, suspended. Objects from the time before have the version `null`. If versioning is suspended, new objects get `null` again and replace each other, while numbered versions stay. [[V|Buckets can be in one of three states]] [[V|Objects that are stored in your bucket before you set the versioning state have a version ID of null.]] [[S|Amazon S3 automatically adds a null version ID to every subsequent object stored thereafter]] [[S|the added object overwrites the original null version]]
+- **The number says nothing.** It is an opaque text made by S3, without an order that you could rely on. [[X|Only Amazon S3 generates version IDs, and they cannot be edited.]] [[X|Version IDs are Unicode, UTF-8 encoded, URL-ready, opaque strings that are no more than 1,024 bytes long.]]
+- **Two writers at the same moment:** both versions are kept. One of them lies on top. [[A|if Amazon S3 receives multiple write requests for the same object simultaneously, it stores all versions of the objects]]
+- **A delete marker is a placeholder.** It has a key and a version number like an object, but no content and no access list. [[M|A delete marker has a key name (or key) and version ID like any other object.]] [[M|A delete marker doesn't have data associated with it.]] [[M|A delete marker isn't associated with an access control list (ACL) value.]]
+- **When is the space free?** Only when a version is deleted by its number or by a rule. What happens then on the disks is described in {reclamation}. [[D|Using this query parameter permanently deletes the version.]]
+# scene
+rows: ["u", "s", "a"]
+nodes:
+  u: {t: "Command", s: "", k: actor}
+  s: {t: "photo.gif", s: "the newest version is on the left", c: disk, k: strip, cells: "v1"}
+  a: {t: "GET photo.gif", s: "returns v1", c: mem}
+steps:
+- {t: "A PUT with the same name adds a version. The old one stays. [[X|The original object (ID = 111111) remains in the bucket.]]", on: "u s a", fl: "u>s", set: {u: {s: "PUT"}, s: {cells: "v2+|v1"}, a: {s: "returns v2"}}}
+- {t: "A plain DELETE puts a marker on top. [[X|The delete marker becomes the current version of the object.]]", on: "u s", fl: "u>s", set: {u: {s: "DELETE"}, s: {cells: "marker*|v2|v1"}}}
+- {t: "Now a GET says 404, as if the object were gone. [[X|Performing a GET Object request when the current version is a delete marker returns a 404 Not Found error]]", on: "a s", fl: "s>a", set: {a: {s: "404 Not Found", c: ghost}}}
+- {t: "With the number, the old version can still be read. [[X|you can GET a noncurrent version of an object by specifying its version ID]]", on: "u a", fl: "s>a", set: {u: {s: "GET with versionId = v2"}, s: {cells: "marker*|v2^|v1"}, a: {s: "returns v2", c: mem}}}
+- {t: "Delete the marker itself, and the object is back. [[R|The effect of removing the delete marker is that a simple GET request will now retrieve the current version ID (121212) of the object.]]", on: "u s a", fl: "u>s", set: {u: {s: "DELETE the marker by its number"}, s: {cells: "v2|v1"}, a: {s: "returns v2"}}}
+- {t: "Delete a version by its number, and it is gone for good. [[D|Using this query parameter permanently deletes the version.]]", on: "u s", fl: "u>s", set: {u: {s: "DELETE with versionId = v1"}, s: {cells: "v2|v1~"}}}
+
+@ listing | Listing a bucket | Names and objects
+sum: **LIST walks through the sorted names and returns at most 1,000 per answer.** It sees every object whose PUT was confirmed before. For an overview of a very large bucket, S3 can write the list itself on a schedule. [[L|Each list keys response returns a page of up to 1,000 keys with an indicator indicating if the response is truncated.]] [[L|List results are always returned in UTF-8 binary order.]] [[W|The new object appears in the list.]] [[I|provides a scheduled alternative to the Amazon S3 synchronous List API operations]]
+src: L=u:ListingKeysUsingAPIs A=a:ListObjectsV2 W=u:Welcome I=u:storage-inventory C=h:consistency U=u:mpuoverview N=u:WhatsNew V=a:ListObjectVersions
+rel: keys, strong-consistency, index, metadata-tables, partitions, multipart
+par: prefix, delimiter, max-keys, continuation-token, start-after
+# plain
+Somebody reads out a very long list of names to you, in alphabetical order. After a thousand names there is a pause, and you get a slip that says where to go on. With the slip you ask for the next thousand. [[A|NextContinuationToken is sent when isTruncated is true, which means there are more keys in the bucket that can be listed.]] [[L|You send a series of list keys requests until you have received all the keys.]]
+# ops
+- **The size of the bucket hardly matters.** A page takes about as long in a bucket with a thousand keys as in one with a billion. What costs time is the number of pages. [[L|List performance is not substantially affected by the total number of keys in your bucket.]]
+- **One after the other is slow.** You need the slip from page 1 before you can ask for page 2. If you know how your keys begin, ask for several prefixes at the same time. [[A|ContinuationToken indicates to Amazon S3 that the list is being continued on this bucket with a token.]] [[L|In Amazon S3, keys can be listed by prefix.]]
+- **For a full overview of a large bucket** let S3 write the list: an inventory once a day or a week, or a table that is kept up to date. See {metadata-tables}. [[I|scheduled alternative to the Amazon S3 synchronous List API operation]] [[I|on a daily or weekly basis]]
+- **Unfinished uploads are not in the list.** Nor are old versions. Each has its own call. [[A|ListObjectsV2 doesn't return prefixes that are related only to in-progress multipart uploads]] [[U|Using the list multipart uploads operation, you can obtain a list of multipart uploads that are in progress.]] [[V|Returns metadata about all versions of the objects in a bucket.]]
+# dev
+- **Folders are made on the fly.** With a separator, all keys that go on behind it become one entry in `CommonPrefixes`. This entry counts as one of the 1,000. [[A|Causes keys that contain the same string between the prefix and the first occurrence of the delimiter to be rolled up into a single result element in the CommonPrefixes collection.]] [[A|When counting the total numbers of returns by this API operation, this group of keys is considered as one item.]]
+- **The same subsystem answers LIST, HEAD and the lookup for GET.** See {index}. [[C|This system is on the data path for GET, PUT, and DELETE requests, and is responsible for handling LIST and HEAD requests.]]
+- **LIST has been strongly consistent since December 2020.** Before that, an object that had just been written could be missing. Programs had to keep their own list. See {strong-consistency}. [[N|Strong consistency / Amazon S3 provides strong read-after-write consistency for PUT and DELETE requests]] [[W|The new object appears in the list.]] [[C|customers put in place their own application code to track consistency outside of S3 for their S3 usage]]
+- **Directory buckets do not sort.** There the order is not that of the alphabet. [[A|For directory buckets, ListObjectsV2 does not return objects in lexicographical order.]]
+# scene
+rows: ["c", "k", "p"]
+nodes:
+  c: {t: "Client", s: "", k: actor}
+  k: {t: "Sorted names", s: "in this example a page has three", k: strip, cells: "a|b|c|d|e|f|g|h"}
+  p: {t: "Page", k: strip, cells: ".|.|.|."}
+steps:
+- {t: "The client asks for the beginning of the list. [[A|Returns some or all (up to 1,000) of the objects in a bucket with each request.]]", on: "c k", fl: "c>k", set: {k: {cells: "a^|b^|c^|d|e|f|g|h"}}}
+- {t: "The first page comes with a token, because there is more. [[A|NextContinuationToken is sent when isTruncated is true]]", on: "p c", fl: "k>p p>c", set: {p: {cells: "a|b|c|token"}}}
+- {t: "With the token the next request goes on at the right place. [[A|The next list requests to Amazon S3 can be continued with this NextContinuationToken.]]", on: "c k p", fl: "c>k k>p", set: {k: {cells: "a|b|c|d^|e^|f^|g|h"}, p: {cells: "d|e|f|token"}}}
+- {t: "Meanwhile somebody writes the object bb. The list has already passed this place. It shows up only in a new walk. [[L|List results are always returned in UTF-8 binary order.]]", on: "k", set: {k: {cells: "a|b|bb*|c|d|e|f|g|h"}}}
+- {t: "The last page has no token. The list is complete. [[L|an indicator indicating if the response is truncated]]", on: "c p", fl: "c>k k>p", set: {k: {cells: "a|b|bb|c|d|e|f|g^|h^"}, p: {cells: "g|h|.|."}}}
+
+@ etag | The ETag | Names and objects
+sum: **The ETag is a short text that changes whenever the content changes. It tells you whether you still have the same content.** It is often, but not always, the MD5 sum of the data. So do not use it to check the content. [[O|The entity tag is a hash of the object.]] [[O|The ETag may or may not be an MD5 digest of the object data.]] [[C|An object's ETag is a string that's unique to the object and reflects a change to the object's content.]]
+src: O=a:Object C=u:conditional-writes U=u:checking-object-integrity-upload A=a:GetObject M=u:mpuoverview R=r:rfc9110
+rel: conditional-requests, checksums, multipart, objects, encryption
+par: If-Match, If-None-Match
+# plain
+A parcel has a seal with a number. If the number is the same as last week, nobody has changed the content. But you cannot tell from the number what is in the parcel. [[O|The ETag reflects changes only to the contents of an object, not its metadata.]]
+# ops
+- **Good for: "has it changed?"** A cache sends the ETag it knows with `If-None-Match`. If nothing has changed, only a short `304` comes back. [[A|Return the object only if its entity tag (ETag) is different from the one specified in this header]]
+- **Good for: "only if nobody was faster".** A writer sends it with `If-Match`. See {conditional-requests}. [[C|With this header, Amazon S3 compares the provided ETag value with the ETag value of the object in S3.]]
+- **Not good for: "is my copy intact?"** With KMS encryption or after a {multipart} upload the ETag is not the MD5 sum of the data. Use {checksums} for this. [[O|encrypted by SSE-C or SSE-KMS, have ETags that are not an MD5 digest of their object data]] [[O|If an object is created by either the Multipart Upload or Part Copy operation, the ETag is not an MD5 digest, regardless of the method of encryption.]]
+- **The same file can have two ETags.** The number after the dash is the number of parts. If you upload the same data again with parts of another size, the ETag differs. [[U|During the final ETag creation step, Amazon S3 adds a dash with the total number of parts to the end.]]
+# dev
+- **How it comes about for several parts:** S3 takes the MD5 sum of each part, puts these sums one behind the other and takes the MD5 sum of that. Then it adds a dash and the number of parts. [[U|Amazon S3 concatenates the bytes for the MD5 digests together and then calculates the MD5 digest of these concatenated values.]]
+```text
+single PUT:   9e107d9d372bb6826bd81d3542a419d6
+three parts:  md5( md5(part 1) + md5(part 2) + md5(part 3) ) + "-3"
+```
+- **The idea comes from HTTP.** There an ETag is an opaque text that differs between two states of the same thing. What is inside is not for the client. [[R|An entity tag is an opaque validator for differentiating between multiple representations of the same resource]]
+- **Finishing an upload needs all of them.** The client keeps the ETag of each part and sends the list at the end. [[M|For each part upload, you must record the part number and the ETag value.]] [[M|You must include these values in the subsequent request to complete the multipart upload.]]
+# scene
+rows: ["p", "h", "e"]
+nodes:
+  p: {t: "Data", s: "one file", k: strip, cells: "part 1|part 2|part 3"}
+  h: {t: "MD5 sums", k: strip, cells: ".|.|."}
+  e: {t: "ETag", s: "", c: idle}
+steps:
+- {t: "Sent in one piece and without KMS, the ETag is the MD5 sum of the data. [[O|have ETags that are an MD5 digest of their object data]]", on: "p e", fl: "p>e", set: {h: {cells: "all: 9e10|.|."}, e: {s: "9e10"}}}
+- {t: "Sent in three parts, each part gets its own sum. [[U|Amazon S3 calculates the MD5 digest of each individual part as it is uploaded.]]", on: "p h", fl: "p>h", set: {h: {cells: "a1f3|77c0|e2b9"}, e: {s: ""}}}
+- {t: "The three sums are joined, and a sum is taken of them. The end -3 stands for three parts. [[U|Amazon S3 adds a dash with the total number of parts to the end]]", on: "h e", fl: "h>e", set: {e: {s: "5d41-3"}}}
+- {t: "The data is the same, but the ETag is another. So it says: changed or not, and nothing more. [[O|The ETag may or may not be an MD5 digest of the object data.]]", on: "p e", set: {e: {s: "5d41-3 is not 9e10"}}}
+
+@ copy-rename | Copying, and why there is no rename | Names and objects
+sum: **S3 can copy an object by itself, without the data passing through your computer. But it cannot rename one, except in directory buckets.** To rename means to copy and then delete, for each single object. [[A|Creates a copy of an object that is already stored in Amazon S3.]] [[F|Renames are expensive because S3 has no native rename operation, so renaming a directory means copying and deleting every object under that prefix.]] [[R|you can atomically rename an existing object in a directory bucket that uses the S3 Express One Zone storage class, without any data movement]]
+src: A=a:CopyObject F=h:files R=u:directory-buckets-objects-rename W=u:Welcome M=u:UsingMetadata L=a:CompleteMultipartUpload
+rel: keys, objects, multipart, express, s3-files, conditional-requests, objects-vs-files
+par: x-amz-copy-source, x-amz-metadata-directive, x-amz-rename-source
+# plain
+In a file system the name is a small card that points to the content. To rename, you write a new card. In S3 the name decides where the entry stands in the register. A new name is a new entry, and the normal way to get one is a copy. [[F|S3 has no native rename operation]] [[W|Every object in a bucket has exactly one key.]]
+# ops
+- **Do not build on "write first, then rename".** Many programs write to a temporary name and rename at the end, so that others see only complete results. In S3 a PUT does that already: the object appears complete or not at all. [[F|Many applications depend on the ability to do atomic file renames as a way of making a large change visible all at once.]] [[W|Updates to a single key are atomic.]]
+- **A "folder" with a million objects** needs a million copies and a million deletes. Between them others see a mixture. For large amounts use S3 Batch Operations. [[F|renaming a directory means copying and deleting every object under that prefix]] [[W|There is no way to make atomic updates across keys.]] [[W|You can use Batch Operations to perform operations such as Copy, Invoke AWS Lambda function, and Restore on millions or billions of objects.]]
+- **Read the answer of a copy to its end.** It can begin with `200 OK` and still contain an error. [[A|A 200 OK response can contain either a success or an error.]] [[A|If the error occurs during the copy operation, the error response is embedded in the 200 OK response.]]
+- **More than 5 GB** needs a {multipart} upload whose parts are copied. [[A|to copy an object greater than 5 GB, you must use the multipart upload Upload Part - Copy (UploadPartCopy) API]]
+# dev
+- **Why can a `200` contain an error?** Because S3 sends the first line before the work is done. AWS describes this for the end of a {multipart} upload: blanks keep the connection open, and the result follows in the body. [[L|After Amazon S3 begins processing the request, it sends an HTTP response header that specifies a 200 OK response.]] [[L|Amazon S3 periodically sends white space characters to keep the connection from timing out]] [[A|You always need to read the entire response body to check if the copy succeeds.]]
+- **A copy onto itself** is the way to change the headers or the storage class of an object. [[M|The only way to modify this metadata is to make a copy of the object and set the metadata.]] [[A|You can use the CopyObject action to change the storage class of an object that is already stored in Amazon S3]]
+- **Directory buckets have `RenameObject`.** It takes milliseconds, whatever the size, because no data is moved. With `If-None-Match: *` it does not replace an existing object. See {express}. [[R|The RenameObject operation is typically completed in milliseconds regardless of the size of the object.]] [[R|Amazon S3 returns a 412 Precondition Failed error if the object name already exists.]]
+- **A copy of up to 5 GB is a single atomic action.** [[A|You create a copy of your object up to 5 GB in size in a single atomic action using this API.]]
+# scene
+rows: ["c", "k", "d"]
+nodes:
+  c: {t: "Client", s: "rename tmp/ to done/", k: actor}
+  k: {t: "Names", k: strip, cells: "tmp/a|tmp/b|tmp/c|.|.|."}
+  d: {t: "Data", c: disk, k: strip, cells: "a|b|c|.|.|."}
+steps:
+- {t: "The client asks for a copy of the first object under its new name. S3 copies the data itself. [[A|Creates a copy of an object that is already stored in Amazon S3.]]", on: "c k d", fl: "c>k", set: {k: {cells: "tmp/a|tmp/b|tmp/c|done/a*|.|."}, d: {cells: "a^|b|c|a*|.|."}}}
+- {t: "Then it deletes the old one. This goes on object by object. [[F|copying and deleting every object under that prefix]]", on: "c k d", fl: "c>k", set: {k: {cells: "tmp/a~|tmp/b|tmp/c|done/a|.|."}, d: {cells: "a~|b|c|a|.|."}}}
+- {t: "Whoever looks now sees one object here and two there. There is no single moment for all. [[W|There is no way to make atomic updates across keys.]]", on: "k"}
+- {t: "At the end all data has been written a second time. [[F|Renames are expensive because S3 has no native rename operation]]", on: "k d", set: {k: {cells: "tmp/a~|tmp/b~|tmp/c~|done/a|done/b|done/c"}, d: {cells: "a~|b~|c~|a|b|c"}}}
+- {t: "In a directory bucket the same object gets a new name within milliseconds, and the data stays where it is. [[R|typically completed in milliseconds regardless of the size of the object]]", on: "k d", set: {c: {s: "RenameObject, directory bucket"}, k: {cells: "x/a~|x/b|x/c|y/a+|.|."}, d: {cells: "a|b|c|.|.|."}}}

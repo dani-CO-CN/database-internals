@@ -1,0 +1,165 @@
+@ index | The index: names, metadata, places | Index and consistency
+sum: **For every request S3 first looks into its index. It holds the metadata of each object and the place of its data.** The index is a system of its own, with a store below and caches above. What kind of database it is, the sources do not say. [[O|One of these subsystems, the index subsystem, manages the metadata and location information of all S3 objects in the region.]] [[O|This subsystem is necessary to serve all GET, LIST, PUT, and DELETE requests.]] [[C|Per-object metadata is stored within a discrete S3 subsystem.]] [[C|Our persistence tier uses a caching technology]] [[C|At the core of this system is a persistence tier that stores metadata.]]
+src: O=h:outage2017 C=h:consistency F=h:files P=p:shardstore T=u:optimizing-performance D=u:optimizing-performance-design-patterns L=u:ListingKeysUsingAPIs
+rel: strong-consistency, partitions, listing, fleets, outage-2017, keys, shardstore
+par:
+# plain
+A library with many millions of books is useless without its catalog. The catalog says on which shelf a book stands. Without it the books are still there, but nobody finds them. [[D|Amazon S3 maps bucket and object names to the object data associated with them.]] [[O|This subsystem is necessary to serve all GET, LIST, PUT, and DELETE requests.]]
+- **What is in an entry:** the metadata of the object and where its data lies. The data itself lies elsewhere. [[O|manages the metadata and location information of all S3 objects in the region]]
+- **Who asks it:** GET, PUT and DELETE look something up or change something. LIST and HEAD are answered from the index alone. [[C|This system is on the data path for GET, PUT, and DELETE requests, and is responsible for handling LIST and HEAD requests.]]
+# ops
+- **Your key decides where the entry lies.** The index is divided by the beginnings of the keys. If very many requests meet the same beginning, they meet the same part. See {partitions}. [[T|A partitioned prefix is a prefix whose keys Amazon S3 has assigned to their own partition as traffic to those keys grows.]]
+- **Small objects are work for the index too.** Each request needs an entry, whether the object has one byte or 5 GB. The limits are counted in requests, not in bytes. [[T|Amazon S3 supports at least 3,500 PUT/COPY/POST/DELETE or 11,000 GET/HEAD requests per second per partitioned prefix]] [[O|This subsystem is necessary to serve all GET, LIST, PUT, and DELETE requests.]]
+# dev
+- **Two layers.** Below, a store that keeps the entries. Above it, caches, so that most questions need not go down. The caches were built so that requests go on even if a part of them fails. [[C|At the core of this system is a persistence tier that stores metadata.]] [[C|Our persistence tier uses a caching technology that is designed to be highly resilient.]] [[C|S3 requests should still succeed even if infrastructure supporting the cache becomes impaired.]]
+- **The caches were the reason for old answers.** A write could go through one part of the cache and a read through another. How this was solved is told in {strong-consistency}. [[C|on rare occasions, writes might flow through one part of cache infrastructure while reads end up querying another]] [[C|This was the primary source of S3’s eventual consistency.]]
+- **The store knows the order of the changes to each object.** This came with new logic for copies inside the store. Event messages and fast replication are built on the same logic. See {events} and {replication}. [[C|This new replication logic allows us to reason about the “order of operations” per-object in S3.]] [[C|acts as a building block for our at-least-once event notification delivery system and our Replication Time Control feature]]
+- **Built for very many separate questions.** The space of names is flat. There is no directory whose entry would have to be locked or updated for each new object. [[F|The object namespace is completely flat and tends to optimize for very highly parallel point queries and updates.]]
+- **From here to the disk** it goes on with shard numbers. Each storage server has a small index of its own that leads from a shard number to a place on the disk. See {shardstore}. [[P|Customer requests are mapped to shard identifiers by S3's metadata subsystem [53].]]
+- **Still open:** how an entry looks, and how the store below the cache works inside. The sources name only its task. [[C|At the core of this system is a persistence tier that stores metadata.]]
+# scene
+rows: ["q", "c", "p", "s"]
+nodes:
+  q: {t: "Requests", s: "", k: actor}
+  c: {t: "Cache of the index", c: mem, k: strip, cells: "a/1|b/7|."}
+  p: {t: "Store of the index", s: "all names, in order", c: disk, k: strip, cells: "a/1|a/2|b/7|c/3|."}
+  s: {t: "Storage servers", s: "the data", c: disk, k: strip, cells: "a/1|a/2|b/7|c/3|."}
+steps:
+- {t: "HEAD a/1. The entry is in the cache. The storage servers are not asked at all. [[C|is responsible for handling LIST and HEAD requests]]", on: "q c", fl: "q>c", set: {q: {s: "HEAD a/1"}, c: {cells: "a/1^|b/7|."}}}
+- {t: "GET c/3. The cache does not have it, so the store below is asked. [[C|read from the persistence tier]]", on: "q c p", fl: "q>c c>p", set: {q: {s: "GET c/3"}, c: {cells: "a/1|b/7|c/3^"}, p: {cells: "a/1|a/2|b/7|c/3^|."}}}
+- {t: "Now the place is known, and the data can be fetched. [[O|manages the metadata and location information of all S3 objects in the region]]", on: "c s", fl: "c>s", set: {s: {cells: "a/1|a/2|b/7|c/3^|."}}}
+- {t: "PUT d/9. The data gets a place, and the index gets a new entry. Without it nobody could find the data. [[O|The placement subsystem is used during PUT requests to allocate storage for new objects.]] [[O|manages the metadata and location information of all S3 objects in the region]]", on: "q p s", fl: "q>c c>p", set: {q: {s: "PUT d/9"}, s: {cells: "a/1|a/2|b/7|c/3|d/9+"}, p: {cells: "a/1|a/2|b/7|c/3|d/9+"}, c: {cells: "a/1|b/7|c/3"}}}
+- {t: "LIST goes through the names of the index, in order. [[L|List results are always returned in UTF-8 binary order.]]", on: "q p", fl: "q>c c>p", set: {q: {s: "LIST"}, p: {cells: "a/1^|a/2^|b/7^|c/3^|d/9^"}}}
+
+@ strong-consistency | Strong consistency: cache and witness | Index and consistency
+sum: **After a confirmed write every read sees the new state. Yet S3 still answers from caches. A small extra service, the witness, hears of every write and says whether a cached entry still holds.** [[C|We introduced a new component into the S3 metadata subsystem]] [[C|This component acts as a witness to writes, notified every time an object changes.]] [[W|Any read (GET or LIST request) that is initiated following the receipt of a successful PUT response will return the data written by the PUT request.]]
+src: C=h:consistency W=u:Welcome N=u:WhatsNew S=h:simplicity
+rel: index, consistency-rules, conditional-requests, listing, correctness, life-of-a-get
+par:
+# plain
+Several clerks each have a copy of the price list. If a price changes, one of them might go on reading from the old copy. To look into the original every time would be slow. So there is a board on the wall. Whoever changes a price writes on it: "42 is new". Each clerk glances at the board before answering. If nothing is there about the number, the copy is good. [[C|acts like a read barrier during read operations allowing the cache to learn if its view of an object is stale]]
+Until the end of 2020 there was no board. Then it could happen, in rare cases, that S3 returned an old version of an object. [[C|sometimes an API call would return an older version of an object that had not fully propagated throughout all the nodes in the system yet]] [[N|Strong consistency / Amazon S3 provides strong read-after-write consistency for PUT and DELETE requests]]
+# ops
+- **It applies to all objects, in every Region, at no extra price.** You do not switch anything on. [[C|we wanted strong consistency with no additional cost, applied to every new and existing object, and with no performance or availability tradeoffs]] [[W|in all AWS Regions]]
+- **Old workarounds can go.** Programs used to keep a second list in a database to know what should be there. That is no longer needed for S3 itself. [[C|Netflix open sourced s3mper, which used Amazon DynamoDB as a consistent store to identify those rare cases that S3 would serve an inconsistent response]] [[S|builders spoke about deleting code and simplifying their systems]]
+- **It applies to S3, not to caches in front of it.** Your browser, a CDN or {mountpoint-cache} can still show something old. And the settings of a bucket follow other rules: {consistency-rules}. [[W|Bucket configurations have an eventual consistency model.]]
+# dev
+- **Why not simply without a cache?** It would have been correct but slower. AWS did not want to pay that price. [[C|One early consideration for delivering strong consistency was to bypass our caching infrastructure and send requests directly to the persistence layer.]] [[C|But this wouldn’t meet our bar for no tradeoffs on performance.]]
+- **The model is the processor.** There, several cores have caches of the same memory and agree through a protocol. S3 needed the same for its caches of metadata. [[C|To keep values properly synchronized across cores, CPUs implement cache coherence protocols.]] [[C|a cache coherence protocol for our metadata caches that allowed strong consistency for all requests]]
+- **The base is an order for each object.** The store below the cache can say which of two changes to an object came first. [[C|This new replication logic allows us to reason about the “order of operations” per-object in S3.]] [[C|This is the core piece of our cache coherency protocol.]]
+- **The witness knows very little,** and only in memory. So it is fast, and a failed one can be replaced quickly, without copying a large state first. [[C|they often only need to track a little bit of state, in-memory, without needing to go to disk]] [[C|Because the consistency witness tracks minimal state and only in-memory, we are able to replace them quickly without waiting for lengthy state transfers.]]
+- **If the entry is old,** it is thrown out of the cache and read from the store. [[C|The cached value can be served if it’s not stale, or invalidated and read from the persistence tier if it is stale.]]
+- **Checked with proofs.** With many writers on the same object there are more orders than anybody can test. So AWS proved the algorithm, checked models of it, and also checked the code that runs. See {correctness}. [[C|There are countless interleavings of operations and intermediate states]] [[C|deductive proofs of our proposed cache coherence algorithm, model checking to formalize our consistency design and to demonstrate its correctness, and we expanded on our model checking to examine actual runnable code]]
+# scene
+rows: ["w r", "c1 c2", "v", "p"]
+nodes:
+  w: {t: "Writer", k: actor}
+  r: {t: "Reader", k: actor}
+  c1: {t: "Cache 1", c: mem, k: strip, cells: "red"}
+  c2: {t: "Cache 2", c: mem, k: strip, cells: "red"}
+  v: {t: "Witness", s: "in memory only", k: strip, cells: "nothing new"}
+  p: {t: "Store of the index", c: disk, k: strip, cells: "red"}
+steps:
+- {t: "The color of an object is red. Both caches know it. [[C|Our persistence tier uses a caching technology]]", on: "c1 c2 p"}
+- {t: "A writer changes it to blue. This goes through cache 1. Cache 2 hears nothing of it. [[C|writes might flow through one part of cache infrastructure while reads end up querying another]]", on: "w c1 p", fl: "w>c1 c1>p", set: {c1: {cells: "blue"}, p: {cells: "blue+"}}}
+- {t: "But the witness is told about each change. Then the writer gets the answer. [[C|This component acts as a witness to writes, notified every time an object changes.]] [[W|initiated following the receipt of a successful PUT response will return the data written by the PUT request]]", on: "v w", fl: "p>v", set: {v: {cells: "changed: blue*"}, w: {s: "200 OK"}}}
+- {t: "A reader comes to cache 2. There it still says red. [[C|understand if the cache’s view of an object’s metadata was stale]]", on: "r c2", fl: "r>c2", set: {c2: {cells: "red^"}}}
+- {t: "Before it answers, the cache asks the witness. The entry is out of date. [[C|acts like a read barrier during read operations allowing the cache to learn if its view of an object is stale]]", on: "c2 v", fl: "c2>v v>c2", set: {c2: {cells: "red~"}}}
+- {t: "So the cache reads from the store. The reader gets blue. [[C|invalidated and read from the persistence tier if it is stale]]", on: "c2 p r", fl: "p>c2 c2>r", set: {c2: {cells: "blue"}, r: {s: "blue"}}}
+
+@ consistency-rules | What is guaranteed, and what is not | Index and consistency
+sum: **For one object the rule is simple: what is confirmed is visible to all. Over several objects there is no guarantee, and settings of a bucket arrive late.** If two people write at the same time, one of them wins silently. [[W|Any read (GET or LIST request) that is initiated following the receipt of a successful PUT response will return the data written by the PUT request.]] [[W|There is no way to make atomic updates across keys.]] [[W|Bucket configurations have an eventual consistency model.]] [[W|If two PUT requests are simultaneously made to the same key, the request with the latest timestamp wins.]]
+src: W=u:Welcome O=u:object-lock R=u:replication S=h:simplicity I=u:storage-inventory
+rel: strong-consistency, conditional-requests, versioning, control-plane, replication, objects, s3-tables
+par: If-Match, If-None-Match, VersioningConfiguration.Status
+# plain
+Think of a notice board with one sheet for each subject. Whoever pins up a new sheet takes the old one down in the same movement. Everybody who comes later sees the new one. But nobody can exchange two sheets at the same moment. And if two people come with a sheet at the same time, the second one covers the first. [[W|Updates to a single key are atomic.]] [[W|you will get either the old data or the new data, but never partial or corrupt data]]
+# ops
+- **Guaranteed for objects:** after the answer to a PUT every GET and LIST shows the new object. After a DELETE nobody sees the old one any more. This also holds for tags, access lists and metadata. [[W|The object does not appear in the listing.]] [[W|Amazon S3 does not return any data because the object has been deleted.]] [[W|object metadata (for example, the HEAD object) are strongly consistent]]
+- **Not guaranteed: who wins.** With two writes at the same time the order cannot be foreseen. It can be another one than the order of the answers. To know the result, read after both answers. [[W|the order in which Amazon S3 receives the requests and the order in which applications receive acknowledgments cannot be predicted]] [[W|The best way to determine the final value is to perform a read after both writes have been acknowledged.]]
+- **No locks.** If two programs must not get in each other's way, use {conditional-requests} or a lock of your own. {object-lock} sounds similar but is something else: it protects against deletion. [[W|Amazon S3 does not support object locking for concurrent writers.]] [[W|you must build an object-locking mechanism into your application]] [[O|S3 Object Lock can help prevent Amazon S3 objects from being deleted or overwritten for a fixed or variable amount of time, or indefinitely.]]
+- **Settings take time.** After you first switch versioning on, wait 15 minutes. A deleted bucket can still stand in the list. [[W|We recommend that you wait for 15 minutes after enabling versioning before issuing write operations]] [[W|If you delete a bucket and immediately list all buckets, the deleted bucket might still appear in the list.]]
+- **Copies arrive later.** A replica in another bucket or an inventory can be a little behind. See {replication} and {metadata-tables}. [[R|automatic, asynchronous copying of objects across Amazon S3 buckets]] [[I|These lists are eventually consistent (that is, a list might not include recently added or deleted objects).]]
+# dev
+- **Last writer wins** is the rule inside. "Last" means the time that S3 gives the request, not the time on your clock. [[W|Amazon S3 internally uses last-writer-wins semantics to determine which write takes precedence.]] [[W|the request with the latest timestamp wins]]
+- **Two writes count as simultaneous** if the second begins before the first is confirmed. [[W|W2 begins before W1 has received an acknowledgment]] [[W|Therefore, these writes are considered concurrent.]]
+- **Several objects as one change:** write all data objects under new names first. At the end write one small object that names them. The name of this last one is the switch. Table formats such as Iceberg work like this, see {s3-tables}. [[W|There is no way to make atomic updates across keys.]] [[W|Updates to a single key are atomic.]] [[S|It represents a table as a series of snapshot-based updates]]
+# scene
+rows: ["a b", "o", "r"]
+nodes:
+  a: {t: "Writer A", s: "", k: actor}
+  b: {t: "Writer B", s: "", k: actor}
+  o: {t: "color", s: "one object", c: disk, k: strip, cells: "red"}
+  r: {t: "Reader", s: "", k: actor}
+steps:
+- {t: "A writes green and has its answer. [[W|If a PUT request is successful, your data is safely stored.]]", on: "a o", fl: "a>o", set: {a: {s: "200 OK"}, o: {cells: "green"}}}
+- {t: "From now on every reader gets green, wherever it is. [[W|will return the data written by the PUT request]]", on: "r o", fl: "o>r", set: {r: {s: "green"}}}
+- {t: "B writes blue, but has no answer yet. A reader may now get green or blue. [[W|you will get either the old data or the new data]]", on: "b r", fl: "b>o", set: {b: {s: "waits"}, a: {s: ""}, o: {cells: "green|blue*"}, r: {s: "green or blue"}}}
+- {t: "Before B has its answer, A writes red. Now the two writes are simultaneous. [[W|these writes are considered concurrent]]", on: "a b o", fl: "a>o b>o", set: {a: {s: "waits"}, o: {cells: "green|blue*|red*"}}}
+- {t: "Both hear 200 OK. Only one has won, and neither of them knows which. [[W|Amazon S3 internally uses last-writer-wins semantics]]", on: "a b o", set: {a: {s: "200 OK"}, b: {s: "200 OK"}, o: {cells: "blue"}}}
+- {t: "Only a read after both answers tells. [[W|perform a read after both writes have been acknowledged]]", on: "r o", fl: "o>r", set: {r: {s: "blue"}}}
+
+@ conditional-requests | Writing only if nobody was faster | Index and consistency
+sum: **A write can carry a condition: only if the name is still free, or only if the object is still the one I know. S3 checks this at the moment of writing.** So many programs can share one object without overwriting each other, and without a lock server. [[C|The If-None-Match header prevents overwrites of existing data by validating that there's not an object with the same key name already in your bucket.]] [[C|With this header, Amazon S3 compares the provided ETag value with the ETag value of the object in S3.]] [[C|If the ETag values don't match, the operation fails.]]
+src: C=u:conditional-writes R=u:conditional-requests N=u:WhatsNew H=r:rfc9110 A=a:PutObject
+rel: etag, consistency-rules, strong-consistency, multipart, s3-tables, versioning
+par: If-Match, If-None-Match
+# plain
+You want to correct a document that others also work on. You note the number on its seal, make your copy and come back. At the counter you say: "Exchange it, but only if the seal still has this number." If somebody was faster, the clerk refuses. You take the new document and start again. Nobody's work is lost. [[R|This prevents unintentional overwrites on an object without knowing the state of its content.]]
+# ops
+- **Create only once:** `If-None-Match: *`. Of many programs that want to create the same object, exactly one succeeds. The others get `412`. On this a simple lock can be built. [[C|If multiple conditional writes or copies occur for the same object name, the first write operation to finish succeeds.]] [[C|Amazon S3 then fails subsequent writes with a 412 Precondition Failed response.]]
+- **Change only what I know:** `If-Match: "etag"`. Read, change, write back. On `412` begin again with a new read. [[C|If there's an existing object with the same key name and matching ETag, the write operation succeeds, resulting in a 200 OK response.]] [[C|If the ETag doesn't match, the write operation fails with a 412 Precondition Failed response.]]
+- **`409` is not `412`.** `409` means that another request got in the way at the same moment. For a PUT you can simply try again. A multipart upload has to be started anew. [[A|If a conflicting operation occurs during the upload S3 returns a 409 ConditionalRequestConflict response.]] [[C|When using conditional writes with PutObject, uploads may be retried after receiving a 409 Conflict error.]] [[C|the entire multipart upload must be re-initiated with CreateMultipartUpload to upload the object again after receiving a 409 Conflict error]]
+- **Force everybody to do it.** A bucket policy can reject writes without a condition. One program that forgets it would otherwise break the agreement for all. [[C|Bucket owners can use bucket policies to enforce conditional writes for uploaded objects.]]
+- **No extra price,** but a refused request is charged too. [[R|There is no additional charge for conditional reads, conditional writes or conditional deletes.]] [[R|You are only charged existing rates for the applicable requests, including for failed requests.]]
+# dev
+- **Since when:** "only if free" since August 2024, "only if unchanged" since November 2024, deletes in normal buckets since September 2025. [[N|For more information, see Conditional requests. / August 20, 2024]] [[N|For more information, see How to prevent object overwrites with conditional writes. / November 25, 2024]] [[N|For more information, see How to perform conditional deletes. / September 16, 2025]]
+- **The condition and the write are one step at the server.** A read before the write would leave a gap in which another program could write. [[C|check for the existence of an object during the WRITE operation]] [[H|prevent the "lost update" problem]]
+- **Only the newest version counts.** If a delete marker lies on top, the name counts as free. [[C|The HTTP If-None-Match header only applies to the current version of an object in a version bucket.]] [[C|if the current object version is a delete marker, the write operation succeeds]]
+- **Unfinished multipart uploads do not count.** The condition is checked when they are completed. So you may learn only after the last part that somebody was faster. [[C|Conditional writes do not consider any in-progress multipart uploads requests since those are not yet fully written objects.]]
+# scene
+rows: ["a b", "o", "n"]
+nodes:
+  a: {t: "Program A", s: "knows nothing yet", k: actor}
+  b: {t: "Program B", s: "knows nothing yet", k: actor}
+  o: {t: "stock.json", k: strip, c: disk, cells: "10 pieces"}
+  n: {t: "Its ETag", s: "e1", c: idle}
+steps:
+- {t: "Both read the stock and note the ETag. [[R|You can also limit an S3 operation to a specific ETag.]]", on: "a b o n", fl: "o>a o>b", set: {a: {s: "10 pieces, e1"}, b: {s: "10 pieces, e1"}}}
+- {t: "A sells one and writes 9, on the condition that the ETag is still e1. That is so. [[C|matching ETag, the write operation succeeds, resulting in a 200 OK response]]", on: "a o n", fl: "a>o", set: {a: {s: "9 pieces, 200 OK"}, o: {cells: "9 pieces+"}, n: {s: "e2"}}}
+- {t: "B has also sold one and wants to write 9, with the condition e1. But now it is e2. Refused. [[C|If the ETag doesn't match, the write operation fails with a 412 Precondition Failed response.]]", on: "b o n", fl: "b>o", set: {b: {s: "412 Precondition Failed"}, o: {cells: "9 pieces"}}}
+- {t: "B reads again and sees 9. [[C|check an object's entity tag (ETag) before writing an object]]", on: "b o", fl: "o>b", set: {b: {s: "9 pieces, e2"}}}
+- {t: "B writes 8 with the condition e2. No sale is lost. [[R|you can use conditional writes to check if an object's ETag is unchanged before updating the object]]", on: "b o n", fl: "b>o", set: {b: {s: "8 pieces, 200 OK"}, o: {cells: "8 pieces+"}, n: {s: "e3"}}}
+
+@ partitions | Partitions, request rates and "Slow Down" | Index and consistency
+sum: **S3 divides the keys into partitions. Each one takes at least 3,500 writes or 11,000 reads per second. If you need more, S3 splits, but that takes time.** Until then some requests come back with `503 Slow Down`. [[T|Amazon S3 supports at least 3,500 PUT/COPY/POST/DELETE or 11,000 GET/HEAD requests per second per partitioned prefix and automatically scales to higher request rates as your traffic grows.]] [[T|Scaling of partitioned prefixes happens gradually and is not instantaneous.]] [[T|While Amazon S3 is scaling to your new higher request rate, you might see some 503 (Slow Down) errors.]]
+src: T=u:optimizing-performance D=u:optimizing-performance-design-patterns G=u:optimizing-performance-guidelines
+rel: keys, index, retries, express, heat, listing
+par:
+# plain
+An office has one counter for each group of names: A to F, G to M and so on. If suddenly everybody in town is called Miller, the queue at one counter grows while the others are idle. The office can open a second counter for "Mi". But it does that only after seeing for a while that it is worth it. [[T|A partition is a unit of resource that S3 attaches to a prefix to serve higher request rates.]] [[T|Amazon S3 scales for the prefixes that receive a high request rate.]]
+# ops
+- **The limit applies to each partition, not to the bucket.** A bucket whose keys begin in many different ways can take far more. [[T|11,000 GET/HEAD requests per second per partitioned prefix]] [[T|To get the highest request rates, distribute your requests across many prefixes rather than concentrating them on one.]]
+- **Folders do not help by themselves.** What counts is how the keys begin, not where the slashes are. [[T|organizing keys into folder-like paths does not by itself increase your request rate]]
+- **Dates at the front are the classic mistake.** All new keys of today begin with the same letters, and tomorrow the load moves on to a place that S3 has not prepared. Put a character from a hash first. With 16 possible characters the load spreads over 16 beginnings that stay the same. [[T|When your application sends a high request rate to keys with a prefix that previously received little or no traffic, requests might receive 503 (Slow Down) errors until Amazon S3 scales for it.]] [[D|Instead of sequential names like log-2024-01-01.txt, log-2024-01-02.txt, add a character from a hash of the key name to the beginning]] [[D|This spreads keys evenly across 16 prefixes and keeps traffic on the same set of prefixes over time, so Amazon S3 does not need to re-scale as your key names change.]]
+- **The price of it:** you can no longer list one day with one prefix, because its keys lie in 16 places. Do it only if you really need the rate. [[D|This spreads keys evenly across 16 prefixes]]
+- **On `503`, wait and try again,** longer each time. The SDKs do that for you. Raise the load slowly when you start something big. [[D|each AWS SDK implements automatic retry logic using exponential backoff]] [[D|gradually increase your traffic over time rather than immediately jumping to peak rates]]
+# dev
+- **S3 watches the load and splits by itself.** What you can do is choose the keys. [[T|automatically scales to higher request rates as your traffic grows]] [[T|You influence this through how you name your keys]]
+- **Why does it take time?** AWS says only that it optimizes its internal systems for the new pattern. The sources do not say what is moved there. [[D|Amazon S3 is optimizing its internal systems for your new request pattern]]
+- **The limit concerns names, not disks.** The data of one prefix lies spread over very many disks anyway. See {heat}. [[T|a prefix whose keys Amazon S3 has assigned to their own partition]]
+- **A `503` can be good news.** It can mean that S3 is just growing with you. If the errors stay although the load is even, look at the beginnings of your keys. [[T|These errors resolve when the scaling is complete.]] [[G|you can often gain valuable insights into which prefixes, keys, or buckets are getting the most throttling requests]]
+- **Directory buckets work differently** and are made for hundreds of thousands of requests per second. See {express}. [[D|designed for applications that require single-digit millisecond latencies and can support hundreds of thousands of requests per second]]
+# scene
+rows: ["r", "p1 p2", "g"]
+nodes:
+  r: {t: "Reads per second", s: "2,000, keys begin with 0 to f", k: actor}
+  p1: {t: "Partition 1", s: "all keys", c: mem, k: strip, cells: "0-f"}
+  p2: {t: "Partition 2", s: "", c: ghost, k: strip, cells: ".", hide: true}
+  g: {t: "Load of partition 1", k: gauge, v: 2, max: 22, m: [[11, "11,000"]], tone: disk}
+steps:
+- {t: "One partition is enough for this load. [[T|A partition is a unit of resource that S3 attaches to a prefix]]", on: "r p1 g", fl: "r>p1"}
+- {t: "The load jumps. One partition cannot take it. Some requests get 503 Slow Down. [[T|you might see some 503 (Slow Down) errors]]", on: "r p1 g", fl: "r>p1", set: {r: {s: "20,000, some get 503"}, g: {v: 20, tone: dirty}}}
+- {t: "The clients wait a little longer after each refusal and try again. [[D|Start with a short delay and gradually increase the wait time between retries.]]", on: "r", set: {r: {s: "waiting and trying again"}, g: {v: 14}}}
+- {t: "Meanwhile S3 divides the range of keys. [[T|Scaling of partitioned prefixes happens gradually]]", on: "p1 p2", fl: "p1>p2", show: "p2", set: {p1: {s: "half of the keys", cells: "0-7"}, p2: {s: "the other half", c: mem, cells: "8-f"}}}
+- {t: "Now the load fits, because the keys are spread evenly over both halves. [[T|These errors resolve when the scaling is complete.]]", on: "r p1 p2 g", fl: "r>p1 r>p2", set: {r: {s: "20,000, no errors"}, g: {v: 10, tone: disk}}}

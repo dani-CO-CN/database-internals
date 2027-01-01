@@ -1,0 +1,124 @@
+@ events | Events: S3 tells you what has changed | Data services
+sum: **S3 can send a message when an object is created, deleted or restored. It comes at least once, usually after seconds, and not always in the right order.** So the receiver must be able to stand messages that come twice or in the wrong order. [[N|Amazon S3 event notifications are designed to be delivered at least once.]] [[N|Typically, event notifications are delivered in seconds but can sometimes take a minute or longer.]] [[D|they aren't guaranteed to arrive in the same order that the events occurred]]
+src: N=u:EventNotifications D=u:notification-how-to-event-types-and-destinations S=u:notification-content-structure F=h:files
+rel: metadata-tables, replication, lifecycle, glacier, s3-files, audit-logs, versioning
+par: NotificationConfiguration.LambdaFunctionConfigurations.Events, NotificationConfiguration.QueueConfigurations.Events, NotificationConfiguration.EventBridgeConfiguration
+# plain
+A bell at the door instead of looking out every minute. Now and then it rings twice for the same visitor. So before you lay a place at the table, look whether the guest is already sitting there. [[D|On rare occasions, Amazon S3's retry mechanism might cause duplicate S3 Event Notifications for the same object event.]]
+S3 sends over 300 billion such messages each day, just to small programs that react to new objects. [[F|S3 sends over 300 billion event notifications every day just to serverless event listeners that process new objects!]]
+# ops
+- **Where do they go?** To a topic (SNS), a queue (SQS), a function (Lambda), or to EventBridge. [[N|Amazon Simple Notification Service (Amazon SNS) topics]] [[N|Amazon Simple Queue Service (Amazon SQS) queues]] [[D|it can publish the event to AWS Lambda and invoke your function in Lambda]] [[D|Supported event types for Amazon EventBridge]]
+- **Beware of the circle.** A function that reacts to new objects and writes into the same bucket calls itself, again and again, and you pay for it. Use two buckets, or a prefix for what comes in. [[N|If your notification writes to the same bucket that triggers the notification, it could cause an execution loop.]] [[N|To avoid this, use two buckets, or configure the trigger to only apply to a prefix used for incoming objects.]]
+- **Put a queue in between,** if your program may be down for a while. The messages are kept there until it is back. [[D|Amazon SQS offers reliable and scalable hosted queues for storing messages as they travel between computers.]] [[D|You can use Amazon SQS to transmit any volume of data without requiring other services to be always available.]]
+# dev
+- **How do you find the right order?** In messages about creating and deleting there is a `sequencer`, a hexadecimal number. For the same key, the larger one is the later. Keep the last one for each key and throw away what is smaller. [[S|If you compare the sequencer strings from two event notifications on the same object key, the event notification with the greater sequencer hexadecimal value is the event that occurred later.]] [[S|You can't use the sequencer key value to determine the order for events on different object keys.]]
+- **Take care when comparing:** the strings can have different lengths. Put zeros in front of the shorter one before you compare. [[S|The sequencer strings can be of different lengths.]] [[S|first left-pad the shorter value with zeros, and then do a lexicographical comparison]]
+- **This is not a replication stream.** The MongoDB and PostgreSQL guides on this site describe one log in which every change has its place. The messages of S3 have an order only within one key. What comes closest to a log is the journal table of {metadata-tables}. [[S|You can't use the sequencer key value to determine the order for events on different object keys.]]
+- **S3 uses these messages itself.** {replication|Replication} is built on them, and {s3-files} learns from them what has changed in the bucket. [[F|Systems like S3 Cross Region Replication (CRR) replicate data based on notifications that happen when objects are created or overwritten]]
+# scene
+rows: ["b", "m", "q", "d"]
+nodes:
+  b: {t: "Changes to report.csv", s: "", c: disk, k: strip, cells: "."}
+  m: {t: "Messages on their way", k: strip, cells: ".|.|."}
+  q: {t: "Receiver", s: "", k: actor}
+  d: {t: "Its own list", s: "last sequencer", c: mem, k: strip, cells: "report.csv|."}
+steps:
+- {t: "The object is written and then deleted shortly after. Each change gets a number. [[S|notifications from events that create objects (PUT requests) and delete objects contain a sequencer]]", on: "b m", fl: "b>m", set: {b: {cells: "PUT 5A|DELETE 5B"}, m: {cells: "PUT 5A|DELETE 5B"}}}
+- {t: "The second message overtakes the first. The receiver notes: deleted, 5B. [[S|Event notifications aren't guaranteed to arrive in the same order that the events occurred.]]", on: "m q d", fl: "m>q q>d", set: {m: {cells: "PUT 5A"}, q: {s: "DELETE 5B"}, d: {cells: "deleted|5B+"}}}
+- {t: "Now the older one arrives. 5A is smaller than 5B, so it is ignored. [[S|the event notification with the greater sequencer hexadecimal value is the event that occurred later]]", on: "m q d", fl: "m>q", set: {m: {cells: "."}, q: {s: "PUT 5A: too old"}}}
+- {t: "And the DELETE comes once more. 5B is already known. [[D|might cause duplicate S3 Event Notifications for the same object event]]", on: "q d", set: {q: {s: "DELETE 5B: already done"}}}
+
+@ metadata-tables | Metadata tables: asking the bucket with SQL | Data services
+sum: **A list of a billion objects takes a million requests. Instead, S3 can keep a table of everything that is in the bucket, and a second one of everything that has happened. You ask them with SQL.** [[M|automatically capturing metadata for objects in your general purpose buckets and storing it in read-only, fully managed Apache Iceberg tables that you can query]] [[L|Returns some or all (up to 1,000) of the objects in a bucket with each request.]]
+src: M=u:metadata-tables-overview J=u:metadata-tables-schema V=u:storage-inventory L=a:ListObjectsV2
+rel: listing, s3-tables, events, lifecycle, audit-logs, storage-classes
+par: MetadataConfiguration.JournalTableConfiguration, MetadataConfiguration.InventoryTableConfiguration.ConfigurationState, InventoryConfiguration.Schedule.Frequency
+# plain
+You could walk through the whole warehouse and write down what is there. By the time you are finished, the list is out of date. Or somebody at the door writes down what comes in and goes out, and a second person keeps the list of the stock from that. [[M|As objects are added to, updated, or removed from your general purpose buckets, S3 Metadata automatically refreshes the corresponding metadata tables to reflect the latest changes.]]
+# ops
+- **There are three ways to an overview,** and they differ in how fresh and how dear they are. [[V|which provides a scheduled alternative to the Amazon S3 synchronous List API operations]]
+  - Listing: always correct, but 1,000 names for each request. See {listing}. [[L|Returns some or all (up to 1,000) of the objects in a bucket with each request.]]
+  - Inventory: a file once a day or once a week. [[V|list your objects and their corresponding metadata on a daily or weekly basis]]
+  - Metadata tables: the list of the stock follows within an hour, the journal almost at once. [[M|updates to your objects are typically reflected in the live inventory table within one hour]] [[M|The journal table records changes made to your data in near real time]]
+- **What you can ask:** which objects lie in which class? Which are not encrypted with your key? Who deleted what last night? [[M|all objects stored in a particular storage class, all objects with certain tags, all objects that aren't encrypted with server-side encryption using AWS Key Management Service (AWS KMS) keys]] [[M|when an object is updated or deleted, and the AWS account that made the request]]
+- **Turn the journal on before you need it.** It knows nothing from the time before. [[M|The journal table captures metadata only for change events (such as uploads, updates, and deletes) that happen after you create your metadata table configuration.]]
+- **The first filling of the list** takes from 15 minutes to hours, and costs extra. [[M|Depending on the number of objects in your bucket, this process can take minutes (minimum 15 minutes) to hours.]] [[M|You're charged for backfilling your live inventory table.]]
+# dev
+- **The journal is a log of changes.** Each line is one change: created, metadata changed, deleted. `sequence_number` gives the order, but only within one key. [[J|CREATE records indicate that a new object (or a new version of the object) was written to the bucket.]] [[J|For a given bucket and key, a lexicographically larger sequence_number value implies that the record was introduced to the bucket more recently.]]
+- **The tables are Iceberg tables,** in a table bucket that belongs to AWS. What that means is told in {s3-tables}. Nobody but S3 can change them. [[M|Your metadata tables are stored in an AWS managed S3 table bucket]] [[M|can't be modified by any IAM principal outside of Amazon S3 itself]]
+- **S3 uses tables to describe itself.** The index from {index} is not what you ask here. The tables are a copy that follows later. [[M|Amazon S3 is designed to continuously update the metadata tables to reflect the latest changes to your data]]
+# scene
+rows: ["c", "b", "j", "i", "s"]
+nodes:
+  c: {t: "Changes", s: "", k: actor}
+  b: {t: "Bucket", c: disk, k: strip, cells: "a|b"}
+  j: {t: "Journal table", s: "what happened", c: mem, k: strip, cells: "."}
+  i: {t: "Live inventory table", s: "what is there", c: mem, k: strip, cells: "a|b"}
+  s: {t: "SQL", s: "", k: actor}
+steps:
+- {t: "c is uploaded, and a is deleted. [[M|As objects are added to, updated, or removed from your general purpose buckets]]", on: "c b", fl: "c>b", set: {c: {s: "PUT c, DELETE a"}, b: {cells: "b|c+"}}}
+- {t: "The journal gets two new lines soon after. [[M|The journal table records changes made to your data in near real time]]", on: "b j", fl: "b>j", set: {j: {cells: "CREATE c*|DELETE a*"}}}
+- {t: "Whoever asks for the stock now still sees the old one. [[M|typically reflected in the live inventory table within one hour]]", on: "s i", fl: "s>i", set: {s: {s: "what is there? a, b"}}}
+- {t: "Within about an hour the list has caught up. [[M|so that you can determine the latest state of your data]]", on: "j i s", set: {i: {cells: "b|c"}, s: {s: "what is there? b, c"}, j: {cells: "CREATE c|DELETE a"}}}
+- {t: "The journal still knows that a was deleted, and by which account. [[M|when an object is updated or deleted, and the AWS account that made the request]]", on: "s j", fl: "s>j", set: {s: {s: "who deleted a?"}}}
+
+@ s3-tables | S3 Tables: tables made of objects | Data services
+sum: **Objects cannot be changed, but tables must be. Apache Iceberg solves this: new data goes into new files, and a small metadata file says which files form the table now. S3 Tables does this as a service and cleans up as well.** [[H|Objects are simple and immutable, but tables are neither.]] [[H|It represents a table as a series of snapshot-based updates, where each snapshot summarizes a collection of mutations from the last version of the table.]] [[T|S3 continuously performs automatic maintenance operations, such as compaction, snapshot management, and unreferenced file removal]]
+src: T=u:s3-tables H=h:simplicity M=u:s3-tables-maintenance C=u:s3-tables-considerations
+rel: conditional-requests, metadata-tables, objects-vs-files, range-reads, reclamation, versioning
+par: If-Match
+# plain
+A loose-leaf folder with a table of contents. You never change a page. You put in new ones and write a new table of contents that says which pages count. Whoever still has the old contents in front of them reads the old state to the end, without being disturbed. [[H|small updates don’t require that the whole table be rewritten, and also that the table is effectively versioned]]
+# ops
+- **Many small writes make a table slow,** because each makes new small files. So files are put together in the background, into files of about 512 MB. With S3 Tables this is on from the start, and it costs extra. [[H|small snapshot-based updates have a tendency to produce a lot of fragmentation that can hurt table performance]] [[M|Compaction is enabled by default for all tables, with a default target file size of 512MB]] [[M|Compaction will incur additional costs.]]
+- **Old states are kept for five days,** unless you change it. After that you cannot go back to them. [[M|MaximumSnapshotAge (120 hours by default)]] [[M|Deletes of noncurrent objects are permanent with no way to recover these objects.]]
+- **Your own rules for keeping old states** do not belong into the properties of the table. S3 does not follow them, and its own cleaning then fails for the whole table. [[M|Snapshot management does not support retention values that you configure as Apache Iceberg table properties in the metadata.json file]] [[M|snapshot management will fail for the entire table regardless of the configured value]]
+# dev
+- **How is a change made visible all at once?** Everything is written first: data files, then the metadata. At the very end one pointer is moved to the new metadata, but only if nobody else has moved it. This is the same idea as `If-Match` in {conditional-requests}. [[C|Apache Iceberg uses an optimistic concurrency model along with conflict detection to arbitrate write transactions.]] [[H|we built APIs to help simplify table creation and snapshot commit operations]]
+- **Two writers:** one wins, and the other must try again on the new state. Even the cleaning up can be the other one. So build in retries. [[C|With optimistic concurrency, user and compaction transactions can conflict causing transactions to fail.]] [[C|It is recommended that your pipelines also use retry logic]]
+- **Does this remind you of something?** New data beside the old, one pointer that is switched, a cleaner for what nobody needs any more: this is how ShardStore works too, and Btrfs and ZFS. See {reclamation} and {no-file-system}. [[H|Iceberg and other open table formats like it are effectively storage systems in their own right]]
+- **What does S3 do better than you could?** It knows how the files of a table belong together, and sets rights for the whole table instead of for thousands of objects. [[H|by understanding how Iceberg laid out objects we were able to internally make performance optimizations to improve performance]] [[H|each table surfaces behind its own endpoint and is a resource from a policy perspective]]
+# scene
+rows: ["w", "p", "m1 m2", "d"]
+nodes:
+  w: {t: "Writer", s: "", k: actor}
+  p: {t: "Pointer of the table", s: "to snapshot 1"}
+  m1: {t: "Snapshot 1", s: "A, B", c: disk}
+  m2: {t: "Snapshot 2", s: "", c: ghost}
+  d: {t: "Data files", c: disk, k: strip, cells: "A|B|.|."}
+steps:
+- {t: "A reader follows the pointer to snapshot 1 and reads A and B. [[H|each snapshot summarizes a collection of mutations from the last version of the table]]", on: "p m1 d", fl: "p>m1 m1>d"}
+- {t: "A writer changes some rows of B. It writes a new file C and leaves B as it is. [[H|small updates don’t require that the whole table be rewritten]]", on: "w d", fl: "w>d", set: {w: {s: "change rows of B"}, d: {cells: "A|B|C+|."}}}
+- {t: "Then a new snapshot that counts A and C. Nobody sees it yet. [[H|Iceberg introduced a metadata layer]]", on: "w m2", fl: "w>m2", set: {m2: {s: "A, C", c: disk}}}
+- {t: "Last, the pointer is moved, if it still points to snapshot 1. [[C|optimistic concurrency model along with conflict detection]]", on: "w p m2", fl: "p>m2", set: {p: {s: "to snapshot 2"}, w: {s: "done"}}}
+- {t: "Days later snapshot 1 expires. B is needed by nobody any more and is deleted. [[M|When a snapshot expires, Amazon S3 marks any objects referenced only by that snapshot as noncurrent.]]", on: "m1 d", set: {m1: {s: "expired", c: ghost}, d: {cells: "A|B~|C|."}, w: {s: ""}}}
+
+@ s3-vectors | S3 Vectors: searching by meaning | Data services
+sum: **A vector is a long row of numbers that describes the meaning of a text or a picture. S3 Vectors stores such rows and finds the nearest ones to a question. An answer takes from about 100 milliseconds to a second, and you run no servers for it.** [[V|vectors are created as vector embeddings which are numerical representations that preserve semantic relationships between content (such as text, images, or audio) so similar items are positioned closer together]] [[V|delivers sub-second latency for infrequent queries and as low as 100 milliseconds for more frequent queries]] [[V|without provisioning any infrastructure]]
+src: V=u:s3-vectors Q=u:s3-vectors-query B=u:s3-vectors-best-practices F=h:files
+rel: s3-tables, metadata-tables, hard-disks, strong-consistency, encryption
+par:
+# plain
+On a map of the town similar shops stand close together. If you want to know what is like this shop, you only look around it. A vector gives each text a place on such a map, only with hundreds of directions instead of two. [[V|S3 Vectors can perform similarity searches based on semantic meaning through comparing how close vectors are to each other mathematically.]]
+# ops
+- **When does it fit?** With many vectors and not too many questions. One index takes hundreds of questions a second. If you need more, spread the vectors over several indexes. [[Q|This makes it highly cost-effective for workloads with infrequent queries.]] [[B|Your application can achieve hundreds of QueryVectors, GetVectors, or ListVectors requests per second per S3 vector index.]] [[B|consider configuring your application to divide vectors across multiple vector indexes when possible]]
+- **The result is not complete.** For most data it finds at least 90 percent of the truly nearest ones. Test it with your own data. [[Q|S3 Vectors delivers 90%+ average recall for most datasets.]] [[Q|we recommend conducting your own tests with representative data and queries]]
+- **Write in batches** of up to 500 vectors. For each index up to 2,500 vectors a second are possible. [[B|we recommend inserting and deleting vectors in large batches, up to the maximum batch size of 500 vectors per API request]] [[B|insert or delete up to 2,500 vectors per second per vector index]]
+# dev
+- **Why does S3 do this at all?** The engineers saw that the vectors often take more bytes than the texts they describe, and that the usual systems keep them in memory or on flash. [[F|the vectors themselves were often more bytes than the data being indexed, stored on media many times more expensive]] [[F|these systems stored indexes in memory or on SSD, running as compute clusters with live indices]]
+- **Why is the second question faster?** AWS speaks of cold and warm questions: under a second and about 100 milliseconds. How the index is built and what is kept ready, the sources do not say. [[Q|S3 Vectors delivers sub-second response times for cold queries]] [[Q|For warm queries, S3 Vectors can deliver response times as low as 100ms]]
+- **Writes are visible at once,** as with objects. [[V|Writes to S3 Vectors are strongly consistent, which means that you can immediately access the most recently added data.]]
+- **Filtering before or after the search?** In the mode ENHANCED, S3 first applies the filter and then searches only what is left. Otherwise a strict filter could leave you with very few hits. [[B|In ENHANCED mode, S3 Vectors applies your filter before the vector search, which keeps recall high even when filters match a small fraction of vectors]]
+- **The same model for both.** The question must be turned into numbers by the same program as the texts. Otherwise the two maps do not match. [[Q|you should use the same vector embedding model that was used to generate the initial vectors that are stored in the vector index]]
+# scene
+rows: ["q", "e", "v", "r"]
+nodes:
+  q: {t: "Question", s: "", k: actor}
+  e: {t: "Embedding model", s: "yours, outside of S3 Vectors"}
+  v: {t: "Vector index", s: "near means similar", c: disk, k: strip, cells: "cat|dog|. |car|truck"}
+  r: {t: "Answer", k: strip, c: mem, cells: "."}
+steps:
+- {t: "Texts are turned into numbers and stored. What is similar lies close together. [[V|so similar items are positioned closer together]]", on: "e v", fl: "e>v"}
+- {t: "\"Small pet\" is turned into numbers by the same model. [[Q|you should use the same vector embedding model]]", on: "q e", fl: "q>e", set: {q: {s: "small pet"}}}
+- {t: "S3 looks for the nearest ones. [[Q|the number of relevant results to return (the top K nearest neighbors)]]", on: "e v", fl: "e>v", set: {v: {cells: "cat^|dog^|. |car|truck"}}}
+- {t: "The nearest two come back, with their keys and, if you want, the distance. [[Q|You can optionally include the distance and metadata in the response.]]", on: "v r q", fl: "v>r r>q", set: {r: {cells: "cat|dog"}, v: {cells: "cat|dog|. |car|truck"}}}

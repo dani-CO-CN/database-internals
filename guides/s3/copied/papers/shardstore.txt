@@ -1,0 +1,175 @@
+# page 1
+
+It is developed and operated by a team of engineers whose changes are continuously deployed worldwide, and currently stores hundreds of petabytes of customer data as part of a gradual rollout.
+
+Our work has prevented 16 issues from reaching production, including subtle crash consistency and concurrency problems, and has been extended by non-formal-methods experts to check new features and properties as ShardStore has evolved.
+
+# page 2
+
+The reference models developed for ShardStore are small executable specifications (1% of the implementation code) that emphasize simplicity; for example, the reference model for a log-structured merge tree [41] implementation is a hash map.
+
+The ShardStore key-value store is used by S3 as a storage node.
+
+Each storage node stores shards of customer objects, which are replicated across multiple nodes for durability, and so storage nodes need not replicate their stored data internally.
+
+ShardStore is API-compatible with our existing storage node software, and so requests can be served by either ShardStore or our existing key-value stores.
+
+ShardStore presents a key-value store interface to the rest of the S3 system, where keys are shard identifiers and values are shards of customer object data.
+
+Customer requests are mapped to shard identifiers by S3's metadata subsystem [53].
+
+ShardStore's key-value store comprises a log-structured merge tree (LSM tree) [41] but with shard data stored outside the tree to reduce write amplification, similar to WiscKey [31].
+
+The LSM tree maps each shard identifier to a list of (pointers to) chunks, each of which is stored within an extent.
+
+Extents are contiguous regions of physical storage on a disk; a typical disk has tens of thousands of extents.
+
+ShardStore requires that writes within each extent are sequential, tracked by a write pointer defining the next valid write position, and so data on an extent cannot be immediately overwritten.
+
+Each extent has a reset operation to return the write pointer to the beginning of the extent and allow overwrites.
+
+# page 3
+
+Rather than centralizing all shard data in a single shared log on disk, ShardStore spreads shard data across extents.
+
+This approach gives us flexibility in placing each shard's data on disk to optimize for expected heat and access patterns (e.g., to minimize seek latency).
+
+However, the lack of a single log makes crash consistency more complex, as §2.2 describes.
+
+All persistent data is stored in chunks, including the backing storage for the LSM tree itself, as Fig. 1 shows.
+
+The chunk store offers PUT(data) → locator and GET(locator) → data interfaces, where locators are opaque chunk identifiers and used as pointers.
+
+A single shard comprises one or more chunks depending on its size.
+
+Because extents are append-only, deleting a shard cannot immediately recover the free space occupied by that shard's chunks.
+
+To recover and reuse free space, the chunk store has a reclamation background task that performs garbage collection.
+
+Reclamation selects an extent and scans it to find all chunks it stores.
+
+For each chunk, reclamation performs a reverse lookup in the index (the LSM tree); chunks that are still referenced in the index are evacuated to a new extent and their pointers updated in the index as Fig. 1b shows, while unreferenced chunks are simply dropped.
+
+Once the entire extent has been scanned, its write pointer is reset and it is available for reuse.
+
+Resetting an extent's write pointer makes all data on that extent unreadable even if not yet physically overwritten (ShardStore forbids reads beyond an extent's write pointer), and so the chunk store must enforce a crash-consistent ordering for chunk evacuations, index updates, and extent resets.
+
+Maintenance operations like LSM compaction can render these chunks unused.
+
+The free space those chunks occupy is reclaimed in the same way as above, except that the reverse lookup is into the LSM tree's metadata structure (stored on disk in a reserved metadata extent) that records locators of chunks currently in use by the tree.
+
+ShardStore runs on storage hosts with multiple HDDs.
+
+Each disk is an isolated failure domain and runs an independent key-value store.
+
+Clients interact with ShardStore through a shared RPC interface that steers requests to target disks based on shard IDs.
+
+The RPC interface provides the usual request-plane calls (put, get, delete) and control-plane operations for migration and repair.
+
+To support both zoned and conventional disks, ShardStore provides its own implementation of the extent append operation in terms of the write system call.
+
+It does this by tracking in memory a soft write pointer for each extent, internally translating extent appends to write system calls accordingly, and persisting the soft write pointer for each extent in a superblock flushed on a regular cadence.
+
+ShardStore uses a crash consistency approach inspired by soft updates [16].
+
+A soft updates implementation orchestrates the order in which writes are sent to disk to ensure that any crash state of the disk is consistent.
+
+Soft updates avoid the cost of redirecting writes through a write-ahead log and allow flexibility in physical placement of data on disk.
+
+Correctly implementing soft updates requires global reasoning about all possible orderings of writebacks to disk.
+
+To reduce this complexity, ShardStore's implementation specifies crash-consistent orderings declaratively, using a Dependency type to construct dependency graphs at run time that dictate valid write orderings.
+
+The contract for the append API is that the append will not be issued to disk until the input dependency has been persisted.
+
+ShardStore's IO scheduler ensures that writebacks respect these dependencies.
+
+# page 4
+
+Each put is only durable once both the shard data and the index entry that points to it are durable.
+
+Writing to each extent also requires updating the soft write pointers stored in the superblock.
+
+Dependencies also have an is_persistent operation that clients can use to poll the persistence of an operation.
+
+the shard data is chunked and written to an extent.
+
+the index entry for the put is flushed in the LSM tree.
+
+the metadata for the LSM tree is updated to point to the new on-disk index data.
+
+In addition to these writes, every time ShardStore appends to an extent it also updates the corresponding soft write pointer in the superblock (extent 0).
+
+The chunk store allocated the shard data chunks for puts #1 and #2 to the same extent on disk, so their writebacks can be coalesced into one IO by the scheduler, and thus their soft write pointer updates are combined into the same superblock update.
+
+Amazon S3 is designed for eleven nines of data durability, and replicates object data across multiple storage nodes, so single-node crash consistency issues do not cause data loss.
+
+We instead see crash consistency as reducing the cost and operational impact of storage node failures.
+
+Recovering from a crash that loses an entire storage node's data creates large amounts of repair network traffic and IO load across the storage node fleet.
+
+Crash consistency also ensures that the storage node recovers to a safe state after a crash, and so does not exhibit unexpected behavior that may require manual operator intervention.
+
+ShardStore is over 40,000 lines of code and changes frequently.
+
+# page 5
+
+For example, unit tests at ShardStore's API layer use the index reference model (a hash map) as a mock of the index component, rather than instantiating the real LSM tree.
+
+# page 6
+
+For each operation in the sequence, the test case applies the operation to both reference model and implementation, compares the output of each for equivalence, and then checks invariants that relate the two systems.
+
+we routinely run tens of millions of random test sequences before every ShardStore deployment
+
+# page 7
+
+Hard disks fail at a non-trivial rate [43], and at scale these failures must be handled automatically without operator intervention.
+
+Fail-stop crashes (e.g., power outages, kernel panics)
+
+Transient or permanent disk IO failures (e.g., HDD failures, timeouts)
+
+Resource exhaustion (e.g., out of memory or disk space)
+
+a Get operation with an injected IO error is allowed to fail by returning no data, but is never allowed to return the wrong data
+
+# page 8
+
+we expect ShardStore components to detect and fail operations that involve corruption even in the presence of IO errors (e.g., by validating checksums).
+
+persistence: if a dependency says an operation has persisted before a crash, it should be readable after a crash (unless superseded by a later persisted operation)
+
+The RebootType parameter controls which data in volatile memory is persisted to disk by the crash; for example, it can choose whether to flush the in-memory section of the LSM-tree, whether to flush the buffer cache, etc.
+
+Chunk data is framed on disk with a two-byte magic header ("M" below) and a random UUID, repeated on both ends to allow validating the chunk's length.
+
+# page 9
+
+Normally this reclamation would see the first chunk is corrupted because its leading and trailing UUIDs do not match, and so it would skip to the second chunk, which it can decode successfully.
+
+In that case, the reclamation will successfully decode that first chunk, and then skip over the second chunk because reclamation does not expect overlapping chunks.
+
+This was a subtle issue that involved a particular choice of random UUID to collide with the magic bytes, a chunk that was the right size to just barely spill onto a second page, and a crash that lost only the second page.
+
+In practice, a production storage system like ShardStore is highly concurrent, with each disk servicing several concurrent requests and background maintenance tasks (e.g., LSM tree compaction, buffer cache flushing, etc).
+
+For these tests, we developed and open-sourced the stateless model checker Shuttle [47], which implements randomized algorithms such as probabilistic concurrency testing [5].
+
+LSM tree compaction flushes the in-memory section of the index to disk, creating new chunks to be added to the metadata and removing chunks whose contents have been compacted
+
+# page 10
+
+The fix was to make compaction lock the extents it writes new chunks into until it can update the metadata to point to them.
+
+However, as a low-level system, ShardStore requires a small amount of unsafe Rust code, mostly for interacting with block devices.
+
+Both bit rot and transient failures can corrupt on-disk data, and so we treat data read from disk as untrusted.
+
+We proved that for any sequence of on-disk bytes (up to a size bound), our deserializers cannot panic (crash the thread) due to out of bounds accesses or other logic errors.
+
+# page 11
+
+Most issues related to data integrity—they could cause data to be lost or stored incorrectly—while one concurrency issue (#12) was an availability issue caused by a deadlock.
+
+As discussed in §4, our validation checks can miss bugs—their reporting success does not mean the code is correct, only that they could not find a bug.
