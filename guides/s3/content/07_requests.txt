@@ -1,0 +1,195 @@
+@ multipart | Uploads in parts | Requests and speed
+sum: **A large object is sent in up to 10,000 parts, in any order and at the same time. Only the last call makes an object of them.** If one part fails, only this part is sent again. [[M|Multipart upload allows you to upload a single object to Amazon S3 as a set of parts.]] [[M|You can upload these object parts independently, and in any order.]] [[M|If transmission of any part fails, you can retransmit that part without affecting other parts.]]
+src: M=u:mpuoverview Q=u:qfacts X=u:abort-mpu L=u:mpu-abort-incomplete-mpu-lifecycle-config C=a:CompleteMultipartUpload U=u:checking-object-integrity-upload G=u:optimizing-performance-guidelines S=u:upload-objects V=a:ListObjectsV2
+rel: life-of-a-put, etag, checksums, range-reads, client-library, lifecycle, objects, conditional-requests
+par: LifecycleConfiguration.Rules.AbortIncompleteMultipartUpload.DaysAfterInitiation, partNumber, uploadId
+# plain
+You move a wardrobe by taking it apart. The boards go in several cars. If one car breaks down, you send that board again and not the whole wardrobe. It is put together at the end, and only then is there a wardrobe. [[M|After all parts of your object are uploaded, Amazon S3 assembles them to create the object.]]
+- **Begin.** S3 gives you a number for the upload. [[M|Amazon S3 will then return a response with an upload ID, which is a unique identifier for your multipart upload.]]
+- **Send the parts.** Each has a number from 1 to 10,000, and for each one you get an ETag back. [[M|You can choose any part number between 1 and 10,000.]] [[M|For each part upload, you must record the part number and the ETag value.]]
+- **Complete.** You send the list of the parts. S3 puts them together in the order of their numbers. [[M|Amazon S3 creates an object by concatenating the parts in ascending order based on the part number]]
+# ops
+- **Clean up what was never finished.** An upload does not expire, and you pay for its parts even though no listing of objects shows them. Set a rule that removes unfinished uploads after some days, in every bucket. [[M|After you initiate a multipart upload, there is no expiry; you must explicitly complete or stop the multipart upload.]] [[X|You are billed for all storage associated with uploaded parts.]] [[V|ListObjectsV2 doesn't return prefixes that are related only to in-progress multipart uploads]] [[L|As a best practice, we recommend that you configure a lifecycle rule by using the AbortIncompleteMultipartUpload action to minimize your storage costs.]]
+- **From which size?** AWS advises parts from 100 MB on. Above 5 GB there is no other way. [[M|It's a best practice to use multipart upload for objects that are 100 MB or larger instead of uploading them in a single operation.]] [[S|With a single PUT operation, you can upload a single object up to 5 GB in size.]]
+- **The size of the parts limits the size of the object.** With 10,000 parts of 8 MiB you reach about 80 GB. For more, the parts must be larger. [[Q|Maximum number of parts per upload / 10,000]] [[Q|Maximum object size / 48.8 TiB]]
+- **Read in the same steps.** Later reads are fastest if they follow the borders of the parts. [[G|it’s a good practice to GET them in the same part sizes (or at least aligned to part boundaries) for best performance]]
+# dev
+- **Nothing is visible before the end.** If you never complete, no object is made. An older object under the same key stays as it is. [[X|If you don't send the complete multipart upload request successfully, S3 does not assemble the parts and does not create any object.]]
+- **Parts can now be read before the end,** if you ask for them by the upload. So a second program can start early. [[M|You can also read individual parts of an in-progress multipart upload before the full object finishes uploading]]
+- **Same number, new part.** If you send number 7 again, the older one is replaced. So repeating is harmless. [[M|if you upload a new part using the same part number as a previously uploaded part, the previously uploaded part gets overwritten]]
+- **The numbers may have gaps** (1, 5, 14), but not if you use composite checksums. [[M|The part number that you choose doesn’t need to be in a consecutive sequence (for example, it can be 1, 5, and 14).]] [[U|the multipart upload part numbers must be consecutive and begin with 1]]
+- **Complete can take minutes.** S3 begins its answer with 200 and sends spaces until it is done. Whether it worked stands in the body, not in the number. [[C|The processing of a CompleteMultipartUpload request could take several minutes to finalize.]] [[C|While processing is in progress, Amazon S3 periodically sends white space characters to keep the connection from timing out.]] [[C|a 200 OK response can contain either a success or an error]]
+- **Two uploads to the same key can run at once.** If the object must not replace another one, complete with `If-None-Match`. See {conditional-requests}. [[C|Uploads the object only if the object key name does not already exist in the bucket specified.]]
+# scene
+rows: ["c", "p", "k o"]
+nodes:
+  c: {t: "Your program", s: "", k: actor}
+  p: {t: "Parts of upload 42", s: "no object yet", c: disk, k: strip, cells: ".|.|.|."}
+  k: {t: "What a listing shows", k: strip, c: mem, cells: "."}
+  o: {t: "Object video.mp4", s: "does not exist", c: ghost}
+steps:
+- {t: "Begin. S3 answers with the number of the upload. [[M|return a response with an upload ID, which is a unique identifier for your multipart upload]]", on: "c p", fl: "c>p", set: {c: {s: "upload 42 begins"}}}
+- {t: "Four parts travel at the same time. Number 3 breaks off. [[M|You can upload parts in parallel to improve throughput.]]", on: "c p", fl: "c>p", set: {p: {cells: "1+|2+|3*|4+"}}}
+- {t: "Only number 3 is sent again. [[M|If transmission of any part fails, you can retransmit that part without affecting other parts.]]", on: "c p", fl: "c>p", set: {c: {s: "3 again"}, p: {cells: "1+|2+|3+|4+"}}}
+- {t: "If the program stopped now, the parts would stay and cost money, without an object. [[X|S3 does not assemble the parts and does not create any object]] [[X|You are billed for all storage associated with uploaded parts.]]", on: "p k o"}
+- {t: "Complete, with the list of parts. Now there is an object, all at once. [[M|Amazon S3 constructs the object from the uploaded parts, and you can access the object just as you would any other object in your bucket]]", on: "c p k o", fl: "c>p p>o", set: {c: {s: "complete"}, p: {s: "gone, now the object", cells: ".|.|.|."}, o: {s: "4 parts, one ETag", c: disk}, k: {cells: "video.mp4+"}}}
+
+@ range-reads | Reading pieces of an object | Requests and speed
+sum: **You can ask for any range of bytes instead of the whole object.** Two things rest on this: many connections can load one large object together, and a program can fetch just the part that it needs. [[G|Using the Range HTTP header in a GET Object request, you can fetch a byte-range from an object, transferring only the specified portion.]] [[G|You can use concurrent connections to Amazon S3 to fetch different byte ranges from within the same object.]]
+src: G=u:optimizing-performance-guidelines D=u:optimizing-performance-design-patterns A=a:GetObject R=r:rfc9110 K=c:source/s3_auto_ranged_get.c C=c:README.md B=h:bigsystem U=c:source/s3_util.c
+rel: life-of-a-get, multipart, client-library, hard-disks, conditional-requests, mountpoint, s3-tables
+par: Range, partNumber, If-Match
+# plain
+You do not have to copy a whole book to read page 312. And if you do want the whole book, ten people can copy ten pages each. [[G|This helps you achieve higher aggregate throughput versus a single whole-object request.]]
+# ops
+- **One connection has a limit, S3 has none for the number of connections.** So speed comes from many requests at once, not from one that is fast. [[C|There's a cap on the throughput of single S3 connection, the only way to go faster is multiple parallel connections.]] [[G|Amazon S3 doesn't have any limits for the number of connections made to your bucket.]]
+- **How many at once?** Measure one, and see which resource of your machine is nearest to its limit. If one request uses a quarter of the CPU, four are useful. [[D|if processing one request at a time leads to a CPU usage of 25 percent, it suggests that up to four concurrent requests can be accommodated]]
+- **Small ranges cost requests.** Each GET is counted, and each means movements of a disk arm. Many ranges of some KB are slow and expensive. Ranges of some MB are a good size. [[B|you can expect about 120 operations per second]] [[U|Default part size is 8 MiB to reach the best performance from the experiments we had.]]
+# dev
+- **The request** is plain HTTP: `Range: bytes=0-8388607`. The answer has the status 206 and says which bytes it holds. S3 takes one range for each request. [[R|The 206 (Partial Content) status code indicates that the server is successfully fulfilling a range request for the target resource]] [[A|Amazon S3 doesn't support retrieving multiple ranges of data per GET request.]]
+- **From the end:** `bytes=-65536` gives the last 64 KB. This suits files whose table of contents stands at the end: first read that, then only the parts you need. [[R|A client can refer to the last N bytes (N > 0) of the selected representation using a suffix-range.]]
+- **By part:** `partNumber=7` gives the bytes of part 7 as it was uploaded, without calculating. [[G|GET requests can directly address individual parts; for example, GET ?partNumber=N.]]
+- **The trap: the object can change between two ranges.** Then you put a file together from two objects. Send the ETag of the first answer as `If-Match` with all the others. If the object was replaced, you get 412 instead of a wrong piece. The client library from AWS does this by itself. [[A|Return the object only if its entity tag (ETag) is the same as the one specified in this header; otherwise, return a 412 Precondition Failed error.]] [[K|Add the if_match to the request]]
+# scene
+rows: ["c", "r1 r2 r3", "o", "m"]
+nodes:
+  c: {t: "Client", s: "wants all of it", k: actor}
+  r1: {t: "Connection 1"}
+  r2: {t: "Connection 2"}
+  r3: {t: "Connection 3"}
+  o: {t: "Object, ETag aa", c: disk, k: strip, cells: "0 to 8|8 to 16|16 to 24"}
+  m: {t: "Memory of the client", c: mem, k: strip, cells: ".|.|."}
+steps:
+- {t: "The client asks for three ranges over three connections. [[G|fetch different byte ranges from within the same object]]", on: "c r1 r2 r3", fl: "c>r1 c>r2 c>r3"}
+- {t: "All three are read at the same time. [[G|higher aggregate throughput versus a single whole-object request]]", on: "r1 r2 r3 o", fl: "r1>o r2>o r3>o", set: {o: {cells: "0 to 8^|8 to 16^|16 to 24^"}, m: {cells: "0 to 8|.|."}}}
+- {t: "Meanwhile somebody replaces the object. Connection 2 was broken and has to ask again. [[G|Fetching smaller ranges of a large object also allows your application to improve retry times when requests are interrupted.]]", on: "r2 o", set: {o: {t: "Object, ETag bb", cells: "new*|new*|new*"}, m: {cells: "0 to 8|.|16 to 24"}}}
+- {t: "It says: only if the ETag is still aa. S3 answers 412, and the client starts again instead of mixing old and new. [[A|Return the object only if its entity tag (ETag) is the same as the one specified in this header]]", on: "r2 o m", fl: "r2>o", set: {r2: {s: "If-Match aa: 412"}, m: {cells: ".|.|."}}}
+
+@ retries | Ask again, but wisely | Requests and speed
+sum: **Single requests to S3 can fail or take unusually long. That is normal in a system of this size, and the answer is to repeat them.** After an overload you wait longer each time. After a slow answer you repeat quickly. [[D|There are certain situations where an application receives a response from Amazon S3 indicating that a retry is necessary.]] [[D|For latency-sensitive applications, Amazon S3 advises tracking and aggressively retrying slower operations.]]
+src: G=u:optimizing-performance-guidelines D=u:optimizing-performance-design-patterns K=c:source/s3_client.c B=h:bigsystem W=u:Welcome H=r:rfc9110
+rel: heat, partitions, conditional-requests, client-library, endpoints, put-safe, multipart
+par: If-None-Match, If-Match
+# plain
+You call an office and nobody answers. Calling again at once is sensible: perhaps somebody was just out of the room. But if a voice says "all lines are busy", it is unwise if thousands of people all call again in the same second. Then you wait a little, and the next time a little longer. [[D|Start with a short delay and gradually increase the wait time between retries.]]
+# ops
+- **503 Slow Down is a message, not a breakdown.** S3 is adapting to your new load. Watch how many you get, and raise the load step by step. [[D|These responses are temporary and indicate that Amazon S3 is optimizing its internal systems for your new request pattern.]] [[D|gradually increase your traffic over time rather than immediately jumping to peak rates]]
+- **The SDKs repeat by themselves,** as a rule three attempts for each request. If you write your own client, you must do it. [[D|The AWS SDKs include built-in retry logic that handles this automatically with a default of 3 attempts per request]] [[D|If you are not using an AWS SDK, you should implement retry logic when receiving the HTTP 503 error.]]
+- **Rules of thumb for slow answers:** for small requests under 512 KB, repeat after 2 seconds, and a second time after 4 more. For large ones of different sizes, repeat the slowest 5 percent. [[D|When you make smaller requests (for example, less than 512 KB)]] [[D|we recommend issuing one retry after 2 seconds and a second retry after an additional 4 seconds]] [[D|we advise tracking the throughput being achieved and retrying the slowest 5 percent of the requests]]
+# dev
+- **Why does a repeat help?** The pieces of an object lie on several disks, and there are many ways to them. A slow answer often comes from one busy disk. The next attempt probably takes another way. [[G|a retried request is likely to take a different path and quickly succeed]] [[B|Unbalanced load stalls requests that are waiting on busy drives]] [[B|redundancy also helps manage heat]]
+- **Use a new connection and ask DNS again,** or you end at the same front server. [[D|When you retry a request, we recommend using a new connection to Amazon S3 and performing a fresh DNS lookup.]]
+- **What may be repeated without thinking?** Everything that only reads. PUT and DELETE too, as the same request twice has the same effect as once. But without versioning a repeated PUT can overwrite what somebody else wrote in between. With `If-None-Match` or `If-Match` a repeat is safe, but it can answer 412 although your own first attempt had worked: {conditional-requests}. [[H|PUT, DELETE, and safe request methods are idempotent]] [[W|Amazon S3 does not support object locking for concurrent writers.]]
+- **How the client library of AWS does it for uploads:** usually the answer comes 0.2 seconds after the last byte. About one in a thousand takes 5 seconds. So the client measures its own requests, sets a limit from that, and cuts off what takes too long. [[K|Typically, S3 responds to an upload in 0.2sec after the request is fully received.]] [[K|But occasionally (about 0.1%) it takes 5sec to respond.]] [[K|In these cases, it's much faster to cancel and resend the upload, vs waiting 5sec for the slow response.]]
+- **And it stops if that does not help.** If more than 1 percent are cut off, the limit is raised by a second. Above 5 seconds the client gives up cutting. Otherwise a slow computer would only make its own work worse. [[K|If timeout rate is larger than 1%, we increase the timeout value by 1 secs (If needed).]] [[K|Once the timeout value is larger than 5 secs, we stop the process.]] [[K|A slow computer would be better off waiting 5sec for the response, vs re-uploading the whole request.]]
+# scene
+rows: ["c", "w", "s", "l"]
+nodes:
+  c: {t: "Clients", s: "", k: actor}
+  w: {t: "Waiting time before the next try", k: gauge, v: 0, max: 8, m: [[1, "1 s"], [2, "2 s"], [4, "4 s"]], tone: idle}
+  s: {t: "S3", s: ""}
+  l: {t: "Load", k: gauge, v: 50, max: 100, m: [[80, "limit"]], tone: disk}
+steps:
+- {t: "The load jumps above what the partition can take at the moment. Some requests get 503. [[D|During the scaling process, you might receive HTTP 503 (Slow Down) responses.]]", on: "c s l", fl: "c>s", set: {s: {s: "503 Slow Down"}, l: {v: 95, tone: dirty}}}
+- {t: "If all clients repeated at once, the load would only grow. So they wait a little first. [[D|each AWS SDK implements automatic retry logic using exponential backoff]]", on: "c w", set: {c: {s: "wait"}, w: {v: 1}, l: {v: 85}}}
+- {t: "Still 503? Then twice as long. [[D|gradually increase the wait time between retries]]", on: "w s", set: {w: {v: 2}}}
+- {t: "Meanwhile S3 has spread the load. The requests go through. [[D|Once scaling is complete, your requests will be served without throttling.]]", on: "s l", set: {s: {s: "200"}, l: {v: 60, tone: disk}, w: {v: 0}, c: {s: ""}}}
+- {t: "Another case: no error, but one answer simply does not come. Here it is right to ask again soon, over a new connection. [[G|if the first request is slow, a retried request is likely to take a different path and quickly succeed]]", on: "c s", fl: "c>s", set: {c: {s: "2 s without an answer: again"}, s: {s: "another path"}}}
+
+@ client-library | What a fast client does | Requests and speed
+sum: **Much of the speed of S3 is made in the client. The S3 client of the AWS Common Runtime cuts each transfer into parts of 8 MiB, spreads them over many connections and many addresses, and puts them together again.** It is open source, it can be used from most SDKs, and {mountpoint} is built on it. [[E|The CRT is available through all AWS SDKs except Go and Rust.]] [[F|The AWS Common Runtime for interacting with S3 (Apache 2.0 license)]] [[R|Improves throughput by automatically splitting the request into part-sized chunks and performing parallel uploads/downloads of these chunks over multiple connections.]] [[U|Default part size is 8 MiB to reach the best performance from the experiments we had.]]
+src: R=c:README.md U=c:source/s3_util.c K=c:source/s3_client.c G=c:source/s3_auto_ranged_get.c M=c:docs/memory_aware_request_execution.md D=u:optimizing-performance-design-patterns E=u:s3-express-optimizing-performance F=m:README.md
+rel: range-reads, multipart, retries, mountpoint, endpoints, checksums
+par: x-amz-checksum-mode, Range
+# plain
+One water tap fills a bath slowly. Open a hundred taps, and the only question is how fast your drain is. The client opens as many taps as it thinks your line can take. [[D|This parallel download approach helps fully use your network interface card (NIC) capacity.]]
+# ops
+- **Tell it how fast your network is.** From the target in gigabits it calculates the number of connections: 100 Gbps means 250. Without a target it assumes 10 Gbps. [[K|num-connections-max = throughput-target-gbps / s_throughput_per_connection_gbps]] [[K|Magic value based on: match results of the previous algorithm, where throughput-target-gpbs of 100 resulted in 250 connections.]] [[U|const double g_default_throughput_target_gbps = 10.0;]]
+- **More speed needs more memory.** Every part on its way has a buffer. You can set an upper limit with `AWS_CRT_S3_MEMORY_LIMIT_IN_GIB`. It holds for each client, not for the process. [[M|The client creates buffers to hold data it is sending or receiving for each request and scaling requests in flight has direct impact on memory used.]] [[R|When nothing is set, the client sets a default memory limit based on the target throughput.]] [[R|Memory Limit - AWS_CRT_S3_MEMORY_LIMIT_IN_GIB and AWS_CRT_S3_MEMORY_LIMIT_IN_MB]] [[R|The limit applies per client.]]
+- **An interrupted download can leave holes.** When it writes to a file, the client puts each part in its place as it arrives. If you want a clean beginning instead, set `AWS_CRT_S3_ORDERED_DELIVERY`. That costs some speed. [[R|When nothing is set, a download to a file delivers out of object order (each part is written at its own offset as it arrives)]] [[R|Ordered Delivery - AWS_CRT_S3_ORDERED_DELIVERY]] [[R|Setting it means an interrupted download to a file leaves a valid prefix rather than a file with gaps, at the cost of parts waiting on the part ahead of them.]]
+# dev
+- **One large request becomes a "meta request".** It is split into many small ones, and each of these can be repeated alone. [[M|At the basic level, CRT S3 client starts with a meta request for operation like put or get, breaks it into smaller part-sized requests and executes those in parallel.]] [[R|Increases resilience by retrying individual failed chunks of a file transfer, eliminating the need to restart transfers from scratch after an intermittent error.]]
+- **How large is the object?** With the first ranged GET the client gets the first part and learns the size from the answer. So it saves a question. [[G|Doing a ranged get to discover the size of the object and get the first part]]
+- **More requests than connections:** for each connection, up to four requests are being prepared or finished, so that none stands idle. [[K|max-requests-in-flight = ideal-num-connections * s_max_requests_multiplier]] [[K|static const uint32_t s_max_requests_multiplier = 4;]]
+- **Many addresses.** The client keeps asking DNS and collects the addresses of S3, so that the load does not fall on one front server. [[R|DNS resolver continuously harvests Amazon S3 IP addresses.]] [[R|When load is spread across the S3 fleet, overall throughput more reliable than if all connections are going to a single IP.]]
+- **Parts grow when they must.** 10,000 parts of 8 MiB are 80 GB. If the object is larger, the size of the parts rises. Reads have no such limit. [[M|Client does not automatically switch to buffers above default 8mb for upload, until upload passes 10,000 parts (~80 GB).]] [[M|Part size for get is not adjusted, since there is no 10,000 part limitation.]]
+- **On your own disk** 8 threads read and write at most, because more bring nothing on most machines. [[K|Eight threads is enough to saturate most disk setups.]]
+# scene
+rows: ["p", "q", "c1 c2 c3", "s", "f"]
+nodes:
+  p: {t: "Program", s: "get 40 MB", k: actor}
+  q: {t: "Small requests of 8 MiB", k: strip, c: mem, cells: ".|.|.|.|."}
+  c1: {t: "Address 1", s: ""}
+  c2: {t: "Address 2", s: ""}
+  c3: {t: "Address 3", s: ""}
+  s: {t: "S3", c: disk, k: strip, cells: "1|2|3|4|5"}
+  f: {t: "File on your disk", c: disk, k: strip, cells: ".|.|.|.|."}
+steps:
+- {t: "The client reads the first 8 MiB and learns how large the object is. [[G|Doing a ranged get to discover the size of the object and get the first part]]", on: "p q c1 s", fl: "p>q q>c1 c1>s", set: {q: {cells: "1^|.|.|.|."}, s: {cells: "1^|2|3|4|5"}}}
+- {t: "Now it plans the rest and spreads it over several addresses. [[R|performing parallel uploads/downloads of these chunks over multiple connections]]", on: "q c1 c2 c3", fl: "q>c1 q>c2 q>c3", set: {q: {cells: "1|2^|3^|4^|5^"}, s: {cells: "1|2^|3^|4^|5^"}, f: {cells: "1+|.|.|.|."}}}
+- {t: "The parts arrive in any order and are written to their places. [[R|each part is written at its own offset as it arrives]]", on: "s f", fl: "s>f", set: {f: {cells: "1+|.|3+|.|5+"}, s: {cells: "1|2^|3|4^|5"}, q: {cells: "1|2^|3|4^|5"}}}
+- {t: "Part 4 fails. Only this one is asked for again. [[R|retrying individual failed chunks of a file transfer]]", on: "q c2 f", fl: "q>c2", set: {c2: {s: "4 again"}, f: {cells: "1+|2+|3+|4*|5+"}, q: {cells: "1|2|3|4^|5"}}}
+- {t: "All are there, and the file is complete. [[R|eliminating the need to restart transfers from scratch after an intermittent error]]", on: "p f", set: {p: {s: "done"}, c2: {s: ""}, f: {cells: "1+|2+|3+|4+|5+"}, q: {cells: ".|.|.|.|."}, s: {cells: "1|2|3|4|5"}}}
+
+@ express | Express One Zone: S3 on flash | Requests and speed
+sum: **There is a second kind of S3 for speed: answers in single-digit milliseconds, on flash memory, in one zone that you choose.** You pay for it with a weaker protection: if this zone is lost, the data is too. It uses a different kind of bucket, the directory bucket. [[H|consistent, single-digit millisecond data access for your most latency-sensitive applications]] [[S|our first SSD storage class, which we designed as a single-AZ offering to minimize latency]] [[H|data is stored across multiple devices within a single Availability Zone but doesn't store data redundantly across Availability Zones]]
+src: H=u:directory-bucket-high-performance S=h:simplicity C=u:s3-express-create-session A=u:directory-buckets-objects-append N=u:directory-buckets-objects-rename O=u:s3-express-optimizing-performance D=u:s3-express-differences I=u:storage-class-intro P=a:PutObject G=a:GetObject E=u:how-s3-evaluates-access-control
+rel: storage-classes, buckets, hard-disks, copy-rename, signing, regions-zones, partitions, mountpoint
+par: x-amz-write-offset-bytes, x-amz-rename-source, x-amz-create-session-mode, CreateBucketConfiguration.Location.Type
+# plain
+Next to the large warehouse at the edge of the town there is a small shop on your corner. There is only one of it, and if it burns down, everything in it is gone. But you are back in a minute. [[H|you can select a single Availability Zone with the option to co-locate your object storage with your compute resources]]
+# ops
+- **Good for** scratch data, training of models, and many small reads in a row. Keep the only copy of something important elsewhere. [[H|especially workloads with lots of smaller accesses or large numbers of random accesses]] [[I|Not resilient to the loss of the Availability Zone.]]
+- **Put it where your servers are.** From another zone it also works, but slower. [[O|Create your directory bucket in the same Availability Zone as your compute resources.]] [[O|cross-AZ requests can experience some higher latency]]
+- **Do not mix up the beginnings of keys.** What helps in a normal bucket does harm here. Directories grow by themselves, and many nearly empty ones make work. [[O|Directory buckets distribute load automatically, so you don't need to add entropy to object key prefixes.]] [[O|Adding entropy can create sparse intermediate directories and reduce the opportunity to reuse existing directories.]]
+- **Listings are not sorted.** A program that relies on the order breaks. [[O|Directory bucket list results are unsorted, including when you use a delimiter, so your application must not depend on lexicographical result order.]]
+# dev
+- **Sign in once, not for each request.** In normal S3 the permission is checked with every request. Here `CreateSession` checks it once and gives you short-lived keys for five minutes. The SDKs do this by themselves. [[E|When Amazon S3 receives a request—for example, a bucket or an object operation—it first verifies that the requester has the necessary permissions.]] [[C|you use the CreateSession API operation to create and manage sessions that are optimized for low-latency authorization of data requests]] [[C|To protect your sessions, temporary security credentials expire after 5 minutes.]] [[O|The SDKs and CLI automatically call CreateSession, cache the temporary security credentials, sign requests with those credentials, and obtain new credentials before the five-minute session expires.]]
+- **You can add to the end of an object.** You say where you think the end is. If you are wrong, the request fails. So two writers cannot write over each other. Each append is a part, and there can be 10,000. [[A|you set the x-amz-write-offset-bytes header to the size of the object that you are appending to]] [[P|The offset must be equal to the size of the existing object being appended to.]] [[A|With each successful append operation, you create a part of the object and each object can have up to 10,000 parts.]] [[A|This means you can append data to an object up to 10,000 times.]]
+- **A real rename.** One call, in milliseconds, no matter how large the object is. In normal buckets this does not exist: {copy-rename}. [[N|you can atomically rename an existing object in a directory bucket that uses the S3 Express One Zone storage class, without any data movement]] [[N|The RenameObject operation is typically completed in milliseconds regardless of the size of the object.]]
+- **What is missing:** versioning, for example. Look at the list of differences before you move a program. [[G|Directory buckets - S3 Versioning isn't enabled and supported for directory buckets.]] [[D|The following Amazon S3 features are not supported by directory buckets:]]
+# scene
+rows: ["c", "a", "n e", "z1 z2 z3"]
+nodes:
+  c: {t: "Your server in zone 1", s: "", k: actor}
+  a: {t: "Check of the permission", s: ""}
+  n: {t: "Standard bucket", s: "100 to 200 ms", c: idle}
+  e: {t: "Directory bucket", s: "a few ms", c: mem}
+  z1: {t: "Zone 1", c: disk, k: strip, cells: ".|."}
+  z2: {t: "Zone 2", c: disk, k: strip, cells: ".|."}
+  z3: {t: "Zone 3", c: disk, k: strip, cells: ".|."}
+steps:
+- {t: "A standard bucket keeps its data in at least three zones. [[I|across multiple geographically separated Availability Zones (similar to the S3 Standard storage class)]]", on: "n z1 z2 z3", fl: "n>z1 n>z2 n>z3", set: {z1: {cells: "S+|."}, z2: {cells: "S+|."}, z3: {cells: "S+|."}}}
+- {t: "A directory bucket lies in the one zone that you chose, on several devices. [[H|your data is redundantly stored on multiple devices within a single Availability Zone]]", on: "e z1", fl: "e>z1", set: {z1: {cells: "S+|E+ E+"}}}
+- {t: "The server opens a session. The permission is checked once. [[C|temporary security credentials expire after 5 minutes]]", on: "c a e", fl: "c>a", set: {c: {s: "CreateSession"}, a: {s: "yes, for 5 minutes"}}}
+- {t: "Then it reads many small things, without this check and without a way to other zones. [[H|the highest possible access speed]]", on: "c e z1", fl: "c>e e>z1", set: {c: {s: "GET, GET, GET"}}}
+- {t: "If zone 1 is lost, the standard object survives, the other one does not. [[I|Not resilient to the loss of the Availability Zone.]]", on: "z1 n e", set: {z1: {cells: "S~|E~", c: ghost}, e: {s: "lost", c: dirty}, c: {s: ""}, a: {s: ""}}}
+
+@ acceleration | Shorter ways: acceleration and caches | Requests and speed
+sum: **Distance costs time, and S3 cannot shorten it. But the way can be better: with Transfer Acceleration you enter the network of AWS near you, and a cache keeps what is read often close to the readers.** [[G|As the data arrives at an edge location, it is routed to Amazon S3 over an optimized network path.]] [[D|CloudFront allows data to be cached close to the users that are accessing the objects]]
+src: G=u:optimizing-performance-guidelines D=u:optimizing-performance-design-patterns T=u:transfer-acceleration
+rel: endpoints, regions-zones, range-reads, replication, express, public-access
+par: AccelerateConfiguration.Status
+# plain
+To send a parcel abroad, you can drive through all the villages yourself. Or you take it to the next branch of a carrier that has its own motorway. The distance is the same, but there are fewer traffic jams. [[T|Transfer Acceleration takes advantage of the globally distributed edge locations in Amazon CloudFront.]]
+# ops
+- **First of all: put the bucket where the work is done.** Servers in the same Region as the bucket are nearer and pay less for the transfer. [[G|we recommend that you access the bucket from Amazon EC2 instances in the same AWS Region when possible]] [[G|This helps reduce network latency and data transfer costs.]]
+- **Transfer Acceleration is for large uploads over long distances.** The farther away, the more it helps. Try it with the comparison tool from AWS before you turn it on. [[D|In general, the farther away you are from an Amazon S3 Region, the higher the speed improvement you can expect from using Transfer Acceleration.]] [[D|The best way to test whether Transfer Acceleration helps client request performance is to use the Amazon S3 Transfer Acceleration Speed Comparison tool.]]
+- **You need another address:** `bucket.s3-accelerate.amazonaws.com`. The normal one stays valid. Names of buckets with a dot do not work. [[T|you must use the endpoint {{bucket-name}}.s3-accelerate.amazonaws.com]] [[T|You can continue to use the regular endpoints for standard data transfer.]] [[T|must not contain periods]]
+- **For many readers of the same objects** a cache in front is better and cheaper, because fewer requests reach S3. [[D|Applications that use caching also send fewer direct requests to Amazon S3, which can help reduce request costs.]]
+# dev
+- **Why does it get faster if the distance is the same?** The documentation names the better path in the network of AWS. It gives no numbers, and how the connections are ended at the edge is not described there. [[T|the data is routed to Amazon S3 over an optimized network path]]
+- **A cache in front means old data is possible.** S3 itself is consistent, but CloudFront or ElastiCache answer with what they have. With ElastiCache your own program must keep the cache correct. [[D|Amazon CloudFront is a fast content delivery network (CDN) that transparently caches data from Amazon S3]] [[D|you modify application logic to both populate the cache with hot objects and check the cache for hot objects before requesting them from Amazon S3]]
+- **Keep connections open.** Setting up each one costs extra work for TCP and TLS, before the first byte of your data moves. [[D|we recommend using a pool of HTTP connections and re-using each connection for a series of requests]] [[D|Avoiding per-request connection setup removes the need to perform TCP slow-start and Secure Sockets Layer (SSL) handshakes on each request.]]
+# scene
+rows: ["u", "i e", "s"]
+nodes:
+  u: {t: "User in Sydney", s: "", k: actor}
+  i: {t: "Open internet", s: "many networks"}
+  e: {t: "AWS edge in Sydney", s: "", c: mem, k: strip, cells: "."}
+  s: {t: "Bucket in Ireland", c: disk, k: strip, cells: "."}
+steps:
+- {t: "Without anything, the data goes all the way over the open internet. [[T|You can't use all of your available bandwidth over the internet when uploading to Amazon S3.]]", on: "u i s", fl: "u>i i>s", set: {u: {s: "upload"}, s: {cells: "slow*"}}}
+- {t: "With Transfer Acceleration it enters the network of AWS nearby. [[G|As the data arrives at an edge location, it is routed to Amazon S3 over an optimized network path.]]", on: "u e s", fl: "u>e e>s", set: {u: {s: "upload to s3-accelerate"}, s: {cells: "stored+"}}}
+- {t: "For reading, a cache helps. The first reader in Sydney fetches the object from Ireland. [[D|transparently caches data from Amazon S3 in a large set of geographically distributed points of presence (PoPs)]]", on: "u e s", fl: "s>e e>u", set: {u: {s: "first reader"}, e: {cells: "copy"}}}
+- {t: "All others get it from the edge. S3 is not asked. [[D|Applications that use caching also send fewer direct requests to Amazon S3]]", on: "u e", fl: "e>u", set: {u: {s: "second reader"}, e: {cells: "copy^"}}}

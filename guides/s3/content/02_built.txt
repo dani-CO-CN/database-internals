@@ -1,0 +1,204 @@
+@ fleets | The fleets behind the address | How it is built
+sum: **S3 is not one server program. It is several hundred services, and each large part has its own team and its own servers.** In broad strokes there are four: the front end, the index of names, the storage servers, and everything that works in the background. [[B|S3 today is composed of hundreds of microservices that are structured this way]] [[B|There is a frontend fleet with a REST API, a namespace service, a storage fleet that’s full of hard disks, and a fleet that does background operations.]] [[B|all the nested components are their own teams, have their own fleets]]
+src: B=h:bigsystem R=h:reasoning O=h:outage2017 P=p:shardstore G=u:optimizing-performance-guidelines D=u:DataDurability
+rel: big-picture, index, shardstore, outage-2017, heat, correctness, control-plane
+par:
+# plain
+A big post office has counters, a register of addresses, halls full of shelves, and people who tidy up at night. No single person knows all of it. The halls can be enlarged without a new counter, and the other way round. [[B|all the nested components are their own teams, have their own fleets, and, in many ways, operate like independent businesses]]
+- **The front end** speaks HTTP. Every request arrives here. [[B|S3 is an object storage service with an HTTP REST API.]]
+- **The namespace service** knows all names. It is the {index}. [[O|One of these subsystems, the index subsystem, manages the metadata and location information of all S3 objects in the region.]]
+- **The storage fleet** holds the bytes, on millions of hard disks. See {hard-disks} and {shardstore}. [[B|a storage fleet that’s full of hard disks]] [[R|ShardStore is the service we run on our storage hardware, responsible for durably storing S3 object data.]]
+- **The background fleet** copies to other Regions and moves data to cheaper storage. [[B|In an enterprise context we might call these background tasks “data services,” like replication and tiering.]]
+# ops
+- **Treat S3 as a large distributed system, not as one machine.** More connections mean more throughput, because they reach more servers. There is no limit for the number of connections. [[G|think of Amazon S3 as a very large distributed system, not as a single network endpoint like a traditional storage server]] [[G|Amazon S3 doesn't have any limits for the number of connections made to your bucket.]]
+- **Servers fail now and then, and you should not notice.** AWS takes servers out of service and puts others in as part of the daily work. [[O|S3 subsystems are designed to support the removal or failure of significant capacity with little or no customer impact.]] [[O|we rely on the ability to remove and replace capacity as one of our core operational processes]]
+- **But the parts depend on each other.** Without the index nothing works, neither reading nor writing. Without the placement subsystem nothing can be written. In 2017 both failed at once, see {outage-2017}. [[O|This subsystem is necessary to serve all GET, LIST, PUT, and DELETE requests.]] [[O|The S3 PUT API also required the placement subsystem.]]
+# dev
+- **The teams talk through interfaces.** What one service promises to another is a contract, like an API for customers. [[B|Interactions between these teams are literally API-level contracts]]
+- **The storage servers know nothing about objects.** They store shards under a shard number. Which shards belong to an object is known only to the metadata subsystem. [[P|keys are shard identifiers and values are shards of customer object data]] [[P|Customer requests are mapped to shard identifiers by S3's metadata subsystem [53].]]
+- **Parts are replaced while S3 runs.** ShardStore speaks the same language as the program before it. So both could work side by side while the new one was introduced. [[P|ShardStore is API-compatible with our existing storage node software, and so requests can be served by either ShardStore or our existing key-value stores.]]
+- **Cells limit the damage.** AWS splits services into small, separate partitions. If one has a problem, the others go on, and a small one restarts faster. [[O|One of the most important involves breaking services into small partitions which we call cells.]] [[O|refactor parts of the service into smaller cells to reduce blast radius and improve recovery]]
+- **How many?** In 2021 AWS spoke of more than 300 microservices. None of the sources lists them. [[R|S3 is built from over 300 software “microservices” that collaborate to form a distributed storage system.]]
+# scene
+rows: ["c", "f", "i p", "s", "b"]
+nodes:
+  c: {t: "Requests", k: actor}
+  f: {t: "Front end", s: "HTTP", k: actor}
+  i: {t: "Index", s: "names, metadata, places", c: mem}
+  p: {t: "Placement", s: "room for new data", c: idle}
+  s: {t: "Storage fleet", s: "millions of hard disks", c: disk, k: strip, cells: "disk|disk|disk|disk|disk|disk"}
+  b: {t: "Background fleet", s: "replication, tiering", k: actor}
+steps:
+- {t: "Every request first reaches the front end. [[B|There is a frontend fleet with a REST API]]", on: "c f", fl: "c>f"}
+- {t: "A GET, PUT, LIST or DELETE always needs the index. [[O|This subsystem is necessary to serve all GET, LIST, PUT, and DELETE requests.]]", on: "f i", fl: "f>i"}
+- {t: "A PUT also needs the placement subsystem. It allots storage for the new object. [[O|The placement subsystem is used during PUT requests to allocate storage for new objects.]]", on: "f p", fl: "f>p"}
+- {t: "The bytes lie in the storage fleet. Each disk there is run by itself. [[P|Each disk is an isolated failure domain and runs an independent key-value store.]]", on: "s p", fl: "p>s"}
+- {t: "If a disk dies, the rest goes on, and the lost pieces are made again elsewhere. [[D|designed to handle concurrent device failures by quickly detecting and repairing any lost redundancy]]", on: "s", set: {s: {cells: "disk|disk|disk~|disk|disk|disk"}}}
+- {t: "Other servers copy and move data in the background. No client waits for them. [[B|a fleet that does background operations]] [[B|like replication and tiering]]", on: "b s", fl: "b>s", set: {s: {cells: "disk|disk|disk|disk|disk|disk"}}}
+
+@ regions-zones | Regions and Availability Zones | How it is built
+sum: **A bucket lives in one Region. Inside it, most storage classes spread each object over at least three Availability Zones, so that the loss of a whole zone costs no data.** Nothing leaves the Region unless you order it. [[D|redundantly store objects on multiple devices across a minimum of three Availability Zones in an AWS Region]] [[D|designed to sustain data in the event of the loss of an entire Amazon S3 Availability Zone]] [[W|Objects stored in an AWS Region never leave the Region unless you explicitly transfer or replicate them to another Region.]]
+src: D=u:DataDurability W=u:Welcome Z=w:whitepapers/latest/aws-fault-isolation-boundaries/availability-zones R=w:whitepapers/latest/aws-fault-isolation-boundaries/regions S=w:whitepapers/latest/aws-fault-isolation-boundaries/regional-services C=u:storage-class-intro G=u:optimizing-performance-guidelines P=u:replication K=w:whitepapers/latest/aws-fault-isolation-boundaries/partitions
+rel: eleven-nines, replication, express, control-plane, storage-classes, endpoints
+par: CreateBucketConfiguration.LocationConstraint, x-amz-storage-class
+# plain
+You keep the key to your flat with three neighbors. They live in different streets, so that one fire or one burst pipe cannot reach all three. But they all live in the same town, so that you get there quickly. [[Z|meaningfully distant from each other, up to 60 miles (about 100 km) to prevent correlated failures, but close enough to use synchronous replication with single-digit millisecond latency]]
+- **An Availability Zone** is one or more data centers with power, cooling and network of their own. [[Z|An Availability Zone is one or more discrete data centers with independent and redundant power infrastructure, networking, and connectivity in an AWS Region.]] [[Z|Common points of failure, like generators and cooling equipment, aren’t shared across Availability Zones]]
+- **A Region** is a group of at least three such zones in one part of the world. Regions are independent of each other. [[R|Public AWS Regions are built with at least three Availability Zones.]] [[R|AWS Region physical infrastructure and software services are isolated and independent from other Regions with a few exceptions noted later in this document.]]
+- **A partition** is a group of Regions with its own system of users and its own list of bucket names. [[W|AWS currently has four partitions: aws (Standard Regions), aws-cn (China Regions), aws-us-gov (AWS GovCloud (US)), and aws-eusc (European Sovereign Cloud).]] [[K|Partitions have independent instances of AWS Identity and Access Management (IAM) and provide a hard boundary between Regions in different partitions.]] [[W|each bucket name must be unique across all AWS accounts in all the AWS Regions within a partition]]
+# ops
+- **Put the bucket next to the computers that use it.** That saves time and the cost of the transfer. The Region of a bucket can never be changed. [[G|we recommend that you access the bucket from Amazon EC2 instances in the same AWS Region when possible]] [[G|This helps reduce network latency and data transfer costs.]] [[W|After you create a bucket, you cannot change the name of the bucket or its Region.]]
+- **Two classes use one zone only:** S3 One Zone-IA and {express}. They are cheaper or faster, but a disaster in that zone can destroy the data. Use them only for what you can produce again. [[C|the data is not resilient to the physical loss of the Availability Zone resulting from disasters, such as earthquakes and floods]] [[C|With S3 Express One Zone, your data is redundantly stored on multiple devices within a single Availability Zone.]] [[C|Use if you can re-create the data if the Availability Zone fails]]
+- **A whole Region can have a bad day.** If your service must survive that, you need a second bucket elsewhere and {replication}. S3 does not do this by itself. [[R|The resources and data that you create in one Region don’t exist in any other Region unless you explicitly use a replication or copy feature]] [[R|This separation between Regions limits service failures, when they occur, to a single Region.]]
+# dev
+- **New versions of the software come zone by zone.** That way one bad change should not hit all zones at the same time. [[Z|When AWS deploys updates to its services, deployments to Availability Zones in the same Region are separated in time to prevent correlated failure.]]
+- **The zones are close enough to wait for each other.** The distance costs single-digit milliseconds. That is why S3 can spread an object over zones as a normal part of its work, while copies to other Regions follow later. [[Z|close enough to use synchronous replication with single-digit millisecond latency]] [[P|automatic, asynchronous copying of objects across Amazon S3 buckets]]
+- **S3 also spreads the requests.** It counts as a Regional service: you never name a zone, except for a directory bucket. [[S|Amazon S3 spreads requests and data across multiple Availability Zones by default and is designed to automatically recover from the failure of a single Availability Zone]] [[W|For low-latency use cases, you can create a directory bucket in a single AWS Availability Zone to store data.]]
+# scene
+rows: ["c", "a b d", "o"]
+nodes:
+  c: {t: "Bucket in eu-west-1", s: "one Region", k: actor}
+  a: {t: "Zone A", c: disk, k: strip, cells: "1+|2+"}
+  b: {t: "Zone B", c: disk, k: strip, cells: "3+|4+"}
+  d: {t: "Zone C", c: disk, k: strip, cells: "5+|6+"}
+  o: {t: "Bucket in another Region", s: "only if you set up replication", c: ghost, k: strip, cells: ".|."}
+steps:
+- {t: "The pieces of an object lie in at least three zones. The number of pieces is an example. [[D|multiple devices across a minimum of three Availability Zones]]", on: "a b d", fl: "c>a c>b c>d"}
+- {t: "Zone B burns down. Its pieces are gone. [[D|the loss of an entire Amazon S3 Availability Zone]]", on: "b", set: {b: {cells: "3~|4~", s: "lost"}}}
+- {t: "The remaining pieces are enough to read the object. [[D|designed to sustain data in the event of the loss of an entire Amazon S3 Availability Zone]]", on: "a d c", fl: "a>c d>c", set: {a: {cells: "1^|2^"}, d: {cells: "5^|6^"}}}
+- {t: "S3 repairs what is missing, so that it can survive the next failure. [[D|quickly detecting and repairing any lost redundancy]]", on: "b a d", set: {a: {cells: "1+|2+|3+"}, d: {cells: "5+|6+|4+"}, b: {cells: ".|.", c: ghost}}}
+- {t: "Other Regions know nothing of all this. A copy there exists only if you have set up replication. [[W|never leave the Region unless you explicitly transfer or replicate them to another Region]]", on: "o", fl: "c>o", set: {o: {cells: "copy*|."}}}
+
+@ endpoints | Names, DNS and endpoints | How it is built
+sum: **The name of the bucket is part of the host name. DNS leads to one of very many front-end servers, and a good client uses many of them at once.** [[V|In a virtual-hosted–style URI, the bucket name is part of the domain name in the URL.]] [[P|DNS queries for Amazon S3 cycle through a large list of IP endpoints.]] [[P|requests are being spread over a wide pool of Amazon S3 IP addresses]]
+src: V=u:VirtualHosting P=u:optimizing-performance-design-patterns G=u:optimizing-performance-guidelines C=c:README.md M=u:MultiRegionAccessPointRequestRouting
+rel: fleets, buckets, client-library, retries, acceleration, signing, regions-zones
+par: AccelerateConfiguration.Status
+# plain
+A company has one telephone number but hundreds of people who answer. Whoever calls gets the next free one. If you have a lot to say, you call on ten lines at the same time. If a line is bad, you hang up and call again, and somebody else answers. [[P|DNS queries for Amazon S3 cycle through a large list of IP endpoints.]] [[G|Spread these requests over separate connections to maximize the accessible bandwidth from Amazon S3.]]
+An address looks like this: bucket, service, Region, and then the key. [[V|https://{{bucket-name}}.s3.{{region-code}}.amazonaws.com/{{key-name}}]]
+```text
+https://my-bucket.s3.eu-west-1.amazonaws.com/photos/owl.jpg
+        bucket       service+Region         key
+```
+# ops
+- **No dots in the name of the bucket.** The certificate for `*.s3...` covers only one level. With a dot in the name, HTTPS to this address fails its check. [[V|the SSL wildcard certificate matches only buckets that do not contain dots (.)]]
+- **The old form still works:** `s3.eu-west-1.amazonaws.com/my-bucket/key`. AWS once announced its end and then put that off. New programs should use the form with the bucket in front. [[V|Currently, Amazon S3 supports both virtual-hosted-style and path-style URL access in all AWS Regions.]] [[V|we have decided to delay the deprecation of path-style URLs]]
+- **Do not hold on to one address.** A program that looks up the name once and keeps the IP address gets a single server, and no share in the distribution of load. [[P|caching resolvers or application code that reuses a single IP address do not benefit from address diversity and the load balancing that follows from it]]
+- **But do keep connections open.** To set up a new one for each request costs time for TCP and TLS. [[P|we recommend using a pool of HTTP connections and re-using each connection for a series of requests]] [[P|Avoiding per-request connection setup removes the need to perform TCP slow-start and Secure Sockets Layer (SSL) handshakes on each request.]]
+- **One address for several Regions:** a Multi-Region Access Point sends each request to the nearest bucket. It does not know whether the object is there. If it is missing, you get `404`, although another bucket has it. So replicate between the buckets. [[M|Amazon S3 determines which of the buckets that are associated with the Multi-Region Access Point is closest to you]] [[M|even if an object exists in one bucket in the Multi-Region Access Point, your request can be routed to a bucket that doesn't contain the object]] [[M|To avoid 404 errors, we recommend that you configure S3 Cross-Region Replication (CRR) for your buckets.]]
+# dev
+- **S3 reads the bucket from the `Host` header.** If that only names the service, the first part of the path is the bucket. If it is a name of your own, the whole host name is taken as the name of the bucket. [[V|the bucket name is the leading component of the Host header's value]] [[V|the bucket for the request will be the first slash-delimited component of the Request-URI]] [[V|Otherwise, the bucket for the request is the lowercase value of the Host header]]
+- **The client library of AWS collects addresses.** It asks DNS again and again and spreads its connections over everything it has learned. See {client-library}. [[C|DNS resolver continuously harvests Amazon S3 IP addresses.]] [[C|When load is spread across the S3 fleet, overall throughput more reliable than if all connections are going to a single IP.]]
+- **A repeated request should go elsewhere.** AWS advises a new connection and a new DNS lookup. So a slow or broken server is avoided. See {retries}. [[P|When you retry a request, we recommend using a new connection to Amazon S3 and performing a fresh DNS lookup.]]
+# scene
+rows: ["c", "d", "s1 s2 s3", "b"]
+nodes:
+  c: {t: "Client", s: "my-bucket.s3.eu-west-1", k: actor}
+  d: {t: "DNS", s: "a long list of addresses", c: idle}
+  s1: {t: "Front end", s: "address 1", k: actor}
+  s2: {t: "Front end", s: "address 2", k: actor}
+  s3: {t: "Front end", s: "address 3", k: actor}
+  b: {t: "Parts of one large object", k: strip, cells: "1|2|3|4|5|6"}
+steps:
+- {t: "The client asks DNS for the host name of the bucket. [[V|the bucket name is part of the domain name in the URL]]", on: "c d", fl: "c>d"}
+- {t: "Each answer names other addresses. The client collects them. [[P|DNS queries for Amazon S3 cycle through a large list of IP endpoints.]]", on: "d c", fl: "d>c", set: {c: {s: "addresses 1, 2, 3"}}}
+- {t: "It opens connections to several servers and asks each for other parts. [[G|You can achieve the best performance by issuing multiple concurrent requests to Amazon S3.]]", on: "c s1 s2 s3 b", fl: "c>s1 c>s2 c>s3", set: {b: {cells: "1^|2^|3^|4|5|6"}}}
+- {t: "One server is slow today. Part 2 does not come. [[G|if the first request is slow, a retried request is likely to take a different path and quickly succeed]]", on: "s2 b", set: {s2: {s: "slow", c: ghost}, b: {cells: "1+|2*|3+|4^|5|6"}}}
+- {t: "The client asks again with a new connection to another address. [[P|we recommend using a new connection to Amazon S3 and performing a fresh DNS lookup]]", on: "c s3 b", fl: "c>s3", set: {b: {cells: "1+|2+|3+|4+|5^|6^"}}}
+
+@ control-plane | Changing settings and moving data are two worlds | How it is built
+sum: **Reading and writing objects is the data plane. Creating and configuring buckets is the control plane.** The data plane is kept simple and has few dependencies, so it is the more reliable one. Build your emergency plan only on that. [[P|For Amazon S3 – Getting and putting objects in a bucket]] [[P|creating an Amazon Simple Storage Service (Amazon S3) bucket]] [[P|Data planes are intentionally simpler than control planes, resulting in fewer dependencies, which makes them more reliable.]]
+src: P=w:whitepapers/latest/aws-fault-isolation-boundaries/control-planes-and-data-planes G=w:whitepapers/latest/aws-fault-isolation-boundaries/global-services S=w:whitepapers/latest/aws-fault-isolation-boundaries/static-stability W=u:Welcome M=h:simplicity
+rel: buckets, consistency-rules, regions-zones, outage-2017, replication, first-settings
+par:
+# plain
+In a railway network, trains run on tracks that are already there. Laying a new track is another trade: more steps, more offices, more that can go wrong. If the planning office burns down, the trains still run. [[P|These terms originate from the world of networking, specifically routers.]] [[P|a dependency on the data plane will likely have higher availability than a dependency on the control plane]]
+# ops
+- **Create everything in advance.** The second bucket, its rules, its policies and the replication must exist before the emergency. Do not plan to create them during one. [[S|Design your application to operate statically during failure and avoid control plane dependencies for recovery.]]
+- **Some settings depend on one single Region.** In the standard partition, calls such as `CreateBucket` and `PutBucketPublicAccessBlock` need something in `us-east-1`, even if the bucket is in Europe. [[G|The following Amazon S3 control plane operations have an underlying dependency on us-east-1 in the aws partition.]] [[G|PutBucketPublicAccessBlock]] [[G|all calls to the CreateBucket and DeleteBucket APIs depend on us-east-1 in the aws partition to help make sure name uniqueness]] [[G|A failure impacting the Amazon S3 control plane in us-east-1 might cause these control plane actions to be impaired in other Regions]]
+- **The switch between Regions is made for emergencies.** A Multi-Region Access Point has failover controls that are separate from its own configuration. See {endpoints}. [[G|This is distinct from MRAP failover controls that are used to specify active or passive routing status for each of your buckets in the MRAP.]]
+- **Give changes time.** Settings of a bucket are only eventually consistent. Do not change one and rely on it in the next second. See {consistency-rules}. [[W|Bucket configurations have an eventual consistency model.]]
+# dev
+- **Why `us-east-1`?** The names of buckets are unique in the whole partition. Somebody has to decide who was first, and that is done in one place. [[G|Amazon S3 bucket names are globally unique and all calls to the CreateBucket and DeleteBucket APIs depend on us-east-1]]
+- **Buckets have their own metadata system,** with the name Metabucket. It works differently from the index of the objects and has been rewritten for more buckets several times. See {buckets}. [[M|In S3, the bucket metadata system works differently from the much larger namespace that tracks object metadata in S3.]] [[M|That system, which we call “Metabucket” has already been rewritten for scale, even with the 100 bucket per account limit, more than once in the past.]]
+- **Statically stable** is the word AWS uses for a data plane that goes on with what it already knows when its control plane is down. [[S|The combination of continued operation without dependency on the control plane for configuration information or recovery procedures is what we call static stability.]]
+# scene
+rows: ["a o", "k d", "b"]
+nodes:
+  a: {t: "Administrator", s: "changes a policy", k: actor}
+  o: {t: "Application", s: "GET and PUT", k: actor}
+  k: {t: "Control plane", s: "many steps, many dependencies", c: idle}
+  d: {t: "Data plane", s: "simple, few dependencies", c: mem}
+  b: {t: "Your bucket", c: disk, k: strip, cells: "a|b|c"}
+steps:
+- {t: "The administrator sets a rule. The control plane takes it and passes it on. [[P|Control planes provide the administrative and configuration APIs]]", on: "a k", fl: "a>k"}
+- {t: "A little later the data plane works with the new rule. [[W|Bucket configurations have an eventual consistency model.]]", on: "k d", fl: "k>d", set: {d: {s: "knows the new rule"}}}
+- {t: "The application reads and writes only through the data plane. [[P|For Amazon S3 – Getting and putting objects in a bucket]]", on: "o d b", fl: "o>d d>b"}
+- {t: "Now the control plane fails. New buckets and new rules may have to wait. [[G|might cause these control plane actions to be impaired in other Regions]]", on: "k a", set: {k: {c: ghost, s: "down"}, a: {s: "has to wait"}}}
+- {t: "The data plane goes on with what it knows. Whoever prepared everything in advance can carry on. [[S|designing data planes to be statically stable allows us to decouple their availability from dependencies, including the control plane]]", on: "o d b", fl: "o>d d>b"}
+
+@ outage-2017 | The day S3 stood still: 28 February 2017 | How it is built
+sum: **A mistyped command removed too many servers in Virginia. Two parts of S3 had to restart completely, and for about four hours nothing could be stored there.** The report of AWS also shows how these parts of S3 depend on each other. [[O|Unfortunately, one of the inputs to the command was entered incorrectly and a larger set of servers was removed than intended.]] [[O|Removing a significant portion of the capacity caused each of these systems to require a full restart.]] [[O|The placement subsystem began recovery when the index subsystem was functional and finished recovery at 1:54PM PST.]] [[O|requires the index subsystem to be functioning properly to correctly operate]]
+src: O=h:outage2017 R=w:whitepapers/latest/aws-fault-isolation-boundaries/regions
+rel: fleets, index, control-plane, regions-zones, correctness
+par:
+# plain
+The bookkeeping ran too slowly that morning. Somebody wanted to take a few servers of it out of service and followed a proven guide. One input was wrong. The command also hit servers that belonged to the index and to the placement of new data. [[O|The Amazon Simple Storage Service (S3) team was debugging an issue causing the S3 billing system to progress more slowly than expected.]] [[O|an authorized S3 team member using an established playbook executed a command which was intended to remove a small number of servers]] [[O|The servers that were inadvertently removed supported two other S3 subsystems.]]
+Such a part can lose many servers and go on. But now it was too many, and both had to start from the beginning. In the large Regions that had not happened for years. And S3 had grown a lot since then. [[O|S3 subsystems are designed to support the removal or failure of significant capacity with little or no customer impact.]] [[O|we have not completely restarted the index subsystem or the placement subsystem in our larger regions for many years]] [[O|S3 has experienced massive growth over the last several years]]
+# ops
+- **Other services fell with it:** new EC2 servers could not start, and Lambda had problems, because they use S3 themselves. Look for such hidden dependencies in your own system. [[O|Other AWS services in the US-EAST-1 Region that rely on S3 for storage, including the S3 console, Amazon Elastic Compute Cloud (EC2) new instance launches]]
+- **Even the status page depended on S3.** For two hours AWS could not change what it showed. Your alarm must not need the thing that it watches. [[O|we were unable to update the individual services’ status on the AWS Service Health Dashboard (SHD) because of a dependency the SHD administration console has on Amazon S3]]
+- **It hit one Region.** The report speaks only of Virginia. Whoever can work from a second Region is prepared for such a day. See {replication}. [[O|the service disruption that occurred in the Northern Virginia (US-EAST-1) Region on the morning of February 28th, 2017]] [[R|This separation between Regions limits service failures, when they occur, to a single Region.]]
+- **The report names no lost data.** It speaks of requests that could not be answered, and of checks of the metadata during the restart. [[O|While these subsystems were being restarted, S3 was unable to service requests.]] [[O|running the necessary safety checks to validate the integrity of the metadata took longer than expected]]
+# dev
+- **The timetable** (times of the US west coast): 9:37 the command. 12:26 the index can answer the first GET, LIST and DELETE requests again. 13:18 it is completely back. 13:54 placement is back too, and PUT works. [[O|At 9:37AM PST, an authorized S3 team member]] [[O|By 12:26PM PST, the index subsystem had activated enough capacity to begin servicing S3 GET, LIST, and DELETE requests.]] [[O|By 1:18PM PST, the index subsystem was fully recovered and GET, LIST, and DELETE APIs were functioning normally.]] [[O|finished recovery at 1:54PM PST]]
+- **Why this order?** Placement needs the index to work. So reading came back before writing. [[O|requires the index subsystem to be functioning properly to correctly operate]] [[O|The S3 PUT API also required the placement subsystem.]]
+- **The tool was changed.** It now removes servers more slowly, and it refuses if a part would fall below its minimum. [[O|We have modified this tool to remove capacity more slowly and added safeguards to prevent capacity from being removed when it will take any subsystem below its minimum required capacity level.]]
+- **Smaller cells.** The index was to be split into smaller partitions anyway. This work was brought forward. A small cell restarts faster, and its restart can be practiced. [[O|The S3 team had planned further partitioning of the index subsystem later this year.]] [[O|By factoring services into cells, engineering teams can assess and thoroughly test recovery processes of even the largest service or subsystem.]]
+# scene
+rows: ["t", "i", "p", "g w"]
+nodes:
+  t: {t: "28 February 2017", s: "time in Seattle", k: line, max: 6, m: [[0, "9:00"], [6, "15:00"]]}
+  i: {t: "Servers of the index", c: mem, k: strip, cells: "on|on|on|on|on|on"}
+  p: {t: "Servers for placement", c: mem, k: strip, cells: "on|on|on|on|on|on"}
+  g: {t: "GET, LIST, DELETE", s: "work", c: disk}
+  w: {t: "PUT", s: "works", c: disk}
+steps:
+- {t: "9:37. A command takes away far more servers than intended. [[O|a larger set of servers was removed than intended]]", on: "i p", set: {t: {m: [[0, "9:00"], [0.6, "9:37"], [6, "15:00"]]}, i: {cells: "on|on~|on~|on~|on~|on"}, p: {cells: "on~|on~|on~|on|on~|on~"}}}
+- {t: "Too few are left. Both parts have to restart completely. Nothing works now. [[O|caused each of these systems to require a full restart]] [[O|S3 was unable to service requests]]", on: "i p g w", set: {i: {cells: ".|.|.|.|.|."}, p: {cells: ".|.|.|.|.|."}, g: {s: "fail", c: dirty}, w: {s: "fails", c: dirty}}}
+- {t: "12:26. Enough of the index is back to answer the first requests. [[O|had activated enough capacity to begin servicing S3 GET, LIST, and DELETE requests]]", on: "i g", fl: "i>g", set: {t: {m: [[0.6, "9:37"], [3.4, "12:26"], [6, "15:00"]]}, i: {cells: "on|on|on|.|.|."}, g: {s: "partly", c: idle}}}
+- {t: "13:18. The index is back. Reading works normally, writing does not. [[O|the index subsystem was fully recovered and GET, LIST, and DELETE APIs were functioning normally]]", on: "i g", set: {t: {m: [[0.6, "9:37"], [4.3, "13:18"]]}, i: {cells: "on|on|on|on|on|on"}, g: {s: "work", c: disk}}}
+- {t: "13:54. Placement is back, and S3 takes new objects again. [[O|finished recovery at 1:54PM PST]] [[O|At this point, S3 was operating normally.]]", on: "p w", fl: "p>w", set: {t: {m: [[0.6, "9:37"], [4.9, "13:54"]]}, p: {cells: "on|on|on|on|on|on"}, w: {s: "works", c: disk}}}
+
+@ correctness | How AWS checks its own code | How it is built
+sum: **For the program on the storage servers, the engineers keep a small and simple model next to the real code. Millions of random tests compare the two before each release.** The tests also cover crashes and things that happen at the same time. [[P|The reference models developed for ShardStore are small executable specifications (1% of the implementation code) that emphasize simplicity]] [[P|we routinely run tens of millions of random test sequences before every ShardStore deployment]] [[P|including subtle crash consistency and concurrency problems]]
+src: P=p:shardstore B=h:bigsystem C=h:consistency
+rel: shardstore, soft-updates, strong-consistency, eleven-nines, reclamation
+par:
+# plain
+Two people add up the same long column. One uses a clever shortcut, the other counts slowly on the fingers. If the results differ, something is wrong with the shortcut. The slow way is so simple that you can trust it. [[P|the reference model for a log-structured merge tree [41] implementation is a hash map]] [[P|compares the output of each for equivalence]]
+Why such an effort? At the size of S3, an event that happens once in a billion requests happens several times a day. Ordinary tests alone do not find such cases. [[C|even if something happens only once in a billion requests, that means it happens multiple times per day within S3]] [[C|But they aren’t enough when you need to build a system with such a high bar for correctness.]]
+# ops
+- **What it has brought:** 16 errors were stopped before they reached customers. Most of them could have lost data or stored it wrongly. [[P|Our work has prevented 16 issues from reaching production, including subtle crash consistency and concurrency problems]] [[P|Most issues related to data integrity—they could cause data to be lost or stored incorrectly]]
+- **It is no proof.** The authors say so themselves: a successful run only means that no error was found. [[P|their reporting success does not mean the code is correct, only that they could not find a bug]]
+- **People check too.** Before a change that could touch the safety of data, the engineers write down everything that might go wrong and how the change stands up to it. [[B|When an engineer makes changes that can result in a change to our durability posture, we do a durability review.]] [[B|The goal is to provide a summary of the change, a comprehensive list of threats, then describe how the change is resilient to those threats.]]
+# dev
+- **One after the other, without crashes:** a random list of operations runs against the model and the real program. After each step both must have the same content. [[P|For each operation in the sequence, the test case applies the operation to both reference model and implementation, compares the output of each for equivalence]]
+- **With crashes:** the test stops the program at any point and throws away part of its memory. Whatever had been reported as stored must still be there. [[P|persistence: if a dependency says an operation has persisted before a crash, it should be readable after a crash (unless superseded by a later persisted operation)]] [[P|The RebootType parameter controls which data in volatile memory is persisted to disk by the crash]]
+- **At the same time:** a model checker tries many different orders in which the threads can run. AWS has published the one called Shuttle. [[P|we developed and open-sourced the stateless model checker Shuttle [47], which implements randomized algorithms]]
+- **The model lives in the same repository** and is written in the same language, Rust. It also replaces the real part in simple tests. So it stays up to date. [[B|checked into the same repository alongside the real production ShardStore implementation]] [[P|use the index reference model (a hash map) as a mock of the index component]]
+- **For strong consistency** AWS went further and also proved the algorithm. That was more work than the program itself. See {strong-consistency}. [[C|deductive proofs of our proposed cache coherence algorithm]] [[C|They were more work, in fact, than the actual implementation itself.]]
+# scene
+rows: ["t", "m r", "v"]
+nodes:
+  t: {t: "Random operations", k: strip, cells: "put a|put b|crash|get a"}
+  m: {t: "Model", s: "a plain hash map", c: idle, k: strip, cells: ".|."}
+  r: {t: "Real program", s: "tree, extents, caches", c: disk, k: strip, cells: ".|."}
+  v: {t: "Compare", s: "", k: actor}
+steps:
+- {t: "The same random operation goes to both. [[P|the test case applies the operation to both reference model and implementation]]", on: "t m r", fl: "t>m t>r", set: {t: {cells: "put a^|put b|crash|get a"}, m: {cells: "a|."}, r: {cells: "a|."}}}
+- {t: "After each operation the contents are compared. [[P|compares the output of each for equivalence]]", on: "m r v", fl: "m>v r>v", set: {v: {s: "equal"}}}
+- {t: "b is written. But the real program has it only in memory so far, and says so. [[P|Dependencies also have an is_persistent operation that clients can use to poll the persistence of an operation.]]", on: "t m r", fl: "t>m t>r", set: {t: {cells: "put a|put b^|crash|get a"}, m: {cells: "a|b"}, r: {cells: "a+|b*"}, v: {s: ""}}}
+- {t: "A crash. b is lost. That is allowed, because it was never reported as stored. [[P|if a dependency says an operation has persisted before a crash, it should be readable after a crash]]", on: "t r", set: {t: {cells: "put a|put b|crash^|get a"}, r: {cells: "a+|b~"}}}
+- {t: "a had been reported as stored. It must be there. If not, the test has found an error. [[P|it should be readable after a crash (unless superseded by a later persisted operation)]]", on: "r v", fl: "r>v", set: {t: {cells: "put a|put b|crash|get a^"}, r: {cells: "a^|."}, v: {s: "a is there: passed"}}}

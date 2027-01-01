@@ -1,0 +1,230 @@
+@ objects-vs-files | Objects are not files | File system
+sum: **A file can be changed in the middle, by several programs at once. An object is made whole, and only ever replaced as a whole.** Most surprises with S3 come from tools that treat the one as the other. [[H|I can update a record in a database in place, or append data to a log]] [[H|the idea of writing to the middle of an object while someone else is accessing it is more or less sacrilege]]
+src: H=h:files N=n:rename.2 F=n:fsync.2 A=a:PutObject G=u:optimizing-performance-design-patterns S=u:s3-files-synchronization W=u:Welcome E=u:how-s3-evaluates-access-control
+rel: objects, keys, copy-rename, mountpoint, s3-files, no-file-system, put-safe
+par:
+# plain
+A file is a notebook: you leaf through it, cross something out, add a line, and somebody else can read it meanwhile. An object is a printed letter. To change it, you print a new one. [[H|The immutability of objects is an assumption that is cooked into APIs and applications.]]
+Both have good reasons. Because an object never changes, it can be cached, checked with a checksum, kept as an old version and copied elsewhere, without asking whether somebody is just writing to it. [[H|Tools will download and verify content hashes, they will use object versioning to preserve old copies.]]
+# ops
+- **Do not put the data files of a database on S3** and expect it to work like a disk. PostgreSQL or Redis change single pages and append to logs. Here each small change would mean sending the whole object again. How tables can live on S3 all the same is told in {s3-tables}. [[H|often mutation heavy]] [[A|Amazon S3 never adds partial objects; if you receive a success response, Amazon S3 added the entire object to the bucket.]]
+- **Backups, logs that are finished, images, and data for analysis fit well:** written once, read often. [[H|Customers use similar pipelines to trigger log processing, image transcoding and all sorts of other stuff]]
+- **If you need files, there are two bridges:** {mountpoint} is a thin one with many limits. {s3-files} is a real file system in front of the bucket. [[H|allows any existing S3 data to be accessed directly as a network attached file system]]
+# dev
+- **Rename:** on ext4, XFS, ZFS and Btrfs, `rename` replaces a file in one step, and for this reason many programs write a temporary file first. A normal bucket cannot do that. Here the PUT itself is the single step: {copy-rename}. [[N|If newpath already exists, it will be atomically replaced, so that there is no point at which another process attempting to access newpath will find it missing.]] [[H|Many applications depend on the ability to do atomic file renames as a way of making a large change visible all at once.]] [[H|S3 has no native rename operation]]
+- **fsync:** on a local disk a `write` is at first only in memory, and `fsync` brings it to the disk. With S3 there is nothing in between. The answer to the PUT is the promise. [[F|transfers ("flushes") all modified in-core data of (i.e., modified buffer cache pages for) the file referred to by the file descriptor fd to the disk device]] [[W|If a PUT request is successful, your data is safely stored.]]
+- **Directories:** a file system keeps a list of the files for each directory. In a normal bucket there is only one long sorted list of keys, and the directories are made up when you look: {listing}. [[S|S3 has no native concept of directories]]
+- **Rights:** a file system checks once when a file is opened. S3 checks every request. [[H|often evaluating up front and then using a handle for persistent future access]] [[E|it first verifies that the requester has the necessary permissions]]
+- **Distance:** every read is a request over the network, and often takes tens of milliseconds. A program that reads in tiny steps, as it does with a local file, waits for each one. So read ahead and read much at once: {range-reads}. [[G|median latencies are often in the tens of milliseconds range]]
+# scene
+rows: ["p", "f o", "r"]
+nodes:
+  p: {t: "Program", s: "wants to change B", k: actor}
+  f: {t: "File on a disk", c: disk, k: strip, cells: "A+|B+|C+|D+"}
+  o: {t: "Object in S3", c: disk, k: strip, cells: "A+|B+|C+|D+"}
+  r: {t: "Somebody who is reading", s: "", k: actor}
+steps:
+- {t: "In the file the program overwrites just this one place. [[H|I can update a record in a database in place]]", on: "p f", fl: "p>f", set: {f: {cells: "A+|b*|C+|D+"}}}
+- {t: "Whoever reads at the same time may see the change at once, even in the middle. [[H|you can concurrently access that file and see my change almost instantaneously, to an arbitrary sub-region of the file]]", on: "f r", fl: "f>r", set: {r: {s: "sees A b C D"}}}
+- {t: "In S3 this does not exist. The program must send the whole object again. [[H|writing to the middle of an object while someone else is accessing it is more or less sacrilege]]", on: "p o", fl: "p>o", set: {p: {s: "sends A b C D"}, r: {s: ""}}}
+- {t: "Until the new one is complete, everybody gets the old one, and it is whole. [[A|Amazon S3 never adds partial objects]]", on: "o r", fl: "o>r", set: {r: {s: "sees A B C D"}}}
+- {t: "Then the new object takes its place, all at once. [[W|will return the data written by the PUT request]]", on: "o r", fl: "o>r", set: {o: {cells: "A+|b+|C+|D+"}, r: {s: "sees A b C D"}, p: {s: "200 OK"}}}
+
+@ no-file-system | What lies on the disks: extents instead of files | File system
+sum: **The paper on ShardStore describes no file system below it. The program divides the disk into extents itself, and does much of what ext4, XFS, ZFS or Btrfs would do elsewhere.** It even has its own cache and its own order of writing. [[P|Extents are contiguous regions of physical storage on a disk; a typical disk has tens of thousands of extents.]] [[P|as a low-level system, ShardStore requires a small amount of unsafe Rust code, mostly for interacting with block devices]] [[P|background maintenance tasks (e.g., LSM tree compaction, buffer cache flushing, etc)]] [[P|ShardStore's IO scheduler ensures that writebacks respect these dependencies.]]
+src: P=p:shardstore J=k:filesystems/ext4/journal X=k:admin-guide/xfs Z=z:Basic~Concepts/Copy-on-write R=z:Basic~Concepts/Operations/Scrub~and~Resilver B=b:ch-checksumming D=u:DataDurability I=b:Introduction
+rel: shardstore, extents, soft-updates, zoned-disks, checksums, objects-vs-files, reclamation
+par:
+# plain
+Many databases are tenants: the house belongs to the file system, and they get rooms, called files. ShardStore owns the house. That is more work, but nobody has to be asked before a wall is moved. [[P|flexibility in placing each shard's data on disk]]
+# ops
+- **There is nothing to tune here.** These servers belong to AWS. If you run a database of your own, the comparison below shows which of these tasks your file system does for you. [[P|ShardStore runs on storage hosts with multiple HDDs.]]
+- **Where are the sources silent?** The paper describes the storage servers. On which file system the index or the front servers work, they do not say. [[P|Each storage node stores shards of customer objects]]
+# dev
+- **Free space and names:** a file system has tables for free blocks, directories and inodes. ShardStore needs a write pointer for each extent and one tree for all shards. [[P|tracked by a write pointer defining the next valid write position]] [[P|The LSM tree maps each shard identifier to a list of (pointers to) chunks, each of which is stored within an extent.]]
+- **After a crash, ext4 and XFS use a log.** ext4 writes its metadata into a journal first and plays it back after a crash. The data itself normally does not go there. XFS has a log for its metadata too. [[J|the ext4 filesystem employs a journal to protect the filesystem against metadata inconsistencies in the case of a system crash]] [[J|For performance reasons, ext4 by default only writes filesystem metadata through the journal.]] [[X|Use an external log (metadata journal) and/or real-time device.]]
+- **ZFS never overwrites what is in use, and Btrfs works in the same way.** They write the new block to a free place and then change the pointer above it. ShardStore is closest to this: here too the new data goes to a free place, and then the pointer follows. [[Z|a block that is in use is never overwritten]] [[Z|Changing data means writing it somewhere else and then switching over to the new version.]] [[I|BTRFS is a modern copy on write (COW) filesystem for Linux]]
+- **But ZFS has one root for everything,** and with it one moment in which all changes become valid together. ShardStore has no such moment. Each write only names what must come before it. See {soft-updates}. [[Z|At the root sits the uberblock.]] [[P|construct dependency graphs at run time that dictate valid write orderings]]
+- **Checksums:** ZFS and Btrfs check every block when it is read. ShardStore also works with checksums. In S3 there is one more, which your client calculates before it sends the data: {checksums}. [[R|Every read verifies the block's checksum.]] [[B|Data and metadata are checksummed by default.]] [[B|verified after reading the blocks from devices]] [[P|by validating checksums]]
+- **Spare copies:** ZFS repairs a bad block from a mirror in the same machine. ShardStore keeps nothing twice on one server, because the other pieces are on other servers. [[R|On a mismatch, a pool with redundancy — mirror, raidz, draid, or copies>1 — fetches a good copy, returns it to the application, and rewrites the bad one.]] [[P|storage nodes need not replicate their stored data internally]]
+- **The regular search for silent damage** exists in both worlds. In ZFS it is called scrub and you start it. In S3 it is done for you, regularly. [[R|a scrub verifies everything, a resilver rebuilds what is known to be missing]] [[D|they also regularly verify the integrity of your data using checksums]]
+# scene
+rows: ["d1 d2 d3", "l1 l2 l3", "k"]
+nodes:
+  d1: {t: "Database on ext4 or XFS", s: "", k: actor}
+  d2: {t: "Database on ZFS or Btrfs", s: "", k: actor}
+  d3: {t: "ShardStore", s: "", k: actor}
+  l1: {t: "Journal and blocks", c: disk, k: strip, cells: ".|old"}
+  l2: {t: "Tree of blocks", c: disk, k: strip, cells: "old|."}
+  l3: {t: "Extents", c: disk, k: strip, cells: "old|."}
+  k: {t: "How it stays whole after a crash", s: ""}
+steps:
+- {t: "All three want to replace \"old\" with \"new\", and the power may fail at any time. [[P|any crash state of the disk is consistent]]", on: "d1 d2 d3", set: {d1: {s: "write new"}, d2: {s: "write new"}, d3: {s: "write new"}}}
+- {t: "ext4 writes the change of its metadata into the journal first, and later to its place. [[J|At some later point in time, the journal code writes the transactions to their final locations on disk]]", on: "d1 l1 k", fl: "d1>l1", set: {l1: {cells: "change+|new*"}, k: {s: "ext4, XFS: the journal is played back"}}}
+- {t: "ZFS and Btrfs write to a free place and then a new root. [[Z|writes the new data to free space;]] [[Z|finally writes a new uberblock]]", on: "d2 l2 k", fl: "d2>l2", set: {l1: {cells: "done|new+"}, l2: {cells: "old|new+|root+"}, k: {s: "ZFS, Btrfs: the last complete root counts"}}}
+- {t: "ShardStore writes the data behind the last write, and then the pointers in the right order. [[P|orchestrates the order in which writes are sent to disk]]", on: "d3 l3 k", fl: "d3>l3", set: {l3: {cells: "old|new+|pointer+"}, k: {s: "ShardStore: nothing points to what is not there yet"}}}
+- {t: "No journal in between. Each byte of the data is written once, until the cleaner moves it. [[P|avoid the cost of redirecting writes through a write-ahead log]] [[P|evacuated to a new extent]]", on: "d3 l3"}
+
+@ zoned-disks | Disks that can only be written in order | File system
+sum: **Shingled hard disks are divided into zones. A zone can only be written from front to back, and erased as a whole.** ShardStore can use such disks and normal ones, because it writes like this anyway. [[Z|The most common form of zoned storage today uses the SCSI Zoned Block Commands (ZBC) and Zoned ATA Commands (ZAC) interfaces on Shingled Magnetic Recording (SMR) HDDs.]] [[Z|these zones accept random reads but must be written sequentially]] [[Z|Sequential zones must first be erased using a special command (zone reset) before rewriting.]] [[P|To support both zoned and conventional disks, ShardStore provides its own implementation of the extent append operation in terms of the write system call.]]
+src: P=p:shardstore Z=k:filesystems/zonefs B=b:ch-zoned-intro X=k:admin-guide/xfs
+rel: extents, hard-disks, no-file-system, reclamation, shardstore
+par:
+# plain
+Shingles are the tiles on a roof. If you want to change a tile in the middle, you must first take off all the tiles that lie over it. So you lay a roof from the bottom to the top, and if it has to be renewed, you take off the whole side. [[Z|As a result of this write constraint, LBAs in a sequential zone cannot be overwritten.]]
+# ops
+- **With S3 you never see this.** The paper says only that ShardStore supports both kinds of disk, not how many of each S3 uses. [[P|To support both zoned and conventional disks]]
+- **If you buy such disks yourself,** check whether the disk shows its zones or hides them. If it hides them, it moves data by itself, and a special mode of the file system does not help. [[B|Note that there are devices that appear as non-zoned but actually are, this is drive-managed and using zoned mode won't help.]]
+# dev
+- **What the disk does:** each zone has a write pointer. You may only write where it stands. To write again from the start, you reset the whole zone. This is exactly the picture of an extent. [[Z|Each sequential zone has a write pointer maintained by the device that keeps track of the mandatory start LBA position of the next write to the device.]] [[P|Each extent has a reset operation to return the write pointer to the beginning of the extent and allow overwrites.]]
+- **Btrfs** has a zoned mode since Linux 5.12. Because it never overwrites, it only had to choose the places differently. Zones are typically 256 MiB or 1 GiB. Old zones are emptied in the background and reset, as in ShardStore. [[B|Since version 5.12 btrfs supports so called zoned mode.]] [[B|the zoned mode only requires block placement that follows the device constraints]] [[B|typical sizes are 256MiB or 1GiB]] [[B|relocates the remaining blocks in use to a new zone]]
+- **XFS** can use zoned devices for its real-time part, and has a garbage collection for that. [[X|Specify the max number of zones to keep open for writing on a zoned rt device.]] [[X|garbage collection will always aim to free a minimum amount of blocks]]
+- **zonefs** shows each zone as one file to which you can only append. It was made for programs like ShardStore that bring their own layout. Whether ShardStore uses it is not said. [[Z|zonefs is a very simple file system exposing each zone of a zoned block device as a file]] [[Z|One example of this approach is the implementation of LSM (log-structured merge) tree structures]]
+- **ext4 and ZFS:** in the pages that this guide reads, neither describes a mode for such zones, so nothing is claimed about them here. [[Z|Unlike a regular POSIX-compliant file system with native zoned block device support (e.g. f2fs)]]
+- **Flash memory can have zones too.** Then it is not about the tracks but about less copying inside the device. [[Z|Solid State Disks (SSD) storage devices can also implement a zoned interface to, for instance, reduce internal write amplification due to garbage collection.]]
+# scene
+rows: ["n", "z", "p", "y"]
+nodes:
+  n: {t: "Normal disk", c: disk, k: strip, cells: "A+|B+|C+|D+|E+"}
+  z: {t: "Zone of a shingled disk", s: "the tracks overlap", c: disk, k: strip, cells: "A+|B+|C+|.|."}
+  p: {t: "Write pointer", s: "after C"}
+  y: {t: "Another zone", c: disk, k: strip, cells: ".|.|.|.|."}
+steps:
+- {t: "On a normal disk any place can be written again. [[Z|Any read or write access can be executed, similarly to a regular block device.]]", on: "n", set: {n: {cells: "A+|b*|C+|D+|E+"}}}
+- {t: "On the shingled one only the place at the pointer can be written. [[Z|must be written sequentially]]", on: "z p", fl: "p>z", set: {n: {cells: "A+|b+|C+|D+|E+"}, z: {cells: "A+|B+|C+|b*|."}, p: {s: "after b"}}}
+- {t: "So the new b stands behind, and the old B is only waste. [[B|overwriting data or COW changes in metadata make parts of the zones used but not connected to the filesystem structures]]", on: "z", set: {z: {cells: "A+|B~|C+|b+|."}}}
+- {t: "If there is too much waste, what is still good moves to another zone. [[B|relocates the remaining blocks in use to a new zone]]", on: "z y", fl: "z>y", set: {y: {cells: "A+|C+|b+|.|."}, z: {cells: "A~|B~|C~|b~|."}}}
+- {t: "Then the old zone is reset and can be written from the start. [[B|The old one is reset and can be used again.]]", on: "z p", set: {z: {cells: ".|.|.|.|."}, p: {s: "at the start"}}}
+
+@ mountpoint | Mountpoint: a bucket as a directory | File system
+sum: **Mountpoint for Amazon S3 is a small open source program that shows a bucket as a directory on Linux. It turns each file operation into requests to S3. What S3 cannot do well, it refuses.** It is meant for reading large files quickly, not for replacing a file system. [[S|Mountpoint for Amazon S3 allows your applications to access objects stored in Amazon S3 through file operations like open and read.]] [[S|Mountpoint does not support file behaviors that cannot be implemented efficiently against S3's object APIs.]] [[S|Mountpoint fails early and explicitly]]
+src: S=m:doc/SEMANTICS.md C=m:doc/CONFIGURATION.md P=m:mountpoint-s3-fs/src/prefetch.rs F=k:filesystems/fuse/fuse
+rel: mountpoint-writes, mountpoint-cache, objects-vs-files, range-reads, client-library, s3-files, keys
+par: prefix, delimiter, Range
+# plain
+An interpreter between two people. One says "open the file, read the next lines". The interpreter asks S3 for a range of bytes, and is already fetching the next ones, because most people read on. If somebody asks for something that does not exist in the other language, the interpreter says so and does not make anything up. [[S|We would rather cause applications to fail with IO errors than silently accept operations that Mountpoint will never successfully persist, such as extended attributes.]]
+# ops
+- **Ideal:** many machines read the same large files from front to back, for example for analysis or training. [[S|This file access is optimized for applications that need high read throughput to large objects, potentially from many clients at once, and to write new objects sequentially from a single client at a time.]]
+- **Unsuitable:** databases, editors, and everything that changes files or locks them. For those, AWS itself points to other services. [[S|POSIX file locks (lockf) are not supported.]] [[S|writes must always start from the beginning of the file and must be made sequentially]] [[S|If you need support for richer file system semantics that Mountpoint does not provide, you should consider other AWS file services such as Amazon Elastic File System or Amazon FSx.]]
+- **Deleting and overwriting are off** until you allow them with `--allow-delete` and `--allow-overwrite`. [[S|By default, Mountpoint does not allow deleting existing objects with commands like rm.]] [[S|If the --allow-overwrite flag is set at startup time, Mountpoint also supports replacing existing objects by allowing writes to existing files]]
+- **Some objects do not appear.** If there is an object `blue` and another `blue/image.jpg`, you only see the directory. [[S|If your bucket's directory structure would result in this state, only the directory will be accessible.]]
+- **How much memory?** It aims to stay below 95 percent of what the machine has. In a container with other programs, set `--memory-target`. [[C|--memory-target defaults to 95% of total (or cgroup-limited) memory.]] [[C|The target is not a guaranteed limit]]
+# dev
+- **How a file system can be a normal program:** the Linux kernel passes the file operations on to a process in user space. This is called FUSE. [[F|A filesystem in which data and metadata are provided by an ordinary userspace process.]] [[F|The filesystem can be accessed normally through the kernel interface.]]
+- **Reading ahead** is the heart of it. The first request fetches 1 MiB and 128 KiB. As long as you read on in order, the window doubles each time, up to 2 GiB for each open file. [[P|When prefetching starts, it will fetch 1MiB + 128KiB at time of writing.]] [[P|sequential_prefetch_multiplier: 2,]] [[C|scaling up to a maximum of 2 GiB per file handle by default]]
+- **A jump ends this.** If you jump forward by not more than 16 MiB, it waits for the data, which is on its way anyway. Further away it drops everything and starts again with a small window. So random reads are slow. [[P|max_forward_seek_wait_distance: 16 * 1024 * 1024,]] [[P|If the reader ever makes a non-sequential read, we abandon the prefetching and start again with a new GetObject request with minimum read window size.]]
+- **One file, one version.** If somebody replaces the object while you read, you get the old data or the new, but never a mixture. Open the file again to be sure to see the newest. [[S|the reads will return either the old data or the new data, but never partial or corrupt data]] [[S|To guarantee your reads see the newest object data, you can re-open the file after modifying the object.]]
+- **Directories are only in the head of Mountpoint.** It makes them out of the slashes in the keys. `mkdir` changes nothing in the bucket, until there is a file in it. [[S|Mountpoint automatically infers a directory structure for your bucket by treating the / separator in your object keys as a delimiter between directories]] [[S|Creating a new directory is a local operation and no changes are made to your S3 bucket.]]
+- **Checked against a model,** like the storage servers: the tests compare Mountpoint with a small reference program. [[S|We test Mountpoint against these restrictions using a reference model that programmatically encodes the expected mapping between S3 objects and file system structure.]]
+# scene
+rows: ["p", "k", "m", "w", "o"]
+nodes:
+  p: {t: "Program", s: "", k: actor}
+  k: {t: "Linux kernel", s: "FUSE"}
+  m: {t: "Mountpoint", s: "", c: mem}
+  w: {t: "Read ahead, in memory", c: mem, k: strip, cells: ".|.|.|."}
+  o: {t: "Object big.csv", c: disk, k: strip, cells: "1|2|3|4|5|6|7|8"}
+steps:
+- {t: "The program reads the beginning of the file. The kernel passes this on to Mountpoint. [[F|data and metadata are provided by an ordinary userspace process]]", on: "p k m", fl: "p>k k>m", set: {p: {s: "read the first 4 KB"}}}
+- {t: "Mountpoint fetches more than was asked for. [[P|it will fetch 1MiB + 128KiB at time of writing]]", on: "m w o", fl: "o>m", set: {m: {s: "window: 1.1 MiB"}, w: {cells: "1|.|.|."}, o: {cells: "1^|2|3|4|5|6|7|8"}}}
+- {t: "The program reads on. The window grows, and more requests run at once. [[P|As the reader continues to make sequential reads, we increase the size of the read window up to some maximum.]]", on: "p m w o", fl: "o>m", set: {p: {s: "read on"}, m: {s: "window: twice as large each time"}, w: {cells: "2|3|4|5"}, o: {cells: "1|2^|3^|4^|5^|6|7|8"}}}
+- {t: "Now the program is served from memory. [[C|Mountpoint downloads object contents into memory ahead of read requests in order to optimize sequential-read throughput.]]", on: "w m k p", fl: "m>k k>p", set: {w: {cells: "3|4|5|6"}, o: {cells: "1|2|3|4|5|6^|7|8"}}}
+- {t: "It jumps far away. Everything that was fetched is thrown away, and the window is small again. [[P|we abandon the prefetching and start again with a new GetObject request with minimum read window size]]", on: "p m w", set: {p: {s: "jump to the end"}, m: {s: "window: 1.1 MiB"}, w: {cells: "8|.|.|."}, o: {cells: "1|2|3|4|5|6|7|8^"}}}
+
+@ mountpoint-writes | Mountpoint: how writing works | File system
+sum: **Mountpoint can only write a file as a whole, from front to back, by one writer. The object appears in the bucket when the file is closed, all at once.** [[S|writes must always start from the beginning of the file and must be made sequentially]] [[S|The new (or overwritten) object will be visible to other S3 clients only after successfully closing it (or on fsync).]]
+src: S=m:doc/SEMANTICS.md C=m:doc/CONFIGURATION.md Q=u:qfacts F=n:fsync.2
+rel: mountpoint, multipart, objects-vs-files, copy-rename, express, conditional-requests
+par: partNumber, x-amz-write-offset-bytes, x-amz-rename-source
+# plain
+A live broadcast of a letter: while you are still writing, the finished pages are already on their way. But the recipient may only open the envelope when you have said "done". You cannot go back to page one. [[S|The upload to S3 starts as soon as Mountpoint receives the first write request and cannot be cancelled.]]
+# ops
+- **Call `fsync` and look at the result,** if the file must really be in S3. After that you cannot write on. An error can also come only at `close`. [[S|If your application needs to guarantee that a new file has been uploaded to S3, it should call fsync on the file before closing it.]] [[S|You cannot continue writing to the file after calling fsync.]] [[S|If the fsync operation returns an error, the file may not have been uploaded.]] [[S|close also generally completes the upload of the object and reports an error if not successful.]]
+- **`Cannot allocate memory` when opening a file** means that too many files are open for writing. With 512 MiB of memory, 47 are possible. Give it more memory or use smaller parts. [[C|With the default 8 MiB part sizes, a 512 MiB memory target allows 47 files open for writing, and a 4 GiB target allows 447.]] [[C|To raise the cap, increase --memory-target or decrease --write-part-size.]]
+- **Largest file:** 10,000 parts of 8 MiB, about 80 GB. For larger ones raise `--write-part-size`. [[Q|Maximum number of parts per upload / 10,000]] [[C|To increase the maximum object size for writes, use the --write-part-size command-line argument to specify a maximum number of bytes per part, which defaults to 8 MiB.]]
+# dev
+- **Behind it is a multipart upload.** Each part of 8 MiB is sent as soon as it is full, several at once. `close` completes it. See {multipart}. [[S|The data is uploaded to S3 in fixed-size parts (controlled by --write-part-size).]] [[S|optimizes for high write throughput using multiple concurrent upload requests]]
+- **Two machines write the same file.** They do not know of each other. Mountpoint looks only at the beginning whether the object exists. If another one appears before you finish, yours replaces it. [[S|there is no coordination between writes to the same object]] [[S|Mountpoint checks whether an object with the same key already exists, but if one is uploaded to the bucket after that check, Mountpoint will replace it when completing the write]]
+- **Rename is refused in normal buckets,** because it would mean copying and deleting. On {express} it works, in one step. Programs that write a temporary file and then rename it fail in normal buckets. [[S|Attempting to rename files where unsupported by S3 will result in the operation being rejected.]] [[S|Mountpoint supports atomic file rename for objects stored in the S3 Express One Zone storage class.]]
+- **Append also exists only there,** with `--incremental-upload`. Then the parts are visible before the file is closed, and after `fsync` you may write on. [[S|For objects stored in S3 Express One Zone, Mountpoint supports appending to files.]] [[S|partial writes will be visible to other S3 clients before the file is closed]]
+- **Compared with a local file system:** on ext4 or XFS, `fsync` brings the pages of the file to the disk, and the name in the directory needs an `fsync` of its own. Here there is one step for both: the object with its key is there, or it is not. [[F|Calling fsync() does not necessarily ensure that the entry in the directory containing the file has also reached disk.]] [[S|By default, Mountpoint ensures that new file uploads to a single key are atomic.]]
+# scene
+rows: ["p", "b", "u", "l"]
+nodes:
+  p: {t: "Program", s: "", k: actor}
+  b: {t: "Buffer in Mountpoint", c: mem, k: strip, cells: "."}
+  u: {t: "Unfinished upload in S3", c: disk, k: strip, cells: ".|.|."}
+  l: {t: "What others see in the bucket", k: strip, c: mem, cells: "."}
+steps:
+- {t: "The program creates a file and writes. The data is collected into a part. [[S|writes must always start from the beginning of the file]]", on: "p b", fl: "p>b", set: {p: {s: "open, write, write"}, b: {cells: "part 1*"}}}
+- {t: "When the part is full, it is sent, while the program goes on. [[S|Mountpoint uploads new files to S3 asynchronously]]", on: "b u", fl: "b>u", set: {b: {cells: "part 2*"}, u: {cells: "1+|.|."}}}
+- {t: "It tries to go back to the beginning. Mountpoint refuses. [[S|writes after seeking to any offset other than the end of the previous write will fail]]", on: "p", set: {p: {s: "write at the start: error"}}}
+- {t: "Others still see nothing. [[S|visible to other S3 clients only once the upload completes]]", on: "l u"}
+- {t: "close sends the rest and completes the upload. Now the object is there, whole. [[S|As soon as an upload completes, other clients are able to see the new key and the entire content of the object.]]", on: "p b u l", fl: "p>b b>u u>l", set: {p: {s: "close: fine"}, b: {cells: "."}, u: {cells: ".|.|."}, l: {cells: "report.csv+"}}}
+
+@ mountpoint-cache | Mountpoint: caches, and how old they may be | File system
+sum: **Without a cache Mountpoint is nearly as consistent as S3 itself. With one it becomes faster and cheaper, but it may show an old state for up to a minute.** You choose the time. [[S|By default, Mountpoint provides strong read-after-write consistency for file writes, directory listing operations, and new object creation.]] [[S|you may see stale file system metadata or object data for up to the cache's metadata time-to-live (TTL), which defaults to 1 minute]]
+src: S=m:doc/SEMANTICS.md C=m:doc/CONFIGURATION.md D=m:mountpoint-s3-fs/src/data_cache/disk_data_cache.rs
+rel: mountpoint, strong-consistency, etag, express, s3-files, acceleration
+par: If-Match
+# plain
+You keep a copy of a book on your desk, so that you do not have to go to the library each time. On it stands when you last asked whether there is a new edition. If that is less than a minute ago, you believe the copy. Otherwise you ask for the number of the edition, and only fetch the book if it is another one. [[C|After this period, Mountpoint revalidates if the cached data is still accurate by verifying the object's etag hasn't changed.]]
+# ops
+- **Three places:** a directory on a local disk (`--cache`), a bucket of the class {express} that many machines share (`--cache-xz`), or both. [[C|You can opt in to a local cache in your Amazon EC2 instance storage, instance memory, or an Amazon EBS volume.]] [[C|you can cache object content on S3 Express One Zone, shared across many instances]] [[C|you can use a local cache and shared cache together]]
+- **When does it pay?** If the same data is read again and again. For small files on many machines take the shared one. [[C|You should use a local cache if you repeatedly read the same data from the same compute instance]] [[C|You should use the shared cache if you repeatedly read small objects (up to 1 MB) from multiple compute instances]]
+- **If the data never changes,** set `--metadata-ttl indefinite`. Then it does not ask again at all. [[C|for example because the content of the mounted S3 bucket does not change, you should use --metadata-ttl indefinite]]
+- **The cache goes around the rights.** The local one is not encrypted by Mountpoint. In the shared one, everybody who may read the cache bucket can read the copies, even without any right to the original. [[C|Mountpoint will persist unencrypted object content from your mounted S3 bucket at the local cache location provided at mount]] [[C|users who have permissions on your S3 directory bucket can read data stored in the shared cache, even if they do not have permissions on the mounted S3 bucket]]
+- **The shared cache is never emptied by Mountpoint.** Set a {lifecycle} rule. [[C|Mountpoint for Amazon S3 never deletes cached objects from S3 directory buckets.]]
+# dev
+- **Even without a cache** the size and date of a file can be up to one second old, if it was looked at just before. Listings are always fresh. [[S|Mountpoint may return stale metadata for that object for up to 1 second, by default]] [[S|Directory listings will never be stale and always reflect the current metadata.]]
+- **It remembers what does not exist, too.** You ask for a file, it is not there, and somebody uploads it. Then it stays invisible for you until the time has passed. If you create it yourself in this time, you replace the other one, even without `--allow-overwrite`. [[S|When caching is enabled, Mountpoint also remembers when objects do not exist.]] [[C|an object concurrently uploaded to your S3 bucket within the TTL may be overwritten even if Mountpoint was launched without the --allow-overwrite flag]]
+- **Never a mixture:** the blocks in the cache are stored with the ETag of the object. A block of another version does not count. [[S|will never return corrupt data or combine data from two versions of the file]] [[D|let etag_match = etag == self.etag;]]
+- **What the local file system sees:** many files in one directory of the cache, on ext4, XFS or whatever you have put on that disk. Mountpoint stops before the free space falls below 5 percent, and throws away first what was not used for the longest time. When it starts and ends, it empties the directory. [[C|Mountpoint will limit the maximum size of the local cache such that the free space on the file system does not fall below 5%, and will automatically evict the least recently used content]] [[C|The cache directory is not reusable by other Mountpoint processes and will be cleaned at mount time and exit.]]
+- **To go past the cache once,** open the file with `O_DIRECT`. [[S|To force an up-to-date view of a file, use the O_DIRECT flag when opening the file for reading.]]
+# scene
+rows: ["p", "m", "c", "o"]
+nodes:
+  p: {t: "Program", s: "", k: actor}
+  m: {t: "Mountpoint", s: "may trust the cache for 60 s"}
+  c: {t: "Cache on the local disk", c: mem, k: strip, cells: "."}
+  o: {t: "Object in S3, ETag aa", c: disk, k: strip, cells: "old+"}
+steps:
+- {t: "The first read comes from S3. A copy stays in the cache, together with the ETag. [[S|Parts of the file that are read from S3 will then be cached and available for subsequent repeated reads.]]", on: "p m c o", fl: "o>m m>c", set: {p: {s: "gets old"}, c: {cells: "old|aa"}}}
+- {t: "The second read does not touch S3. [[C|Mountpoint can serve supported file system requests from the cache]]", on: "p m c", fl: "c>m m>p", set: {c: {cells: "old^|aa"}}}
+- {t: "Somebody replaces the object. For up to a minute, the program still gets the old one. [[S|you may see stale file system metadata or object data]]", on: "p c o", fl: "c>m m>p", set: {o: {t: "Object in S3, ETag bb", cells: "new+"}}}
+- {t: "The minute is over. Mountpoint asks S3 for the ETag, and it is another one. [[C|verifying the object's etag hasn't changed]]", on: "m o", fl: "m>o", set: {m: {s: "aa is no longer valid"}, c: {cells: "old~|aa~"}}}
+- {t: "It fetches the new object. Old and new are never mixed. [[S|never return corrupt data or combine data from two versions of the file]]", on: "p m c o", fl: "o>m m>c m>p", set: {m: {s: "may trust the cache for 60 s"}, c: {cells: "new|bb"}, p: {s: "gets new"}}}
+
+@ s3-files | S3 Files: a real file system in front | File system
+sum: **S3 Files puts a shared file system before a bucket. You work with files as usual. About a minute after the last change they are written to the bucket as whole objects.** It is new since 2026 and built on the Elastic File System (EFS). [[F|S3 Files is a shared file system that connects any AWS compute resource directly with your data in Amazon S3.]] [[Y|S3 Files waits for a period of write inactivity (60 seconds) before exporting those changes back to your S3 bucket]] [[H|Today, we are launching S3 Files, a new S3 feature that integrates the Amazon Elastic File System (EFS) into S3]] [[F|Built using Amazon EFS]]
+src: F=u:s3-files Y=u:s3-files-synchronization H=h:files
+rel: objects-vs-files, mountpoint, copy-rename, versioning, events, express
+par: VersioningConfiguration.Status
+# plain
+A desk before the archive. On the desk you scribble, erase and move things around. When you leave a sheet alone for a minute, a clerk puts a clean copy into the archive. What you have not touched for a month is cleared from the desk, because it is in the archive anyway. [[H|changes would be able to accumulate in EFS, and then be pushed down collectively to S3]] [[Y|If a file in your file system has not been read for 30 days (configurable) and its changes have already been synchronized to the S3 bucket, S3 Files removes the file data from the file system.]]
+# ops
+- **Files or Mountpoint?** Mountpoint is a program without a service behind it, and it can only read and write new files. S3 Files can do what programs expect from a file system, and you pay for the fast storage in between. [[F|with full file system semantics and low-latency performance]] [[F|You pay a storage rate for data residing on the high-performance storage.]]
+- **If both sides change the same thing, the bucket wins.** Your file goes to a directory called lost and found. It is not copied to the bucket. So look into this directory now and then. [[Y|S3 Files treats the S3 bucket as the source of truth in case of conflicts]] [[Y|moves the conflicting file from its current location in your file system to a lost and found directory]] [[Y|Files in the lost and found directory are not copied to your S3 bucket.]]
+- **Renaming a large directory is instant on the file system and slow in the bucket.** Each object is copied and deleted. For a while both names exist there. [[Y|the rename completes instantly on the file system]] [[Y|During this process, the S3 bucket temporarily contains objects under both projects/alpha/ and projects/beta/.]]
+- **The bucket needs versioning.** Each export makes a new version, so set a rule for old ones. [[Y|S3 Files requires S3 Versioning to be enabled on the linked S3 bucket.]]
+# dev
+- **Two stores behind one name.** Small files and what you have written lie on the fast storage. Large reads go straight to S3, past the file system, even if the data is on both. [[F|S3 Files streams file reads directly from your S3 bucket in two cases: when the file's data is not stored in the file system's high-performance storage, and for large reads >= 1 MiB, even when the data also resides on the file system's high-performance storage.]]
+- **What is loaded, and when?** When you first look into a directory, the names, sizes and rights of all its files are fetched, and the content of those under 128 KiB. [[Y|S3 Files imports the metadata for all files in that directory, along with the data for files smaller than the import size threshold (default 128 KiB) from the S3 bucket]]
+- **Changes in the bucket arrive as events.** S3 Files listens to the notifications of the bucket. See {events}. [[Y|S3 Files monitors changes in your S3 bucket using S3 Event Notifications.]]
+- **Why this visible gap of a minute?** The engineers first tried to make one system that is file and object at once. They gave up, because every solution made one side worse. Then they made the border itself a part of the design, and called it "stage and commit", as with git. [[H|We just couldn’t get to a solution that didn’t leave someone (and in most cases really everyone) unhappy with the design.]] [[H|that rather than trying to hide it, the boundary itself was the feature we needed to build]] [[H|a term that we borrowed from version control systems like git]]
+- **Names that exist on one side only** stay on that side. [[H|When objects or files are created that can’t be moved across the boundary, we decided that (and wow was this ever a lot of passionate discussion) we just wouldn’t move them.]]
+- **Rights of the files** such as owner and mode are kept in the bucket as metadata of the object. [[Y|are stored as user-defined S3 object metadata on the corresponding S3 objects]]
+# scene
+rows: ["a o", "f", "b", "l"]
+nodes:
+  a: {t: "Program with files", s: "", k: actor}
+  o: {t: "Program with the S3 API", s: "", k: actor}
+  f: {t: "Fast storage", s: "", c: mem, k: strip, cells: "."}
+  b: {t: "Bucket", s: "versions of report.csv", c: disk, k: strip, cells: "v1"}
+  l: {t: "Lost and found", c: ghost, k: strip, cells: "."}
+steps:
+- {t: "A program opens the file. Its content comes from the bucket to the fast storage. [[F|S3 Files loads file contents onto the high-performance storage on demand]]", on: "a f b", fl: "b>f f>a", set: {f: {cells: "v1"}, a: {s: "open"}}}
+- {t: "It changes the file many times. The bucket does not notice anything yet. [[Y|Rapid successive writes to the same file are captured in a single S3 PUT request]]", on: "a f", fl: "a>f", set: {a: {s: "write, write, write"}, f: {cells: "changed*"}}}
+- {t: "60 seconds without a write: the file goes to the bucket as one new version. [[Y|S3 Files waits for a period of write inactivity (60 seconds)]]", on: "f b", fl: "f>b", set: {a: {s: ""}, f: {cells: "v2"}, b: {cells: "v1|v2+"}}}
+- {t: "Now both sides change it at almost the same time. [[Y|another application uploads a new version of report.csv directly to the S3 bucket]]", on: "a o f b", fl: "a>f o>b", set: {a: {s: "write"}, o: {s: "PUT"}, f: {cells: "mine*"}, b: {cells: "v1|v2|v3+"}}}
+- {t: "The bucket wins. The version from the file system lands in lost and found. [[Y|it moves your version of report.csv to the lost and found directory and replaces it with the version from the S3 bucket]]", on: "f l b", fl: "b>f f>l", set: {f: {cells: "v3"}, l: {cells: "mine*", c: dirty}, a: {s: ""}, o: {s: ""}}}

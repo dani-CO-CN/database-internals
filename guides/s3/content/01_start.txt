@@ -1,0 +1,159 @@
+@ big-picture | The big picture | Start here
+sum: **Amazon S3 keeps whole objects under a name, and you reach it only over HTTP.** Behind the address are hundreds of services. Some answer requests, some know where each object lies, and some run the hard disks. [[B|S3 is an object storage service with an HTTP REST API.]] [[B|There is a frontend fleet with a REST API, a namespace service, a storage fleet that’s full of hard disks, and a fleet that does background operations.]] [[B|S3 today is composed of hundreds of microservices that are structured this way]]
+src: B=h:bigsystem W=u:Welcome S=h:simplicity C=h:consistency P=p:shardstore D=u:DataDurability O=u:UsingObjects K=u:object-keys F=u:BucketRestrictions R=h:reasoning V=u:Versioning T=u:optimizing-performance G=u:optimizing-performance-guidelines U=h:outage2017
+rel: life-of-a-put, life-of-a-get, fleets, index, shardstore, eleven-nines, objects-vs-files, first-settings
+par: VersioningConfiguration.Status, LifecycleConfiguration.Rules, x-amz-storage-class
+# plain
+Think of a huge cloakroom. You hand over a coat and name the number under which it shall hang. Later you show the number and get the coat back. You never learn on which hook it was. [[W|So you can think of Amazon S3 as a basic data map between "bucket + key + version" and the object itself.]]
+- **The coat** is an object: any sequence of bytes, from nothing up to 50 TB, plus a few notes about it. See {objects}. [[O|An object value can be any sequence of bytes.]] [[O|Objects can range in size from zero to 50 TB.]] [[W|Objects consist of object data and metadata.]]
+- **The number** is the {keys|key}, a text that you choose. It belongs to one {buckets|bucket}. [[W|Every object in a bucket has exactly one key.]] [[K|The object key (or key name) uniquely identifies the object in an Amazon S3 bucket.]]
+- **You cannot sew on the coat while it hangs there.** You can only hand in a new one. Objects are not changed in place. This is the largest difference to a file, see {objects-vs-files}. [[S|an HTTP-based storage system for immutable objects with four core verbs (PUT, GET, DELETE and LIST)]]
+- **The register** at the entrance knows the hook for each number. In S3 this is the {index}. It is asked for every request. [[C|This system is on the data path for GET, PUT, and DELETE requests, and is responsible for handling LIST and HEAD requests.]]
+- **The hooks** are millions of hard disks in several buildings. See {shardstore} and {regions-zones}. [[B|spread across millions of drives]] [[D|redundantly store objects on multiple devices across a minimum of three Availability Zones in an AWS Region]]
+# ops
+- **There is nothing to size.** You do not order space, and a bucket has no largest size. You pay for what lies there, and you still have to delete what you no longer need: {lifecycle}. [[S|On S3, you never have to do up front provisioning of capacity or performance, and you don’t worry about running out of space.]] [[F|There is no max bucket size or limit to the number of objects that you can store in a bucket.]] [[C|With S3s pay-as-you model for capacity and constant innovation for new capabilities, S3 changed the game]]
+- **Losing data to a broken disk is very unlikely. Losing it to a wrong command is not.** S3 repairs itself, but it also carries out every allowed DELETE. {versioning} is the protection against that, and it is off at first. [[D|These services are designed to handle concurrent device failures by quickly detecting and repairing any lost redundancy]] [[V|By default, S3 Versioning is disabled on buckets, and you must explicitly enable it.]]
+- **Each object stands alone.** There is no transaction over two keys. A program that needs one has to bring it itself. {conditional-requests} help with a single key. [[W|There is no way to make atomic updates across keys.]] [[W|you cannot make the update of one key dependent on the update of another key unless you design this functionality into your application]] [[W|Updates to a single key are atomic.]]
+- **Many small requests cost time.** An answer takes roughly 100 to 200 milliseconds to begin. Speed comes from asking for many things at once: {range-reads}. [[T|consistent small object latencies (and first-byte-out latencies for larger objects) of roughly 100–200 milliseconds]] [[G|You can achieve the best performance by issuing multiple concurrent requests to Amazon S3.]]
+# dev
+- **The code of the servers is not among the sources.** This guide rests on other things that AWS has published: the documentation, posts and a paper by the engineers, a report on a large outage, the description of the API, and the source code of two clients. Where none of them answers a question, the text says so. [[R|S3 is built from over 300 software “microservices” that collaborate to form a distributed storage system.]] [[R|engineers from Amazon S3 will present a paper on our progress]]
+- **The lowest layer is described best.** A paper from 2021 explains ShardStore, the program on the storage servers: how it lays data on a disk and survives a crash. Its authors work on S3. At that time it was still being rolled out. See {shardstore}. [[P|The ShardStore key-value store is used by S3 as a storage node.]] [[R|engineers from Amazon S3 will present a paper on our progress]] [[P|currently stores hundreds of petabytes of customer data as part of a gradual rollout]]
+- **S3 has no version number.** This guide follows the documentation as it stood on 1 January 2027. Posts and papers are older, and the text names their year when it matters. [[B|S3 is effectively a living, breathing organism.]] [[B|everything is one single, continuously evolving system]]
+# scene
+rows: ["c", "f", "i", "s1 s2 s3"]
+nodes:
+  c: {t: "Your program", k: actor}
+  f: {t: "Front end", s: "speaks HTTP", k: actor}
+  i: {t: "Index", s: "where is which object?", c: mem, k: strip, cells: "cat.jpg|dog.jpg|."}
+  s1: {t: "Zone A", s: "hard disks", c: disk, k: strip, cells: "cat|dog|."}
+  s2: {t: "Zone B", s: "hard disks", c: disk, k: strip, cells: "cat|dog|."}
+  s3: {t: "Zone C", s: "hard disks", c: disk, k: strip, cells: "cat|dog|."}
+steps:
+- {t: "A program sends an object with its name over HTTP. [[B|S3 is an object storage service with an HTTP REST API.]]", on: "c f", fl: "c>f", set: {c: {s: "PUT owl.jpg"}}}
+- {t: "The data goes to hard disks in several Availability Zones. How it is cut up is another topic. [[D|redundantly store objects on multiple devices across a minimum of three Availability Zones]]", on: "f s1 s2 s3", fl: "f>s1 f>s2 f>s3", set: {s1: {cells: "cat|dog|owl*"}, s2: {cells: "cat|dog|owl*"}, s3: {cells: "cat|dog|owl*"}}}
+- {t: "The index notes the new name and the place of the data. [[U|One of these subsystems, the index subsystem, manages the metadata and location information of all S3 objects in the region.]]", on: "f i", fl: "f>i", set: {i: {cells: "cat.jpg|dog.jpg|owl.jpg"}}}
+- {t: "Only then comes the answer 200 OK. From now on the object counts as safely stored. [[W|If a PUT request is successful, your data is safely stored.]]", on: "f c", fl: "f>c", set: {c: {s: "200 OK"}, s1: {cells: "cat|dog|owl"}, s2: {cells: "cat|dog|owl"}, s3: {cells: "cat|dog|owl"}}}
+- {t: "Somebody asks for the object. The index says where it is. [[C|This system is on the data path for GET, PUT, and DELETE requests]]", on: "c f i", fl: "c>f f>i", set: {c: {s: "GET owl.jpg"}, i: {cells: "cat.jpg|dog.jpg|owl.jpg^"}}}
+- {t: "There are more pieces than are needed. So S3 can read from disks that are not busy. [[B|redundancy schemes let us divide our data into more pieces than we need to read in order to access it]]", on: "s2 f c", fl: "s2>f f>c", set: {s2: {cells: "cat|dog|owl^"}, c: {s: "owl.jpg"}}}
+
+@ life-of-a-put | The life of a PUT | Start here
+sum: **An object is either stored completely or not at all. S3 checks the data, stores it, enters the name in its index, and then answers.** After the answer every reader sees the new object. [[I|validates it with the provided value before storing the object and checksum value]] [[W|If a PUT request is successful, your data is safely stored.]] [[O|manages the metadata and location information of all S3 objects in the region]] [[A|Amazon S3 never adds partial objects; if you receive a success response, Amazon S3 added the entire object to the bucket.]] [[W|Any read (GET or LIST request) that is initiated following the receipt of a successful PUT response will return the data written by the PUT request.]]
+src: A=a:PutObject W=u:Welcome I=u:checking-object-integrity U=u:checking-object-integrity-upload O=h:outage2017 C=h:consistency P=p:shardstore D=u:DataDurability B=h:bigsystem L=u:upload-objects E=u:how-s3-evaluates-access-control V=u:VirtualHosting M=u:mpuoverview S=w:IAM/latest/UserGuide/reference_sigv G=u:security-best-practices
+rel: life-of-a-get, put-safe, checksums, index, soft-updates, strong-consistency, multipart, access-decision
+par: x-amz-storage-class, x-amz-checksum-crc64nvme, If-None-Match
+# plain
+Follow one object on its way: [[A|Adds an object to a bucket.]]
+```http
+PUT /photos/owl.jpg HTTP/1.1
+Host: my-bucket.s3.eu-west-1.amazonaws.com
+x-amz-checksum-crc64nvme: ...
+Authorization: AWS4-HMAC-SHA256 ...
+```
+The program sends the object together with a {checksums|checksum}. S3 calculates the checksum itself. If both agree, nothing was damaged on the way. [[I|S3 then independently calculates a checksum value of the object on the server-side, and validates it with the provided value before storing the object and checksum value.]]
+A half stored object does not exist. If the connection breaks, the old object stays as it was. Somebody who reads at the same moment gets the old one or the new one, never a mixture. [[A|Amazon S3 never adds partial objects]] [[W|you will get either the old data or the new data, but never partial or corrupt data]]
+# ops
+- **Wait for the answer.** Only `200 OK` means that the object is stored. After a timeout you do not know. Send the same PUT again: it puts the same object under the same name. In a bucket with {versioning} this can leave two versions. [[W|If a PUT request is successful, your data is safely stored.]] [[A|S3 Versioning - When you enable versioning for a bucket, if Amazon S3 receives multiple write requests for the same object simultaneously, it stores all versions of the objects.]]
+- **Two writers, one name:** the later one wins, without a warning. Use {conditional-requests} if that would hurt. [[A|If it receives multiple write requests for the same object simultaneously, it overwrites all but the last object written.]] [[A|If-None-Match - Uploads the object only if the object key name does not already exist in the specified bucket.]]
+- **One PUT carries at most 5 GB.** For larger objects, and better already from 100 MB on, use {multipart}. [[L|With a single PUT operation, you can upload a single object up to 5 GB in size.]] [[M|It's a best practice to use multipart upload for objects that are 100 MB or larger instead of uploading them in a single operation.]]
+- **No setting is needed for encryption.** S3 encrypts every new object by itself. See {encryption}. [[G|all new objects that are uploaded to an S3 bucket are automatically encrypted at rest]]
+# dev
+1. **Find S3.** The name of the bucket is part of the host name. See {endpoints}. [[V|In a virtual-hosted–style URI, the bucket name is part of the domain name in the URL.]]
+2. **Who is it, and may they?** S3 calculates the signature again and compares. Then the policies decide. See {signing} and {access-decision}. [[S|it recreates the signature using the authentication information contained in the request]] [[E|When Amazon S3 receives a request—for example, a bucket or an object operation—it first verifies that the requester has the necessary permissions.]]
+3. **Find room.** The placement subsystem chooses where the new data goes. It needs the index for that. [[O|The placement subsystem is used during PUT requests to allocate storage for new objects.]] [[O|requires the index subsystem to be functioning properly to correctly operate]]
+4. **Cut and spread.** S3 stores either copies or pieces with extra pieces for safety. Different objects go to different sets of disks. See {erasure-coding} and {heat}. [[B|We obviously don’t want to pay a replication overhead for all of the data that we store, so in S3 we also make use of erasure coding.]] [[B|we intentionally put different objects onto different sets of drives]]
+5. **Write to a disk.** On each storage server a piece is durable once its data and its index entry are durable. See {soft-updates}. [[P|Each put is only durable once both the shard data and the index entry that points to it are durable.]]
+6. **Enter the name.** The index stores the metadata and the place. A second service is told about each change, so that no cache can hand out the old state. See {strong-consistency}. [[O|manages the metadata and location information of all S3 objects in the region]] [[C|This component acts as a witness to writes, notified every time an object changes.]]
+7. **Answer.** The response carries the {etag|ETag}. The exact order of steps 3 to 6 is not published. That all of them have happened follows from the promise behind the answer. [[A|Entity tag for the uploaded object.]] [[W|If a PUT request is successful, your data is safely stored.]]
+# scene
+rows: ["c", "f", "p i", "d"]
+nodes:
+  c: {t: "Client", s: "PUT owl.jpg", k: actor}
+  f: {t: "Front end", k: actor}
+  p: {t: "Placement", s: "finds room", c: idle}
+  i: {t: "Index", s: "name and place", c: mem, k: strip, cells: "cat|."}
+  d: {t: "Storage servers", s: "each box is one piece on another disk", c: disk, k: strip, cells: ".|.|.|.|.|."}
+steps:
+- {t: "The object arrives with its checksum and a signature. [[I|all AWS-owned clients calculate a checksum of the object and send it with the upload request]]", on: "c f", fl: "c>f"}
+- {t: "S3 checks the permission and calculates the checksum again. If it differs, the request fails. [[E|it first verifies that the requester has the necessary permissions]] [[U|If the values don't match, the request is rejected.]]", on: "f", set: {f: {s: "signature, policy, checksum"}}}
+- {t: "The placement subsystem chooses storage for the new object. [[O|The placement subsystem is used during PUT requests to allocate storage for new objects.]]", on: "f p", fl: "f>p", set: {f: {s: ""}}}
+- {t: "The pieces are written to many disks in several zones. [[B|individual objects may be encoded across tens of drives]] [[D|multiple devices across a minimum of three Availability Zones]]", on: "p d", fl: "p>d", set: {d: {cells: "1*|2*|3*|4*|5*|6*"}}}
+- {t: "The index gets the entry with name, metadata and place. [[O|manages the metadata and location information of all S3 objects in the region]]", on: "i d", fl: "f>i", set: {i: {cells: "cat|owl"}, d: {cells: "1+|2+|3+|4+|5+|6+"}}}
+- {t: "Now the client gets 200 OK. Every read that starts after this moment sees the new object. [[W|Any read (GET or LIST request) that is initiated following the receipt of a successful PUT response will return the data written by the PUT request.]]", on: "f c", fl: "f>c", set: {c: {s: "200 OK"}}}
+
+@ life-of-a-get | The life of a GET | Start here
+sum: **For a read S3 first asks its index where the object lies, makes sure that this entry is not out of date, and then fetches just enough pieces from the disks.** A busy disk can be left out. [[C|This system is on the data path for GET, PUT, and DELETE requests]] [[C|The cached value can be served if it’s not stale, or invalidated and read from the persistence tier if it is stale.]] [[B|As long as k of the (k+m) total shards remain available, we can read the object.]] [[B|provides us with the flexibility to avoid sending requests to overloaded disks]]
+src: C=h:consistency B=h:bigsystem A=a:GetObject G=u:optimizing-performance-guidelines T=u:optimizing-performance P=p:shardstore D=u:DeleteMarker R=u:conditional-requests H=u:checking-object-integrity-upload
+rel: life-of-a-put, index, strong-consistency, erasure-coding, heat, range-reads, retries, glacier
+par: Range, If-None-Match, versionId, x-amz-checksum-mode
+# plain
+Somebody asks at the cloakroom for number 42. The attendant looks into the register. But the register lies there in several copies, and one of them could be old. So a colleague calls out: "42 has not changed since." Only then does the attendant go and fetch the coat. [[C|This new component acts like a read barrier during read operations allowing the cache to learn if its view of an object is stale.]]
+Part of the time is waiting. An arm inside a hard disk has to move, and the platter has to turn. For small objects the whole answer takes roughly 100 to 200 milliseconds. [[B|We have to wait for an arm to move, for the platter to spin]] [[T|roughly 100–200 milliseconds]]
+# ops
+- **Large objects: fetch several ranges at the same time.** Each connection gets its own piece. Together they are faster than one long download. See {range-reads}. [[G|You can use concurrent connections to Amazon S3 to fetch different byte ranges from within the same object.]] [[G|This helps you achieve higher aggregate throughput versus a single whole-object request.]]
+- **If one answer is slow, ask again.** The second request often takes another way and is quick. See {retries}. [[G|if the first request is slow, a retried request is likely to take a different path and quickly succeed]]
+- **Ask only if it has changed.** With `If-None-Match` and the known {etag|ETag} S3 answers `304 Not Modified` without the data. The request itself is still charged. [[A|Return the object only if its entity tag (ETag) is different from the one specified in this header; otherwise, return a 304 Not Modified error.]] [[R|You are only charged existing rates for the applicable requests, including for failed requests.]]
+- **404 or 403?** If the object is missing and you may not list the bucket, S3 says `403 Access Denied`. So the answer does not reveal whether the name exists. [[A|If you don’t have the s3:ListBucket permission, Amazon S3 returns an HTTP status code 403 Access Denied error.]] [[A|If you have the s3:ListBucket permission on the bucket, Amazon S3 returns an HTTP status code 404 Not Found error.]]
+- **Archived objects must be fetched first.** Otherwise the GET ends with `InvalidObjectState`. See {glacier}. [[A|before you can retrieve the object you must first restore a copy using RestoreObject]] [[A|Otherwise, this operation returns an InvalidObjectState error.]]
+# dev
+1. **Signature and permission,** as for a {life-of-a-put|PUT}. Without an own permission for versions you can only read the current one. [[A|To use GetObject, you must have the READ access to the object (or version).]] [[A|If you include a versionId in your request header, you must have the s3:GetObjectVersion permission to access a specific version of an object.]]
+2. **Ask the index.** It keeps entries in a cache. A witness that hears of every write says whether the cached entry still holds. If not, it is read from the layer below. See {strong-consistency}. [[C|to understand if the cache’s view of an object’s metadata was stale]] [[C|invalidated and read from the persistence tier if it is stale]]
+3. **Is the newest version a delete marker?** Then the answer is `404`, although older versions are still there. See {versioning}. [[D|when your GET request doesn't specify a versionId, you get a 404 (Not Found) error]]
+4. **From name to shard.** The metadata say which shards make up the object. The storage server finds its shard in a small index of its own. [[P|Customer requests are mapped to shard identifiers by S3's metadata subsystem [53].]] [[P|The LSM tree maps each shard identifier to a list of (pointers to) chunks, each of which is stored within an extent.]]
+5. **Choose the disks.** More pieces exist than are needed. So S3 can go around busy disks. See {heat}. [[B|provides us with the flexibility to avoid sending requests to overloaded disks]]
+6. **Check.** The storage server treats what comes from the disk as possibly damaged. It may fail, but it must not return wrong data. The client can ask for the stored checksum and check again. [[P|Both bit rot and transient failures can corrupt on-disk data, and so we treat data read from disk as untrusted.]] [[P|a Get operation with an injected IO error is allowed to fail by returning no data, but is never allowed to return the wrong data]] [[H|To verify object integrity, you can request the checksum value during downloads.]]
+# scene
+rows: ["c", "f", "k w", "s"]
+nodes:
+  c: {t: "Client", s: "GET owl.jpg", k: actor}
+  f: {t: "Front end", k: actor}
+  k: {t: "Index, cached", c: mem, k: strip, cells: "cat|owl"}
+  w: {t: "Witness", s: "hears of every write", c: mem}
+  s: {t: "Pieces of owl.jpg", s: "any four are enough in this example", c: disk, k: strip, cells: "1|2|3|4|5|6"}
+steps:
+- {t: "The request comes in and is checked. [[A|To use GetObject, you must have the READ access to the object (or version).]]", on: "c f", fl: "c>f"}
+- {t: "The index has the entry in its cache. But is it still right? [[C|understand if the cache’s view of an object’s metadata was stale]]", on: "f k", fl: "f>k", set: {k: {cells: "cat|owl^"}}}
+- {t: "The witness knows: nothing has been written since. So the cached entry can be used. [[C|The cached value can be served if it’s not stale]]", on: "k w", fl: "k>w w>k", set: {w: {s: "not stale"}}}
+- {t: "S3 asks for pieces. The disk with piece 2 is busy, so piece 5 is taken instead. [[B|redundancy also helps manage heat]] [[B|give you an opportunity to steer request traffic away from hotspots]]", on: "f s", fl: "f>s", set: {s: {cells: "1^|2*|3^|4^|5^|6"}}}
+- {t: "Enough pieces are there. The object is put together and sent. [[B|As long as k of the (k+m) total shards remain available, we can read the object.]]", on: "s f c", fl: "s>f f>c", set: {c: {s: "owl.jpg"}, s: {cells: "1|2|3|4|5|6"}, k: {cells: "cat|owl"}}}
+
+@ first-settings | The first settings to check | Start here
+sum: **A new bucket is closed to the public and encrypted. But it does not keep old versions, and it never cleans up.** These two things you have to decide yourself, best before the first object. [[U|all four settings for Block Public Access are enabled by default when you create a new bucket]] [[G|Server-side encryption with Amazon S3 managed keys (SSE-S3) is the default encryption configuration for every bucket in Amazon S3.]] [[V|By default, S3 Versioning is disabled on buckets, and you must explicitly enable it.]] [[M|there is no expiry; you must explicitly complete or stop the multipart upload]]
+src: U=u:UsingBucket G=u:security-best-practices V=u:Versioning M=u:mpuoverview A=u:mpu-abort-incomplete-mpu-lifecycle-config W=u:Welcome X=u:versioning-workflows P=w:whitepapers/latest/aws-fault-isolation-boundaries/global-services C=u:conditional-writes
+rel: versioning, lifecycle, multipart, public-access, encryption, buckets, object-lock, consistency-rules
+par: VersioningConfiguration.Status, LifecycleConfiguration.Rules.NoncurrentVersionExpiration.NoncurrentDays, LifecycleConfiguration.Rules.AbortIncompleteMultipartUpload.DaysAfterInitiation, PublicAccessBlockConfiguration.BlockPublicPolicy, x-amz-object-ownership
+# plain
+You move into a new house. The front door is locked from the start. But the bin is never emptied by itself, and what you throw away is gone at once, unless you ask for a bin with a lid that keeps everything for a while. [[U|All your resources (such as buckets and objects) are private by default.]] [[V|if you delete an object, Amazon S3 inserts a delete marker instead of removing the object permanently]]
+Two things can never be changed later: the name of the bucket and its Region. [[W|After you create a bucket, you cannot change the name of the bucket or its Region.]]
+# ops
+- **Switch versioning on, if the data matters.** Then an overwrite or a delete can be undone. You pay for each version as for a whole object, so add a rule that removes old ones. See {versioning}. [[V|Versioning-enabled buckets can help you recover objects from accidental deletion or overwrite.]] [[V|Thus, if you have three versions of an object stored, you are charged for three objects.]]
+- **Wait 15 minutes after that.** The setting needs time to reach all of S3. AWS advises against writing and deleting until then. See {consistency-rules}. [[W|We recommend that you wait for 15 minutes after enabling versioning before issuing write operations (PUT or DELETE requests) on objects in the bucket.]]
+- **Clean up broken uploads.** The parts of an upload that was never finished cost money until somebody stops it. A {lifecycle} rule does that after some days. [[M|you must either complete or stop the multipart upload to stop incurring charges for storage of the uploaded parts]] [[A|we recommend that you configure a lifecycle rule by using the AbortIncompleteMultipartUpload action to minimize your storage costs]]
+- **Leave the public access block on,** and switch it on for the whole account too. See {public-access}. [[U|We recommend that you turn on all four settings for Block Public Access for your account too.]]
+- **Take a name that only you can have.** In the namespace of your account nobody else can create the same bucket after you deleted it. See {buckets}. [[G|We recommend you create buckets in your account regional namespace since these buckets are unique to your account and can never be re-created by another account.]]
+- **Allow only HTTPS,** with a rule in the bucket policy. [[G|We recommend allowing only encrypted connections over HTTPS (TLS) by using the aws:SecureTransport condition in your Amazon S3 bucket policies.]]
+```bash
+aws s3api put-bucket-versioning --bucket my-bucket \
+  --versioning-configuration Status=Enabled
+aws s3api put-bucket-lifecycle-configuration --bucket my-bucket \
+  --lifecycle-configuration '{"Rules":[{"ID":"clean-up","Status":"Enabled","Filter":{},
+    "AbortIncompleteMultipartUpload":{"DaysAfterInitiation":7},
+    "NoncurrentVersionExpiration":{"NoncurrentDays":30}}]}'
+```
+# dev
+- **Settings of a bucket are stored as subresources.** Each has its own pair of API calls, such as `PutBucketVersioning` and `GetBucketVersioning`. The list of settings in this guide is made from these calls. [[U|Amazon S3 supports subresources for you to store and manage the bucket configuration information.]] [[U|You can use the Amazon S3 API to create and manage these subresources.]]
+- **They live in another system than the objects.** Objects are strongly consistent, bucket settings are not. See {buckets}. [[W|Bucket configurations have an eventual consistency model.]]
+- **Do not build a recovery plan on changing them.** In the standard Regions many of these calls depend on one Region, `us-east-1`. If it has a problem, a change can fail elsewhere too. See {control-plane}. [[P|The following Amazon S3 control plane operations have an underlying dependency on us-east-1 in the aws partition.]] [[P|A failure impacting the Amazon S3 control plane in us-east-1 might cause these control plane actions to be impaired in other Regions]]
+# scene
+rows: ["b", "v l", "o", "g"]
+nodes:
+  b: {t: "New bucket", s: "private and encrypted", c: disk}
+  v: {t: "Versioning", s: "off", c: idle}
+  l: {t: "Clean-up rules", s: "none", c: idle}
+  o: {t: "What lies in the bucket", k: strip, cells: "report|."}
+  g: {t: "What you pay for", k: gauge, v: 1, max: 6, tone: disk}
+steps:
+- {t: "The start is safe against strangers: no public access, and everything encrypted. [[U|all four settings for Block Public Access are enabled by default when you create a new bucket]] [[G|all new objects that are uploaded to an S3 bucket are automatically encrypted at rest]]", on: "b"}
+- {t: "But an overwrite destroys the old content for ever. [[X|By default, your bucket is unversioned]] [[C|in an unversioned or version-suspended bucket, the object is overwritten]]", on: "v o", set: {o: {cells: "report 2*|report 1~"}}}
+- {t: "With versioning the old one stays. [[V|If you overwrite an object, it results in a new object version in the bucket.]]", on: "v o", set: {v: {s: "on", c: disk}, o: {cells: "report 2|report 1"}, g: {v: 2}}}
+- {t: "Now nothing ever goes away. Versions and pieces of broken uploads pile up, and you pay for all of them. [[V|Normal Amazon S3 rates apply for every version of an object stored and transferred.]] [[M|there is no expiry]]", on: "o g", set: {o: {cells: "report 5|report 4|report 3|report 2|broken part*"}, g: {v: 5, tone: dirty}}}
+- {t: "Two rules clean up: one for old versions, one for uploads that were never finished. [[V|use object versioning with S3 Lifecycle]] [[A|stop multipart uploads that aren't completed within a specified number of days after being initiated]]", on: "l o g", fl: "l>o", set: {l: {s: "30 days, 7 days", c: disk}, o: {cells: "report 5|report 4|report 3~|report 2~|broken part~"}, g: {v: 2, tone: disk}}}

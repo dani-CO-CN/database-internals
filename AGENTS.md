@@ -1,6 +1,6 @@
 # Instructions for coding agents
 
-This repository holds illustrated guides to how databases work inside, and the pipeline that publishes them to GitHub Pages. Today it covers MongoDB with WiredTiger, Elasticsearch with Lucene, PostgreSQL, and Redis. More databases will follow.
+This repository holds illustrated guides to how databases work inside, and the pipeline that publishes them to GitHub Pages. Today it covers MongoDB with WiredTiger, Elasticsearch with Lucene, PostgreSQL, Redis, and Amazon S3. More databases will follow.
 
 ## The rule that matters most
 
@@ -41,7 +41,8 @@ Run `build_site.py` without `--fast` and then `check_site.py` before you finish.
 | `guides/ID/build.py` | Turns the content into `topics.json` and checks the quotes | rarely |
 | `guides/mongodb/params.json`, `guides/*/settings.json` | Settings lists, written by `params.py` and `settings.py`. These need full checkouts of the sources, so run them only when a version changes | no |
 | `guides/postgresql/xrefs.json` | Titles of cross-references in the PostgreSQL manual, also written by `settings.py` | no |
-| `guides/mongodb/copied/` | Short passages from sites that a script cannot fetch, copied by hand | only to add a passage |
+| `guides/mongodb/copied/`, `guides/s3/copied/` | Short passages from sites that a script cannot or may not fetch, copied by hand | only to add a passage |
+| `guides/s3/pages.json` | Fingerprints of the AWS pages on the day they were read, written by `build.py --read` | no |
 | `site/` | Home page template, notices, fonts and their licenses | yes |
 | `tools/` | Download, build and check scripts | yes |
 | `.sources/`, `_site/`, `guides/*/topics.json` | Generated, and ignored by git | never |
@@ -65,14 +66,14 @@ A paragraph in plain words. [[M|exact words from the source]]
 ```
 
 - The first line is the topic id, the title and the section. The order of the sections is `ORDER` in `build.py`.
-- `src:` gives a short name to each source file. The kinds (`m:`, `w:`, `r:` and so on) are listed at the top of `srclib.py`. In the Elasticsearch, PostgreSQL and Redis guides, a short name is one character. In the Elasticsearch guide, `~` stands for a space in a path.
+- `src:` gives a short name to each source file. The kinds (`m:`, `w:`, `r:` and so on) are listed at the top of `srclib.py`. In the Elasticsearch, PostgreSQL, Redis and S3 guides, a short name is one character. In the Elasticsearch and S3 guides, `~` stands for a space in a path.
 - `[[M|exact words]]` cites a source. The words must be in one sentence of the source, after formatting marks are removed. To see how the script reads a file: `python3 guides/mongodb/srclib.py -gjournal m:core/journaling`.
 - `rel:` lists related topics. `par:` lists settings by name. They must exist in the settings list.
 - `{checkpoints}` links to a topic and prints its title. `{checkpoints|a checkpoint}` prints your own words.
 - MongoDB guide: every sentence needs a citation. `[[-]]` marks a sentence that claims nothing, such as a comparison, an example set-up or a pointer to another topic. Do not use it to get a claim past the check. Write `¦` for a `|` inside a quote.
-- Elasticsearch, PostgreSQL and Redis guides: every paragraph, bullet and diagram step needs at least one citation. Still cite every claim in it. A quote cannot contain `|`.
+- Elasticsearch, PostgreSQL, Redis and S3 guides: every paragraph, bullet and diagram step needs at least one citation. Still cite every claim in it. A quote cannot contain `|`.
 - PostgreSQL guide: `[[C@shared_buffers|exact words]]` names the entry of the manual that holds the sentence. Use it for sentences that occur many times, such as "This parameter can only be set at server start."
-- PostgreSQL and Redis guides: a line that starts with two spaces and `- ` is a bullet of the second level.
+- PostgreSQL, Redis and S3 guides: a line that starts with two spaces and `- ` is a bullet of the second level.
 
 ### Diagrams
 
@@ -103,10 +104,20 @@ If a database already has a good guide elsewhere, link it under `elsewhere` in `
 
 Change the version in `srclib.py`, and also in the links that `build.py` writes and in the text of `page.html`. Then build. Each quote that no longer matches is a claim to check again, because the behavior may have changed too. Do not only replace the words.
 
+## The S3 guide: pages without a version
+
+S3 is a service. Its documentation has no version, and its server code is not public. So the S3 guide differs in three ways:
+
+- The AWS pages (`u:`, `w:`, `h:`) are read as they are today. `READ` in `srclib.py` is the day when somebody read them. The other sources are pinned to a tag or commit as usual.
+- `build.py` compares each AWS page with its fingerprint in `pages.json`. The note `page changed since ...` names the topics that quote the page. Read these topics against the new page. A quote that is gone is an error, as everywhere.
+- After you have checked every changed page: set `READ` to today, also in `page.html` and `README.md`, then run `python3 tools/fetch_sources.py` and `python3 guides/s3/build.py --read`. Do not run `--read` to silence the note.
+
+Pages on `aws.amazon.com` may not be collected by a script, so the sentences from there stand in `guides/s3/copied/posts/`. The pages on `docs.aws.amazon.com` are licensed for reuse. If no source says how S3 does something inside, the text says so. Do not fill the gap with guesses about how such systems usually work.
+
 ## Licenses
 
 - Never commit third-party source files. The pipeline downloads them. Only the quotes appear on the site.
-- Keep the site non-commercial. The MongoDB manual (CC BY-NC-SA 3.0 US), the Elastic documentation (CC BY-NC-ND 4.0) and the Redis documentation (CC BY-NC-SA 4.0) require it.
+- Keep the site non-commercial. The MongoDB manual (CC BY-NC-SA 3.0 US), the Elastic documentation (CC BY-NC-ND 4.0) and the Redis documentation (CC BY-NC-SA 4.0) require it. The AWS documentation is CC BY-SA 4.0.
 - Do not copy text or drawings from dbinternals.dev or other guides.
 
 ## Publishing

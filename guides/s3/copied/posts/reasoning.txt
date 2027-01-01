@@ -1,0 +1,7 @@
+S3 is built from over 300 software “microservices” that collaborate to form a distributed storage system.
+
+At the upcoming ACM Symposium on Operating Systems Principles, engineers from Amazon S3 will present a paper on our progress in solving some of these provable correctness challenges.
+
+ShardStore is the service we run on our storage hardware, responsible for durably storing S3 object data.
+
+Our approach employs techniques like property-based testing and model checking to automate the validation of ShardStore’s Rust implementation code in a variety of scenarios, including transient and permanent storage device failures and Availability Zone power failures.

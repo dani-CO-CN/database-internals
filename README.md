@@ -8,6 +8,7 @@ Illustrated guides to how databases work inside. Every claim links to a quote fr
 | Elasticsearch | Elasticsearch 9.6.0 and Lucene 10.5.2 | `guides/elasticsearch` |
 | PostgreSQL | PostgreSQL 19.0 | `guides/postgresql` |
 | Redis | Redis 8.12.2 | `guides/redis` |
+| Amazon S3 | Amazon S3 as documented on 1 January 2027 | `guides/s3` |
 
 The site: https://dani-co-cn.github.io/database-internals/
 
@@ -24,7 +25,9 @@ python3 -m http.server 8000 --directory _site
 
 Then open http://localhost:8000.
 
-The build downloads the quoted source files at their pinned versions and looks up every quote in them. It stops if a quote is not there word for word. A few passages from tickets, papers and articles were copied by hand, because a script cannot fetch those sites. They are in `guides/mongodb/copied`, and the guide marks them.
+The build downloads the quoted source files at their pinned versions and looks up every quote in them. It stops if a quote is not there word for word. A few passages from tickets, papers and articles were copied by hand, because a script cannot or may not fetch those sites. They are in `guides/mongodb/copied` and `guides/s3/copied`, and the guides mark them.
+
+Amazon S3 is a service and has no version number, so its guide quotes the AWS documentation as it is today. If AWS rewords a quoted sentence, the next fresh download makes the build stop, until somebody has checked that claim again. [AGENTS.md](AGENTS.md) explains how.
 
 ## Publishing
 

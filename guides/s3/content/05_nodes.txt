@@ -1,0 +1,260 @@
+@ hard-disks | Hard disks set the pace | Storage nodes
+sum: **S3 is built on a very large number of hard disks. They hold more bytes every year, but they do not get faster at finding them.** A disk manages about 120 random accesses per second, in 2006 as in 2023. Much of the design of S3 follows from this one number. [[B|S3 is a really big system, and it is built using a LOT of hard disks.]] [[B|you can expect about 120 operations per second]] [[B|The number was about the same in 2006 when S3 launched]] [[B|This tension between HDDs growing in capacity but staying flat for performance is a central influence in S3’s design.]]
+src: B=h:bigsystem P=p:shardstore S=h:simplicity G=u:storage-class-intro
+rel: heat, erasure-coding, extents, zoned-disks, express, shardstore, life-of-a-get
+par: x-amz-storage-class
+# plain
+A record player has one arm. To play another song, the arm must move, and then you wait until the right place comes round. You can make the records bigger and press more songs on them. The arm does not get faster. [[B|We have to wait for an arm to move, for the platter to spin, and those mechanical aspects haven’t really improved at the same rate.]]
+How fine this work is, the engineers describe with a picture: the head is a jumbo jet that flies over a lawn at a height of two sheets of paper and counts blades of grass. [[B|Imagine a hard drive head as a 747 flying over a grassy field at 75 miles per hour.]] [[B|The air gap between the bottom of the plane and the top of the grass is two sheets of paper.]]
+- **Since 1956** the capacity has grown 7.2 million times. The time for a random access has become only 150 times shorter. [[B|Since the RAMAC, capacity has improved 7.2M times over, while the physical drive has gotten 5,000x smaller.]] [[B|have only gotten 150x better]]
+- **The larger the disk, the less speed for each byte.** With disks of 200 TB there would be one access per second for every 2 TB. [[B|we will be allowed to do 1 I/O per second per 2TB of data on disk]]
+# ops
+- **Large objects suit S3, tiny ones do not.** Each access costs the same movement of the arm, whether it fetches 1 KB or 1 MB. Put many tiny records together into larger objects. [[B|seek times – the time it takes to perform a random access to a specific piece of data on the drive]] [[B|you can expect about 120 operations per second]]
+- **In the classes for rare access, reads have a price of their own.** They suit data that is seldom needed. See {storage-classes}. [[G|Amazon S3 charges a retrieval fee for these objects, so they are most suitable for infrequently accessed data.]]
+- **If you need single-digit milliseconds,** take the class that uses flash memory: {express}. [[S|This led us to launch S3 Express One Zone in 2023, our first SSD storage class, which we designed as a single-AZ offering to minimize latency.]]
+# dev
+- **S3 moves to the largest disks it can get.** AWS expects to use disks of 200 TB when they exist. [[B|We need to scale the number of bytes we store by moving to the largest drives we can as aggressively as we can.]] [[B|S3 doesn’t have 200TB drives yet, but I can tell you that we anticipate using them when they’re available.]]
+- **So the real task is to share out the accesses.** Space is not scarce, movements of the arm are. Everything in {heat} is about that. [[B|managing and balancing I/O demand across a really large set of hard drives]]
+- **Errors are part of the plan.** A disk reads about one bit in 10¹⁵ wrongly. With the amounts of S3 this happens often. See {checksums} and {node-failure}. [[B|That’s a bit error rate of 1 in 10^15 requests.]] [[B|In the real world, we see that blade of grass get missed pretty frequently – and it’s actually something we need to account for in S3.]]
+- **Writes are collected.** ShardStore puts the data of several writes behind each other and writes them in one go. That saves movements. See {extents}. [[P|their writebacks can be coalesced into one IO by the scheduler]]
+# scene
+rows: ["y", "c", "a"]
+nodes:
+  y: {t: "Year", s: "1956, the first hard disk", k: actor}
+  c: {t: "Space, compared with 1956", k: gauge, v: 1, max: 100, tone: disk}
+  a: {t: "Speed of a random access, compared with 1956", k: gauge, v: 1, max: 100, tone: mem}
+steps:
+- {t: "The first disk of 1956: little space and a slow arm. [[B|that first hard drive, the IBM RAMAC from 1956]]", on: "y c a"}
+- {t: "2006, S3 begins. About 120 accesses per second. [[B|The number was about the same in 2006 when S3 launched]]", on: "y a", set: {y: {s: "2006, S3 begins"}, c: {v: 20}, a: {v: 3}}}
+- {t: "2023. A disk holds 26 TB, 7.2 million times as much as the first. [[B|a Western Digital Ultrastar DC HC670 26TB]]", on: "y c", set: {y: {s: "2023"}, c: {v: 55}}}
+- {t: "And the accesses? Still about 120 per second. [[B|you can expect about 120 operations per second]]", on: "a"}
+- {t: "The plans of the makers go to 200 TB. The bars are not to scale, but the gap is real: it grows with every new disk. [[B|industry roadmaps are pointing at a path to 200TB (200TB drives!) in the next decade]]", on: "y c a", set: {y: {s: "the next decade"}, c: {v: 95}}}
+
+@ heat | Heat: no disk may get too many requests | Storage nodes
+sum: **"Heat" is the number of requests that hit a disk at a moment. S3 spreads each customer over a huge number of disks, so that no single one gets too hot.** That only works because S3 is so large: millions of bursts add up to an even load. [[B|By heat, I mean the number of requests that hit a given disk at any point in time.]] [[B|we intentionally put different objects onto different sets of drives, so that each customer’s accesses are spread over a very large number of disks]] [[B|the aggregate demand smooths and it becomes way more predictable]]
+src: B=h:bigsystem P=p:shardstore O=h:outage2017 G=u:optimizing-performance-guidelines
+rel: hard-disks, erasure-coding, partitions, retries, extents, fleets
+par:
+# plain
+If all guests of a hotel want breakfast at eight, you need an enormous kitchen that stands empty at ten. But if you cook for a whole town, somebody is always hungry. The peaks of the single guests disappear in the crowd. [[B|Individual storage workloads tend to be really bursty]]
+And each guest gets something from this. A customer with a sudden rush can use the disks of all. Hardly anyone could build that alone. [[B|That burst of requests can be served by over a million individual disks.]] [[B|Individual workloads can burst up to a scale of disks that would be really difficult and really expensive to build as a stand-alone system.]]
+# ops
+- **Your neighbors hardly disturb you,** and you hardly disturb them. On each disk lies only a tiny bit of your data. [[B|A customer’s data only occupies a very small amount of any given disk, which helps achieve workload isolation, because individual workloads can’t generate a hotspot on any one disk.]]
+- **Still a few answers are slow.** They wait for a busy disk. AWS calls them stragglers. Ask again, and the second request often finds another way. See {retries}. [[B|they result in a very small proportion of higher latency requests — or “stragglers”]] [[G|if the first request is slow, a retried request is likely to take a different path and quickly succeed]]
+# dev
+- **The hard part: S3 must choose the place when it writes.** At that time nobody knows how often the object will be read, and when. [[B|we don’t know when or how data is going to be accessed at the time that it’s written, and that’s when we need to decide where to place it]]
+- **A hot spot spreads upwards.** One busy disk holds up a request. That holds up others which wait for it, such as lookups of metadata or the reassembly of an object from its pieces. In the end all become slow. [[B|those stalls amplify up through layers of the software storage stack, they get amplified by dependent I/Os for metadata lookups or erasure coding]] [[B|ultimately, if you don’t stay on top of them, they grow to eventually impact all request latency]]
+- **Spare pieces help twice.** They protect against failures, and they leave a choice where to read. See {erasure-coding}. [[B|redundancy schemes are commonly used to protect data from hardware failures, but redundancy also helps manage heat]]
+- **On the disk itself** ShardStore can also choose the place, because it has no single log into which everything must go. See {extents}. [[P|This approach gives us flexibility in placing each shard's data on disk to optimize for expected heat and access patterns (e.g., to minimize seek latency).]]
+- **Who decides?** In the report from 2017 this task has a name: the placement subsystem. [[O|The second subsystem, the placement subsystem, manages allocation of new storage]]
+# scene
+rows: ["a b", "d1 d2 d3 d4", "h"]
+nodes:
+  a: {t: "Customer A", s: "", k: actor}
+  b: {t: "Customer B", s: "", k: actor}
+  d1: {t: "Disk 1", c: disk, k: strip, cells: "."}
+  d2: {t: "Disk 2", c: disk, k: strip, cells: "."}
+  d3: {t: "Disk 3", c: disk, k: strip, cells: "."}
+  d4: {t: "Disk 4", c: disk, k: strip, cells: "."}
+  h: {t: "Load of the busiest disk", k: gauge, v: 0, max: 120, m: [[120, "120 per second"]], tone: disk}
+steps:
+- {t: "Suppose each customer had a disk of their own. [[B|how we can place data across our disks in a way that minimizes the number of hotspots]]", on: "a b d1 d2", set: {d1: {cells: "A A A"}, d2: {cells: "B B B"}}}
+- {t: "A has a sudden rush. Disk 1 is overloaded, the others are idle. [[B|we create hotspots because of the limited I/O that’s available from that single disk]]", on: "a d1 h", fl: "a>d1", set: {a: {s: "a sudden rush"}, d1: {cells: "A A A*"}, h: {v: 118, tone: dirty}}}
+- {t: "S3 spreads the objects of each customer over many disks instead. [[B|to spread the placement of new objects broadly across our disk fleet]]", on: "d1 d2 d3 d4", set: {a: {s: ""}, d1: {cells: "A B"}, d2: {cells: "A B"}, d3: {cells: "A B"}, d4: {cells: "A B"}, h: {v: 20, tone: disk}}}
+- {t: "The same rush now meets all disks a little. None gets hot. [[B|individual workloads can’t generate a hotspot on any one disk]]", on: "a d1 d2 d3 d4 h", fl: "a>d1 a>d2 a>d3 a>d4", set: {a: {s: "the same rush"}, d1: {cells: "A^ B"}, d2: {cells: "A^ B"}, d3: {cells: "A^ B"}, d4: {cells: "A^ B"}, h: {v: 45}}}
+- {t: "With millions of customers the rushes happen at different times. The sum is nearly even. [[B|as we aggregate millions of workloads a really, really cool thing happens: the aggregate demand smooths]]", on: "a b h", set: {b: {s: "its rush comes later"}, h: {v: 50}}}
+
+@ erasure-coding | Pieces and spare pieces: erasure coding | Storage nodes
+sum: **S3 does not simply keep three copies of everything. It cuts an object into k pieces and calculates m more. Any k of them are enough to get the object back.** That protects as well as copies, but needs less space. [[B|We obviously don’t want to pay a replication overhead for all of the data that we store, so in S3 we also make use of erasure coding.]] [[B|As long as k of the (k+m) total shards remain available, we can read the object.]] [[B|This approach lets us reduce capacity overhead while surviving the same number of failures.]]
+src: B=h:bigsystem P=p:shardstore D=u:DataDurability
+rel: heat, shardstore, eleven-nines, node-failure, regions-zones, life-of-a-get
+par:
+# plain
+Two numbers, 7 and 5. Write their sum, 12, on a third sheet. Now you may lose any one of the three sheets, and you can still work out what was on it. With two copies of each number you would need four sheets for the same protection. [[B|Then we generate an additional set of m parity shards.]]
+S3 does this with larger groups and a better method than a simple sum. The pieces are called shards. [[B|we use an algorithm, such as Reed-Solomon, and split our object into a set of k “identity” shards]]
+# ops
+- **You see nothing of this.** You pay for the size of your object, and the spare pieces are the business of AWS. The documentation only promises several devices in at least three zones. [[D|redundantly store objects on multiple devices across a minimum of three Availability Zones]]
+- **The sources do not name the numbers k and m.** The engineers only say that a single object may be spread over tens of disks. [[B|individual objects may be encoded across tens of drives]]
+# dev
+- **Copies or pieces?** Copies are best for reading, because each one can answer alone. But they need much space. Pieces need less, but several disks have to move for one read. S3 uses both. [[B|from an I/O perspective – at least for reading data – replication is very efficient]] [[B|When we think about replication from a capacity perspective it’s expensive.]] [[B|in S3 we also make use of erasure coding]]
+- **An example to calculate:** with k = 8 and m = 4, twelve shards are stored. That is 1.5 times the size of the object, and any four may fail. Four extra copies would give the same protection, at 5 times the size. The numbers are made up. [[B|This approach lets us reduce capacity overhead while surviving the same number of failures.]]
+- **A shard is what a storage server stores.** It knows only the number of the shard, not the object. And it does not store anything twice, because the protection comes from the other servers. [[P|Each storage node stores shards of customer objects, which are replicated across multiple nodes for durability, and so storage nodes need not replicate their stored data internally.]]
+- **The paper speaks of copies, the post of pieces.** ShardStore does not need to know which of the two a shard is. So the two sources do not contradict each other. [[P|which are replicated across multiple nodes for durability]] [[B|in S3 we also make use of erasure coding]]
+# scene
+rows: ["o", "s", "x", "r"]
+nodes:
+  o: {t: "Object", s: "", k: strip, c: mem, cells: "A|B|C|D"}
+  s: {t: "Shards, each on another disk", s: "in this example k = 4 and m = 2", c: disk, k: strip, cells: ".|.|.|.|.|."}
+  x: {t: "Space needed", k: gauge, v: 0, max: 3, m: [[1, "object"], [1.5, "1.5 times"], [3, "3 copies"]], tone: disk}
+  r: {t: "Read again", k: strip, c: mem, cells: ".|.|.|."}
+steps:
+- {t: "The object is cut into k pieces. [[B|split our object into a set of k “identity” shards]]", on: "o s", fl: "o>s", set: {s: {cells: "A|B|C|D|.|."}, x: {v: 1}}}
+- {t: "From these, m more pieces are calculated. [[B|Then we generate an additional set of m parity shards.]]", on: "s x", set: {s: {cells: "A+|B+|C+|D+|P+|Q+"}, x: {v: 1.5}}}
+- {t: "Two disks fail. B and D are gone. [[B|surviving the same number of failures]]", on: "s", set: {s: {cells: "A+|B~|C+|D~|P+|Q+"}}}
+- {t: "Four pieces are left. That is enough to calculate the object. [[B|As long as k of the (k+m) total shards remain available, we can read the object.]]", on: "s r", fl: "s>r", set: {s: {cells: "A^|B~|C^|D~|P^|Q^"}, r: {cells: "A|B|C|D"}}}
+- {t: "The lost pieces are made again on other disks. [[D|quickly detecting and repairing any lost redundancy]]", on: "s", set: {s: {cells: "A+|B+|C+|D+|P+|Q+"}, r: {cells: ".|.|.|."}}}
+
+@ shardstore | ShardStore: the program on the storage server | Storage nodes
+sum: **Each disk in the storage fleet runs a small key-value store of its own. The key is the number of a shard, the value is a piece of a customer's object.** It is called ShardStore and is written in Rust. A small tree knows where each shard lies. The shards themselves lie outside the tree. [[P|keys are shard identifiers and values are shards of customer object data]] [[P|Each disk is an isolated failure domain and runs an independent key-value store.]] [[P|ShardStore's key-value store comprises a log-structured merge tree (LSM tree) [41] but with shard data stored outside the tree]] [[R|ShardStore’s Rust implementation code]]
+src: P=p:shardstore R=h:reasoning
+rel: extents, soft-updates, reclamation, erasure-coding, no-file-system, correctness, hard-disks
+par:
+# plain
+In a warehouse the goods stand on long shelves, one behind the other, in the order in which they came. Nobody sorts them. At the entrance lies a small book: number 0x28 is in row 18 at meter 4. The book is sorted, so you find a number at once. The goods need not be. [[P|The LSM tree maps each shard identifier to a list of (pointers to) chunks, each of which is stored within an extent.]]
+# ops
+- **How old is it?** In 2021 it was new, held hundreds of petabytes and was being introduced step by step next to the older program. How far this has gone since then is not said in the paper. [[P|currently stores hundreds of petabytes of customer data as part of a gradual rollout]] [[P|requests can be served by either ShardStore or our existing key-value stores]]
+- **A disk that dies takes only itself along.** The disks of a server do not share anything, so the other stores on the same server go on. [[P|ShardStore runs on storage hosts with multiple HDDs.]] [[P|Each disk is an isolated failure domain]]
+# dev
+- **Why a tree with the data outside?** An LSM tree collects new entries in memory, writes them out sorted, and later merges what it has written. Each merge writes again. If the shards were in the tree, every merge would copy them too. So the tree holds only pointers. [[P|with shard data stored outside the tree to reduce write amplification, similar to WiscKey [31]]] [[P|LSM tree compaction flushes the in-memory section of the index to disk, creating new chunks to be added to the metadata and removing chunks whose contents have been compacted]]
+- **Everything on the disk is a chunk,** the tree too. A shard consists of one or more chunks. [[P|All persistent data is stored in chunks, including the backing storage for the LSM tree itself, as Fig. 1 shows.]] [[P|A single shard comprises one or more chunks depending on its size.]]
+- **The chunk store has two calls.** `PUT(data)` gives back a locator, `GET(locator)` gives back the data. Only the chunk store knows what a locator means. [[P|The chunk store offers PUT(data) → locator and GET(locator) → data interfaces, where locators are opaque chunk identifiers and used as pointers.]]
+- **How a chunk looks on the disk:** two magic bytes and a random number form a frame around the data, at both ends. If the two random numbers agree, the chunk is complete. [[P|Chunk data is framed on disk with a two-byte magic header ("M" below) and a random UUID, repeated on both ends to allow validating the chunk's length.]] [[P|corrupted because its leading and trailing UUIDs do not match]]
+- **The server speaks to the rest of S3** through calls such as put, get and delete, and others for moving and repairing. The number of the shard decides which disk is asked. [[P|The RPC interface provides the usual request-plane calls (put, get, delete) and control-plane operations for migration and repair.]] [[P|steers requests to target disks based on shard IDs]]
+- **What comes from the disk is not trusted.** Bits can flip. The code that reads it has been checked so that no sequence of bytes, up to a certain size, can make it crash. [[P|Both bit rot and transient failures can corrupt on-disk data, and so we treat data read from disk as untrusted.]] [[P|We proved that for any sequence of on-disk bytes (up to a size bound), our deserializers cannot panic (crash the thread)]]
+- **Size:** more than 40,000 lines of Rust. [[P|ShardStore is over 40,000 lines of code and changes frequently.]] [[R|ShardStore’s Rust implementation code]]
+# scene
+rows: ["q", "t", "e1 e2", "e3 e4"]
+nodes:
+  q: {t: "Request from the front", s: "", k: actor}
+  t: {t: "LSM tree: shard to place", c: mem, k: strip, cells: "0x13 in 20|0x28 in 18|0x75 in 18"}
+  e1: {t: "Extent 17", s: "the tree itself", c: disk, k: strip, cells: "tree|."}
+  e2: {t: "Extent 18", c: disk, k: strip, cells: "0x28|0x75|."}
+  e3: {t: "Extent 19", c: disk, k: strip, cells: ".|.|."}
+  e4: {t: "Extent 20", c: disk, k: strip, cells: "0x13|."}
+steps:
+- {t: "Get shard 0x28. The tree is asked first. [[P|The LSM tree maps each shard identifier to a list of (pointers to) chunks]]", on: "q t", fl: "q>t", set: {q: {s: "get 0x28"}, t: {cells: "0x13 in 20|0x28 in 18^|0x75 in 18"}}}
+- {t: "It names extent 18. One access to the disk fetches the data. [[P|each of which is stored within an extent]]", on: "t e2", fl: "t>e2", set: {e2: {cells: "0x28^|0x75|."}}}
+- {t: "Put shard 0x99. The data goes to the next free place of an extent. [[P|the shard data is chunked and written to an extent]]", on: "q e3", set: {q: {s: "put 0x99"}, t: {cells: "0x13 in 20|0x28 in 18|0x75 in 18"}, e2: {cells: "0x28|0x75|."}, e3: {cells: "0x99*|.|."}}}
+- {t: "The tree gets a new entry, at first only in memory. [[P|flushes the in-memory section of the index to disk]]", on: "t", set: {t: {cells: "0x13 in 20|0x28 in 18|0x75 in 18|0x99 in 19*"}}}
+- {t: "Later the tree writes its new entries to the disk, as a chunk like any other. Now the shard is durable. [[P|Each put is only durable once both the shard data and the index entry that points to it are durable.]]", on: "t e1 e3", fl: "t>e1", set: {t: {cells: "0x13 in 20|0x28 in 18|0x75 in 18|0x99 in 19"}, e1: {cells: "tree|tree+"}, e3: {cells: "0x99+|.|."}}}
+
+@ extents | Extents: writing only at the end | Storage nodes
+sum: **ShardStore divides a disk into tens of thousands of extents. In each one it only ever writes at the end. To use the space again, it has to give up the whole extent.** [[P|Extents are contiguous regions of physical storage on a disk; a typical disk has tens of thousands of extents.]] [[P|ShardStore requires that writes within each extent are sequential, tracked by a write pointer defining the next valid write position, and so data on an extent cannot be immediately overwritten.]] [[P|Each extent has a reset operation to return the write pointer to the beginning of the extent and allow overwrites.]]
+src: P=p:shardstore Z=k:filesystems/zonefs L=u:object-lifecycle-mgmt
+rel: shardstore, soft-updates, reclamation, zoned-disks, no-file-system, hard-disks
+par:
+# plain
+Imagine thousands of notebooks. In each you write only on the next free line, never in between, and you never erase a line. A bookmark shows where you are. If nearly everything in a notebook is out of date, you copy the few good lines into another one and start again at page one. [[P|because extents are append-only, deleting a shard cannot immediately recover the free space occupied by that shard's chunks]]
+# ops
+- **This is why a delete does not free space at once** on the disk. You do not pay for the delay: if a lifecycle rule removes an object, billing ends as soon as the object is due. How the space comes back is told in {reclamation}. [[P|deleting a shard cannot immediately recover the free space]] [[L|billing changes are applied as soon as the object becomes eligible for the lifecycle action]]
+# dev
+- **Why many extents and not one long log?** A single log would be simpler after a crash. But then everything would lie in the order of its arrival. With many extents ShardStore can choose what lies together, and so saves movements of the arm. [[P|Rather than centralizing all shard data in a single shared log on disk, ShardStore spreads shard data across extents.]] [[P|optimize for expected heat and access patterns (e.g., to minimize seek latency)]] [[P|However, the lack of a single log makes crash consistency more complex]]
+- **Where is the end?** Modern shingled disks keep the write pointer themselves. Ordinary disks know nothing of it. So ShardStore keeps one in memory for each extent and calls it the soft write pointer. [[Z|Each sequential zone has a write pointer maintained by the device that keeps track of the mandatory start LBA position of the next write to the device.]] [[P|To support both zoned and conventional disks, ShardStore provides its own implementation of the extent append operation in terms of the write system call.]] [[P|tracking in memory a soft write pointer for each extent]]
+- **Extent 0 is the superblock.** The soft write pointers are written there again and again. Every write to an extent therefore also brings a change in the superblock. [[P|persisting the soft write pointer for each extent in a superblock flushed on a regular cadence]] [[P|every time ShardStore appends to an extent it also updates the corresponding soft write pointer in the superblock (extent 0)]]
+- **Nothing behind the pointer can be read.** To reset the pointer is therefore as good as erasing everything at once, although the bytes are still there. [[P|Resetting an extent's write pointer makes all data on that extent unreadable even if not yet physically overwritten (ShardStore forbids reads beyond an extent's write pointer)]]
+- **Shingled disks force everybody to write like this.** Their zones must be written from front to back. An append-only layout fits them without change. See {zoned-disks}. [[Z|Sequential zones: these zones accept random reads but must be written sequentially.]] [[P|To support both zoned and conventional disks]]
+# scene
+rows: ["w", "e", "f", "s"]
+nodes:
+  w: {t: "Write pointer of extent 18", k: gauge, v: 0, max: 6, m: [[0, "start"], [6, "full"]], tone: disk}
+  e: {t: "Extent 18", c: disk, k: strip, cells: ".|.|.|.|.|."}
+  f: {t: "Extent 19", c: disk, k: strip, cells: ".|.|.|.|.|."}
+  s: {t: "Superblock, extent 0", s: "pointers on disk", c: disk, k: strip, cells: "18: 0|19: 0"}
+steps:
+- {t: "New chunks always go to the place where the pointer stands. [[P|a write pointer defining the next valid write position]]", on: "w e", set: {w: {v: 3}, e: {cells: "a*|b*|c*|.|.|."}}}
+- {t: "The pointer itself is noted in the superblock. [[P|updates the corresponding soft write pointer in the superblock (extent 0)]]", on: "w s", fl: "w>s", set: {e: {cells: "a+|b+|c+|.|.|."}, s: {cells: "18: 3+|19: 0"}}}
+- {t: "b is deleted. Its place cannot be used again, because nothing is ever written in between. [[P|data on an extent cannot be immediately overwritten]]", on: "e", set: {e: {cells: "a+|b~|c+|d+|e+|f+"}, w: {v: 6}, s: {cells: "18: 6|19: 0"}}}
+- {t: "To win it back, the good chunks move to another extent. [[P|chunks that are still referenced in the index are evacuated to a new extent]]", on: "e f", fl: "e>f", set: {e: {cells: "a~|b~|c~|d~|e~|f~"}, f: {cells: "a+|c+|d+|e+|f+|."}, s: {cells: "18: 6|19: 5+"}}}
+- {t: "Then the pointer goes back to the start. Everything in the extent counts as gone, and it can be written again. [[P|Once the entire extent has been scanned, its write pointer is reset and it is available for reuse.]]", on: "w e s", set: {w: {v: 0}, e: {cells: ".|.|.|.|.|."}, s: {cells: "18: 0+|19: 5"}}}
+
+@ soft-updates | No write-ahead log: the order makes it safe | Storage nodes
+sum: **ShardStore has no write-ahead log, into which each change would go first. It only takes care that writes reach the disk in the right order: first the data, then whatever points to it.** So a crash at any moment leaves a disk that makes sense. The method is called soft updates. [[P|ShardStore uses a crash consistency approach inspired by soft updates [16].]] [[P|A soft updates implementation orchestrates the order in which writes are sent to disk to ensure that any crash state of the disk is consistent.]] [[P|Soft updates avoid the cost of redirecting writes through a write-ahead log]]
+src: P=p:shardstore
+rel: shardstore, extents, put-safe, node-failure, correctness, no-file-system
+par:
+# plain
+You move house and change the sign at the old door last. If you stop halfway, people still find the old flat, and everything there is as it was. Change the sign first, and a visitor stands in front of an empty flat. [[P|orchestrates the order in which writes are sent to disk]]
+Here the sign is the entry in the tree, and the flat is the data. The sign may only be changed when the data is really on the disk. [[P|Each put is only durable once both the shard data and the index entry that points to it are durable.]]
+# ops
+- **The other guides on this site show the usual way:** a change goes into a log first and later into its place. So it is written twice. Here the data is written only once. [[P|avoid the cost of redirecting writes through a write-ahead log and allow flexibility in physical placement of data on disk]]
+- **What does a crash cost?** At most the last writes, which nobody had been told were safe. Everything that was reported as stored is still there. And the object exists on other servers anyway. [[P|persistence: if a dependency says an operation has persisted before a crash, it should be readable after a crash]] [[P|replicates object data across multiple storage nodes, so single-node crash consistency issues do not cause data loss]]
+- **Then why the effort?** Because a server that came back empty would have to be filled again from the others. That would be a heavy load for the network and the disks. [[P|Recovering from a crash that loses an entire storage node's data creates large amounts of repair network traffic and IO load across the storage node fleet.]] [[P|We instead see crash consistency as reducing the cost and operational impact of storage node failures.]]
+# dev
+- **Three writes for one put,** in this order: the data into an extent, the new entry of the tree into another, and the metadata of the tree, which point to this entry. [[P|the shard data is chunked and written to an extent.]] [[P|the index entry for the put is flushed in the LSM tree.]] [[P|the metadata for the LSM tree is updated to point to the new on-disk index data.]]
+- **And the write pointers.** For each extent that was written, its pointer in the superblock has to follow. [[P|Writing to each extent also requires updating the soft write pointers stored in the superblock.]]
+- **The program does not order the writes by hand.** Each append says what it depends on, and gives back something that others can depend on. Together they form a graph. The scheduler writes only what has nothing open before it. [[P|using a Dependency type to construct dependency graphs at run time that dictate valid write orderings]] [[P|The contract for the append API is that the append will not be issued to disk until the input dependency has been persisted.]] [[P|ShardStore's IO scheduler ensures that writebacks respect these dependencies.]]
+```rust
+fn append(&self, ..., dep: Dependency) -> Dependency
+```
+- **Is it safe yet?** `is_persistent` tells. A put may only be reported as durable when this says yes for all three writes. [[P|Dependencies also have an is_persistent operation that clients can use to poll the persistence of an operation.]] [[P|Each put is only durable once both the shard data and the index entry that points to it are durable.]]
+- **Several puts share the work.** If they arrive close together, their data goes into one write and their entries into one chunk of the tree. [[P|so their writebacks can be coalesced into one IO by the scheduler, and thus their soft write pointer updates are combined into the same superblock update]]
+- **The price is difficulty.** With a log there is one order for everything. Here all possible orders have to be right. So this part is tested with random crashes before each release: {correctness}. [[P|Correctly implementing soft updates requires global reasoning about all possible orderings of writebacks to disk.]] [[P|the lack of a single log makes crash consistency more complex]]
+# scene
+rows: ["p", "q", "d t", "m s"]
+nodes:
+  p: {t: "Put of a shard", s: "", k: actor}
+  q: {t: "Waiting for the disk", s: "in this order", k: strip, cells: ".|.|.|."}
+  d: {t: "Extent with data", c: disk, k: strip, cells: "old|."}
+  t: {t: "Extent with the tree", c: disk, k: strip, cells: "old|."}
+  m: {t: "Metadata of the tree", s: "points to old", c: disk}
+  s: {t: "Superblock", s: "write pointers", c: disk, k: strip, cells: "old"}
+steps:
+- {t: "A put produces several writes. Each one names those that must come before it. [[P|construct dependency graphs at run time that dictate valid write orderings]]", on: "p q", fl: "p>q", set: {p: {s: "waits"}, q: {cells: "1 data*|2 entry*|3 metadata*|pointers*"}}}
+- {t: "First the data goes to the end of an extent. Nothing points to it yet. [[P|the shard data is chunked and written to an extent]]", on: "q d", fl: "q>d", set: {q: {cells: "2 entry*|3 metadata*|pointers*"}, d: {cells: "old|new+"}}}
+- {t: "If the power failed now, the new data would just be unused bytes. The old state would be complete. [[P|any crash state of the disk is consistent]]", on: "d t m"}
+- {t: "Then the entry of the tree that leads to the data. [[P|the index entry for the put is flushed in the LSM tree]]", on: "q t", fl: "q>t", set: {q: {cells: "3 metadata*|pointers*"}, t: {cells: "old|new+"}}}
+- {t: "Then the metadata, so that the tree knows its new part. The pointers in the superblock follow for each extent. [[P|the metadata for the LSM tree is updated to point to the new on-disk index data]] [[P|also requires updating the soft write pointers stored in the superblock]]", on: "q m s", fl: "q>m q>s", set: {q: {cells: ".|.|.|."}, m: {s: "points to new"}, s: {cells: "new+"}}}
+- {t: "Now the put is durable and may be confirmed. The data was written only once. [[P|avoid the cost of redirecting writes through a write-ahead log]] [[P|Each put is only durable once both the shard data and the index entry that points to it are durable.]]", on: "p", set: {p: {s: "durable"}}}
+
+@ reclamation | How deleted space comes back | Storage nodes
+sum: **A delete only removes the entry. The bytes stay until a cleaner goes through the whole extent, saves what is still needed and frees the rest at once.** [[P|To recover and reuse free space, the chunk store has a reclamation background task that performs garbage collection.]] [[P|Reclamation selects an extent and scans it to find all chunks it stores.]] [[P|Once the entire extent has been scanned, its write pointer is reset and it is available for reuse.]]
+src: P=p:shardstore W=u:Welcome L=u:object-lifecycle-mgmt
+rel: extents, shardstore, soft-updates, versioning, lifecycle, correctness
+par:
+# plain
+Somebody clears out old cardboard boxes. For each thing in the box they look into the book: is it still listed? If yes, it goes into a new box, and the book gets the new place. If not, it is left. At the end the box is emptied in one go. [[P|For each chunk, reclamation performs a reverse lookup in the index (the LSM tree)]]
+# ops
+- **For you an object is gone with the answer to the DELETE.** A GET or a LIST does not show it any more. When the bytes on the disks are overwritten, the sources do not say. [[W|Amazon S3 does not return any data because the object has been deleted.]] [[P|even if not yet physically overwritten]]
+- **You do not pay for the waiting time.** If a {lifecycle} rule says that an object has expired, billing ends then, even if S3 removes it later. [[L|if an object is scheduled to expire and Amazon S3 doesn't immediately expire the object, you won't be charged for storage after the expiration time]]
+# dev
+- **Why look things up backwards?** The tree leads from the shard to the place. The cleaner has the place and wants to know whether anybody still needs it. So it takes the number of the shard and asks whether the tree still points here. [[P|For each chunk, reclamation performs a reverse lookup in the index (the LSM tree)]]
+- **The old parts of the tree are cleaned in the same way.** After a merge, old chunks of the tree are of no use. Whether one is still needed is asked in the metadata of the tree. [[P|Maintenance operations like LSM compaction can render these chunks unused.]] [[P|except that the reverse lookup is into the LSM tree's metadata structure (stored on disk in a reserved metadata extent)]]
+- **The order matters again.** First the good chunks must be safe in their new place, then the tree must point there, and only then may the pointer be reset. [[P|the chunk store must enforce a crash-consistent ordering for chunk evacuations, index updates, and extent resets]]
+- **Two errors that the tests found here.** In the first, a crash cut off the end of a chunk, and by chance what stood there instead looked right. The cleaner took the damaged chunk for a good one and skipped the next, which really was good. In the second, the cleaner was faster than the merge and threw away a chunk that the tree was just about to note. The merge now locks the extent until it is done. [[P|This was a subtle issue that involved a particular choice of random UUID to collide with the magic bytes, a chunk that was the right size to just barely spill onto a second page, and a crash that lost only the second page.]] [[P|the reclamation will successfully decode that first chunk, and then skip over the second chunk because reclamation does not expect overlapping chunks]] [[P|The fix was to make compaction lock the extents it writes new chunks into until it can update the metadata to point to them.]]
+- **Cleaning costs accesses,** and those are scarce on a hard disk. Every chunk that is still needed is read and written once more. [[P|chunks that are still referenced in the index are evacuated to a new extent and their pointers updated in the index]]
+# scene
+rows: ["r", "t", "e", "n"]
+nodes:
+  r: {t: "Cleaner", s: "", k: actor}
+  t: {t: "Tree", c: mem, k: strip, cells: "A in 18|C in 18|D in 18"}
+  e: {t: "Extent 18", s: "B was deleted", c: disk, k: strip, cells: "A|B|C|D"}
+  n: {t: "Extent 20", c: disk, k: strip, cells: ".|.|.|."}
+steps:
+- {t: "B was deleted: its entry is gone from the tree. But the bytes still fill their place. [[P|deleting a shard cannot immediately recover the free space occupied by that shard's chunks]]", on: "t e"}
+- {t: "The cleaner chooses this extent and goes through it. For each chunk it asks the tree. [[P|Reclamation selects an extent and scans it to find all chunks it stores.]]", on: "r e t", fl: "r>t t>e", set: {r: {s: "who still needs A, B, C, D?"}, e: {cells: "A^|B^|C^|D^"}}}
+- {t: "A, C and D are still needed. They are copied to another extent. [[P|chunks that are still referenced in the index are evacuated to a new extent]]", on: "e n", fl: "e>n", set: {r: {s: "B is needed by nobody"}, e: {cells: "A|B~|C|D"}, n: {cells: "A+|C+|D+|."}}}
+- {t: "Only then does the tree point to the new place. [[P|their pointers updated in the index]]", on: "t n", fl: "t>n", set: {t: {cells: "A in 20+|C in 20+|D in 20+"}, e: {cells: "A~|B~|C~|D~"}}}
+- {t: "Last, the write pointer goes back to the start. The extent is free. [[P|its write pointer is reset and it is available for reuse]]", on: "r e", fl: "r>e", set: {r: {s: "done"}, e: {cells: ".|.|.|.", s: "empty"}, t: {cells: "A in 20|C in 20|D in 20"}}}
+
+@ node-failure | When a disk or a server dies | Storage nodes
+sum: **Failures are daily business. S3 notices missing or damaged pieces and makes them again from the others.** A server that only restarts keeps its data, so that there is less to repair. [[D|These services are designed to handle concurrent device failures by quickly detecting and repairing any lost redundancy, and they also regularly verify the integrity of your data using checksums.]] [[P|Hard disks fail at a non-trivial rate [43], and at scale these failures must be handled automatically without operator intervention.]] [[P|We instead see crash consistency as reducing the cost and operational impact of storage node failures.]]
+src: P=p:shardstore D=u:DataDurability B=h:bigsystem C=h:consistency O=h:outage2017
+rel: erasure-coding, soft-updates, eleven-nines, checksums, fleets, regions-zones
+par:
+# plain
+In a choir of a thousand somebody is always ill. Nobody stops the concert for that. What matters is that not too many are missing in the same voice at the same time, and that the gaps are filled before the next one falls ill. [[C|everything fails, all the time, and as such we have designed the system assuming that individual hosts/servers will fail]]
+# ops
+- **You do not have to do anything,** and as a rule you do not notice. A single request can fail or take long. Then repeat it: {retries}. [[O|designed to support the removal or failure of significant capacity with little or no customer impact]]
+- **Damage can also come silently.** Bits can go bad on the disk. So S3 checks the data regularly, not only when somebody asks for it. [[P|Both bit rot and transient failures can corrupt on-disk data]] [[D|they also regularly verify the integrity of your data using checksums]]
+# dev
+- **Three kinds of trouble** are distinguished for a storage server: the program stops suddenly, for example in a power failure. The disk reports errors, once or for good. Or memory or space runs out. [[P|Fail-stop crashes (e.g., power outages, kernel panics)]] [[P|Transient or permanent disk IO failures (e.g., HDD failures, timeouts)]] [[P|Resource exhaustion (e.g., out of memory or disk space)]]
+- **Better no answer than a wrong one.** If a server cannot read a shard, it says so, and another shard is taken. It never returns data that it does not trust. [[P|a Get operation with an injected IO error is allowed to fail by returning no data, but is never allowed to return the wrong data]] [[B|As long as k of the (k+m) total shards remain available, we can read the object.]]
+- **The unit of failure is one disk.** Each has its own store, its own tree and its own superblock. [[P|Each disk is an isolated failure domain and runs an independent key-value store.]]
+- **Repair costs reads on many disks.** To make one lost shard again, k others are needed. So it pays that a server comes back after a crash with its data. See {soft-updates}. [[P|creates large amounts of repair network traffic and IO load across the storage node fleet]] [[P|Crash consistency also ensures that the storage node recovers to a safe state after a crash, and so does not exhibit unexpected behavior that may require manual operator intervention.]]
+- **Storage servers have calls for this.** Besides put and get there are others to move and to repair shards. How S3 finds out what is missing, and how quickly it repairs, the sources do not say. [[P|control-plane operations for migration and repair]]
+# scene
+rows: ["d1 d2 d3", "d4 d5 d6", "n"]
+nodes:
+  d1: {t: "Disk 1", c: disk, k: strip, cells: "A+"}
+  d2: {t: "Disk 2", c: disk, k: strip, cells: "B+"}
+  d3: {t: "Disk 3", c: disk, k: strip, cells: "C+"}
+  d4: {t: "Disk 4", c: disk, k: strip, cells: "D+"}
+  d5: {t: "Disk 5", c: disk, k: strip, cells: "P+"}
+  d6: {t: "Disk 6", c: disk, k: strip, cells: "Q+"}
+  n: {t: "How many more may fail?", s: "4 of the 6 shards are needed in this example", k: gauge, v: 2, max: 2, m: [[0, "0"], [1, "1"], [2, "2"]], tone: disk}
+steps:
+- {t: "An object lies as six shards on six disks. Any four are enough. [[B|As long as k of the (k+m) total shards remain available, we can read the object.]]", on: "d1 d2 d3 d4 d5 d6 n"}
+- {t: "Disk 3 dies. The object can still be read, but the margin is smaller. [[P|Hard disks fail at a non-trivial rate [43]]]", on: "d3 n", set: {d3: {cells: "C~", c: ghost}, n: {v: 1, tone: mem}}}
+- {t: "On disk 5 a check finds a damaged shard. It counts as lost too. [[D|regularly verify the integrity of your data using checksums]]", on: "d5 n", set: {d5: {cells: "P*"}, n: {v: 0, tone: dirty}}}
+- {t: "S3 reads the four good shards and calculates the two that are missing. [[D|quickly detecting and repairing any lost redundancy]]", on: "d1 d2 d4 d6", set: {d1: {cells: "A^"}, d2: {cells: "B^"}, d4: {cells: "D^"}, d6: {cells: "Q^"}}}
+- {t: "They are written to other disks. The full margin is back, before the next failure comes. [[D|designed to handle concurrent device failures]]", on: "d3 d5 n", set: {d1: {cells: "A+"}, d2: {cells: "B+"}, d4: {cells: "D+"}, d6: {cells: "Q+"}, d3: {t: "Disk 7", cells: "C+", c: disk}, d5: {t: "Disk 8", cells: "P+"}, n: {v: 2, tone: disk}}}

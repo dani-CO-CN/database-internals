@@ -1,0 +1,140 @@
+@ storage-classes | Storage classes: what you pay, what you get | Storage classes
+sum: **Each object has a storage class. It decides what the space costs, what a read costs, and how quickly you get the data. All but an old one are designed for eleven nines of durability. Two of them lie in a single zone.** [[I|Each object in Amazon S3 has a storage class associated with it.]] [[I|The following table compares the storage classes, including their availability, durability, minimum storage duration, and other considerations.]] [[I|all of the storage classes except for S3 One Zone-IA (ONEZONE_IA) and S3 Express One Zone (EXPRESS_ONEZONE) are designed to be resilient to the physical loss of an Availability Zone]]
+src: I=u:storage-class-intro D=u:bucket-default-storage-class T=u:lifecycle-transition-general-considerations S=h:simplicity A=a:CopyObject
+rel: intelligent-tiering, glacier, lifecycle, express, hard-disks, regions-zones, eleven-nines
+par: x-amz-storage-class
+# plain
+A shelf at the cash desk, a cellar and a warehouse in the country. Space in the country is cheap, but fetching something costs money and time. What you need daily belongs at the desk. What you must only keep belongs in the country. [[I|These storage classes require minimum storage durations and retrieval fees making them most effective for rarely accessed data.]]
+- **Read more than once a month:** Standard. [[I|Frequently accessed data (more than once a month) with millisecond access]]
+- **Read about once a month:** Standard-IA. IA stands for infrequent access. [[I|Long-lived, infrequently accessed data (once a month) with millisecond access]]
+- **Read about once a quarter:** Glacier Instant Retrieval. [[I|Long-lived, archive data accessed once a quarter with millisecond access]]
+- **Read hardly ever, and you can wait for hours:** Glacier Flexible Retrieval or Deep Archive. See {glacier}. [[I|S3 Glacier Flexible Retrieval and S3 Glacier Deep Archive objects are archived, and not available for real-time access]]
+- **You do not know:** Intelligent-Tiering. See {intelligent-tiering}. [[I|S3 Intelligent-Tiering is the ideal storage class when you want to optimize storage costs for data that has unknown or changing access patterns.]]
+# ops
+- **Three traps make a cheap class expensive.** Each read costs per gigabyte. In some classes every object counts as at least 128 KB. And you pay for at least 30 days, or 90 or 180, even if you delete earlier. [[I|Amazon S3 charges a retrieval fee for these objects, so they are most suitable for infrequently accessed data.]] [[I|If an object is less than 128 KB, Amazon S3 charges you for 128 KB.]] [[I|If you delete an object before the end of the 30-day minimum storage duration period, you are charged for 30 days.]] [[I|S3 Glacier Deep Archive (DEEP_ARCHIVE) / Long-lived archive data accessed less than once a year with retrieval times of hours / 99.999999999% / 99.99% (after you restore objects) / >= 3 / 180 days / NA** / Per-GB retrieval fees apply.]]
+- **One Zone-IA** is for what you could make again, or for second copies. [[I|Use if you can re-create the data if the Availability Zone fails, for object replicas when configuring S3 Cross-Region Replication (CRR).]]
+- **Without a word from you it is Standard.** You can name another class with each upload, or change the default of the bucket to Intelligent-Tiering. This holds only for new objects. [[D|By default, a general purpose bucket uses S3 Standard (STANDARD) as its default storage class.]] [[D|You can change the bucket default to S3 Intelligent-Tiering (INTELLIGENT_TIERING) or S3 Standard at any time.]] [[D|Amazon S3 uses the bucket default for every new object that you write without the x-amz-storage-class request header.]] [[D|Amazon S3 doesn't change the storage class of objects that are already in the bucket.]]
+- **Reduced Redundancy is old.** AWS advises against it. Here about one object in ten thousand is lost each year. [[I|We recommend not using this storage class.]] [[I|RRS objects have an average annual expected loss of 0.01 percent of objects]]
+# dev
+- **Durable is not the same as available.** All are designed for eleven nines. But Standard is designed to be reachable 99.99% of the time, Standard-IA 99.9%, One Zone-IA 99.5%. [[I|99.999999999% / 99.99% / >= 3 / None / None / None]] [[I|99.999999999% / 99.9% / >= 3 / 30 days / 128 KB / Per-GB retrieval fees apply.]] [[I|99.999999999% / 99.5% / 1 / 30 days / 128 KB]]
+- **The class belongs to the object, not to the bucket.** So objects of different classes can lie in one bucket. You change it by copying the object over itself, or with a {lifecycle} rule. [[I|Each object in Amazon S3 has a storage class associated with it.]] [[A|You can use the CopyObject action to change the storage class of an object that is already stored in Amazon S3]] [[T|you can define rules to transition objects from one storage class to another to save on storage costs]]
+- **A copy does not keep the class.** Without the header it gets the default of the target bucket. [[D|A CopyObject request without the x-amz-storage-class header uses the default storage class of the destination bucket, not the storage class of the source object.]]
+- **What is different inside?** The sources do not say on which hardware each class lies, or how many pieces are kept. Only the class {express} is said to use flash. [[S|our first SSD storage class]]
+# scene
+rows: ["r", "s i", "g d", "p q"]
+nodes:
+  r: {t: "How often is it read?", s: "", k: actor}
+  s: {t: "Standard", s: "milliseconds", c: mem}
+  i: {t: "Standard-IA", s: "milliseconds", c: disk}
+  g: {t: "Glacier Instant", s: "milliseconds", c: disk}
+  d: {t: "Deep Archive", s: "hours", c: idle}
+  p: {t: "Price of the space", k: gauge, v: 90, max: 100, tone: dirty}
+  q: {t: "Price of a read", k: gauge, v: 5, max: 100, tone: disk}
+steps:
+- {t: "Read all the time: Standard. The space is dear, and there is no fee for fetching. The bars only show the direction, not real prices. [[I|Frequently accessed data (more than once a month) with millisecond access]]", on: "r s p q", fl: "r>s", set: {r: {s: "every day"}}}
+- {t: "Once a month: Standard-IA. The space gets cheaper, each read costs extra. [[I|Amazon S3 charges a retrieval fee for these objects]]", on: "r i p q", fl: "r>i", set: {r: {s: "once a month"}, p: {v: 50, tone: mem}, q: {v: 40, tone: mem}}}
+- {t: "Once a quarter: Glacier Instant Retrieval. Still there in milliseconds. [[I|Use for long-term data that's rarely accessed and requires milliseconds retrieval.]]", on: "r g p q", fl: "r>g", set: {r: {s: "once a quarter"}, p: {v: 20, tone: disk}, q: {v: 75, tone: dirty}}}
+- {t: "Almost never: Deep Archive. You must order the data and wait. [[I|Use for archiving data that rarely needs to be accessed.]]", on: "r d p q", fl: "r>d", set: {r: {s: "almost never"}, p: {v: 5}, q: {v: 90}}}
+
+@ intelligent-tiering | Intelligent-Tiering: S3 sorts by itself | Storage classes
+sum: **In this class S3 watches when each object was last read, and moves it to a cheaper tier if nobody asks for it. If somebody reads it, it comes back. Reading costs nothing extra.** You pay a small fee for the watching instead. [[O|S3 Intelligent-Tiering monitors access patterns and automatically moves objects to the Infrequent Access tier when they haven't been accessed for 30 consecutive days]] [[M|There are no retrieval charges in S3 Intelligent-Tiering.]] [[M|For a small monthly object monitoring and automation charge]]
+src: O=u:intelligent-tiering-overview M=u:intelligent-tiering I=u:storage-class-intro H=h:simplicity
+rel: storage-classes, glacier, lifecycle, heat, s3-tables
+par: x-amz-storage-class, IntelligentTieringConfiguration.Tierings.Days, IntelligentTieringConfiguration.Tierings.AccessTier, IntelligentTieringConfiguration.Status
+# plain
+A librarian who looks at the lending slips. What nobody has taken out for 30 days goes to the back room, after 90 days to the cellar. If somebody asks for it, it is fetched and stands in front again. For the reader everything takes the same time. [[O|After 90 days of no access, the objects are moved to the Archive Instant Access tier without performance impact or operational overhead.]] [[O|it is automatically moved back to the Frequent Access tier]]
+# ops
+- **Good if you do not know** how your data will be read, or if that changes. If you do know that everything is read daily, or never, another class can be cheaper, because it has no fee for the watching. [[I|Data with unknown, changing, or unpredictable access patterns]] [[I|Monitoring and automation fees per object apply.]]
+- **Objects under 128 KB are not watched.** They always stay in the most expensive tier, but cost no fee for the watching. [[O|If the size of an object is less than 128 KB, it is not monitored and is not eligible for automatic tiering.]] [[O|Smaller objects are always stored in the Frequent Access tier.]]
+- **Two further tiers must be turned on by you.** They are still cheaper, but objects there can no longer be read at once. You must order them first and wait for hours. Only for programs that can do that. [[O|Activate the Archive Access and Deep Archive Access tiers only if your objects can be accessed asynchronously by your application.]] [[O|you must first restore the object by using the RestoreObject operation]]
+# dev
+- **What counts as reading?** GET and copying, for example. HEAD and listings do not. So an inventory does not bring everything back. But a program that checks all objects by reading them, such as a virus scanner, puts them all back in front. [[O|Invoking GetObject, GetPart, PutObject, RestoreObject, or CompleteMultipartUpload.]] [[O|Invoking CopyObject, UploadPartCopy, or replicating objects with Batch Replication.]] [[O|Invoking HeadObject, GetObjectTagging, PutObjectTagging, ListObjects, ListObjectsV2, ListObjectVersions, and UpdateObjectEncryption.]]
+- **The class does not change.** An object in the tier for rare access still says `INTELLIGENT_TIERING`. [[O|When objects move between access tiers, the storage class remains the same (S3 Intelligent-Tiering).]]
+- **Only whole objects are moved,** not parts of them. In tables that consist of thousands of files this does not work as one would expect, because the files of one table are read very differently. [[I|moving data on a granular object level between access tiers]] [[H|many existing S3 features, like Intelligent-Tiering and cross-region replication, don’t work exactly as expected on them]]
+# scene
+rows: ["r", "f", "i", "a", "d"]
+nodes:
+  r: {t: "Days without a read", k: gauge, v: 0, max: 120, m: [[30, "30"], [90, "90"]], tone: idle}
+  f: {t: "Frequent access", c: mem, k: strip, cells: "x|y|z"}
+  i: {t: "Infrequent access", s: "cheaper, just as quick", c: disk, k: strip, cells: ".|.|."}
+  a: {t: "Archive instant access", s: "cheaper still, just as quick", c: disk, k: strip, cells: ".|.|."}
+  d: {t: "Archive tiers", s: "off, until you turn them on", c: ghost}
+steps:
+- {t: "All new objects begin in front. [[O|This is the default access tier that any object created or transitioned to S3 Intelligent-Tiering begins its lifecycle in.]]", on: "f"}
+- {t: "30 days: nobody has read y and z. They move on. x is read every day. [[O|If an object is not accessed for 30 consecutive days, the object moves to the Infrequent Access tier.]]", on: "r f i", fl: "f>i", set: {r: {v: 30}, f: {cells: "x^|.|."}, i: {cells: ".|y|z"}}}
+- {t: "90 days: still nobody. They move once more. [[O|If an object is not accessed for 90 consecutive days, the object moves to the Archive Instant Access tier.]]", on: "r i a", fl: "i>a", set: {r: {v: 90}, f: {cells: "x|.|."}, i: {cells: ".|.|."}, a: {cells: ".|y|z"}}}
+- {t: "Somebody reads z. It comes at once, without a fee, and stands in front again. [[O|it is automatically moved back to the Frequent Access tier]]", on: "a f", fl: "a>f", set: {a: {cells: ".|y|."}, f: {cells: "x|.|z^"}}}
+- {t: "Only if you turn on the archive tiers does y move on. Then you must wait for it. [[O|For both tiers, you can configure the number of days of no access based on your needs.]]", on: "r a d", fl: "a>d", set: {r: {v: 118}, a: {cells: ".|.|."}, d: {s: "y, comes back after hours", c: idle}, f: {cells: "x|.|z"}}}
+
+@ glacier | Archive: order it, wait, then read | Storage classes
+sum: **In two of the archive classes you cannot read an object directly. You ask for a copy, wait for minutes to hours, and can then read the copy for some days.** These classes are made to keep data for a long time at low cost. [[I|storage classes are designed for low-cost, long-term data storage and data archiving]] [[R|you must restore a temporary copy of the object to its S3 bucket for a specified duration (number of days)]] [[R|are archived and are not accessible in real time]]
+src: R=u:restoring-objects O=u:restoring-objects-retrieval-options T=u:lifecycle-transition-general-considerations G=a:GetObject I=u:storage-class-intro E=u:EventNotifications
+rel: storage-classes, intelligent-tiering, lifecycle, replication, events
+par: x-amz-storage-class, RestoreRequest.Days, RestoreRequest.GlacierJobParameters.Tier
+# plain
+An archive outside the town. You fill in a form, and tomorrow there is a photocopy for you at the counter. It is kept there for a week. The original never leaves the archive. [[T|The restored object copy is available only for the duration that you specify in the restore request.]] [[T|After that, Amazon S3 deletes the temporary copy, and the object remains archived]]
+# ops
+- **How long do you wait?** [[O|You can choose from three retrieval access options to restore your archived objects based on your desired retrieval speed – Expedited, Standard and Bulk.]]
+  - Flexible Retrieval: 1 to 5 minutes, 3 to 5 hours, or 5 to 12 hours. The quicker, the dearer. [[O|1–5 minutes / Minutes–5 hours / 3–5 hours / 5–12 hours]]
+  - Deep Archive: within 12 hours, or within 48. There is no fast way. [[O|Not available / 9-12 hours / Within 12 hours / Within 48 hours]]
+- **Plan for the day when you need everything.** All accounts have a limit: 1,000 requests a second, and 1 to 2 petabytes a day. So a very large restore takes days. Try it once before the emergency. [[O|S3 Glacier supports restore requests at a rate of 1,000 transactions per second.]] [[O|S3 Glacier supports restoring large datasets at a throughput of up to 1–2 petabytes per day per customer account]]
+- **Pack small files together.** For each archived object you also pay for 40 KB of administration: 8 KB at the price of Standard, and 32 KB at the price of the archive. [[T|Amazon S3 uses 8 KB of storage for the name of the object and other metadata]] [[T|Amazon S3 adds 32 KB of storage for index and related metadata]]
+- **Deleting early costs.** You pay for at least 90 or 180 days. [[T|The minimal storage duration period is 90 days for the S3 Glacier Flexible Retrieval storage class and 180 days for S3 Glacier Deep Archive.]]
+- **While a copy exists, you pay for both.** [[R|you pay for both the archived object and the copy that you restored temporarily]]
+# dev
+- **A GET on an archived object fails** with `InvalidObjectState`. The name still appears in listings, because S3 keeps it outside the archive. That is what the 8 KB are for. [[G|Otherwise, this operation returns an InvalidObjectState error.]] [[T|Amazon S3 stores this metadata so that you can get a real-time list of your archived objects by using the Amazon S3 API.]]
+- **How do you learn that it is ready?** You can have an event sent instead of asking again and again: {events}. [[E|Restore object events]]
+- **To take it out for good,** restore it and then copy it over itself with another class. A {lifecycle} rule cannot do that. It only leads down. [[T|You cannot use an S3 Lifecycle configuration rule to convert the storage class of an object from S3 Glacier Deep Archive to any other storage class.]] [[R|If you want a permanent copy of the object, restore the object, and then create a copy of it in your Amazon S3 bucket.]]
+- **Not everything called Glacier makes you wait.** Glacier Instant Retrieval can be read at once, like Standard. And the older service Amazon Glacier is another product. [[O|objects stored in the S3 Glacier Instant Retrieval storage class are immediately available using GET]] [[I|You can't access them directly through the separate Amazon Glacier service.]]
+- **On what is it stored?** We have found no source from AWS that says it. [[I|Data in this storage class is archived, and not available for real-time access.]]
+# scene
+rows: ["c", "l", "a", "t", "k"]
+nodes:
+  c: {t: "Your program", s: "", k: actor}
+  l: {t: "Name and metadata", s: "8 KB, always there", c: mem, k: strip, cells: "logs-2019"}
+  a: {t: "Archive", c: disk, k: strip, cells: "data+"}
+  t: {t: "Waiting time", k: gauge, v: 0, max: 12, m: [[12, "12 hours"]], tone: idle}
+  k: {t: "Temporary copy", s: "", c: ghost, k: strip, cells: "."}
+steps:
+- {t: "The name appears in the listing. But a GET fails. [[G|this operation returns an InvalidObjectState error]]", on: "c l", fl: "c>l", set: {c: {s: "GET: InvalidObjectState"}}}
+- {t: "The program orders a copy for 7 days. [[R|restore a temporary copy of the object to its S3 bucket for a specified duration (number of days)]]", on: "c a", fl: "c>a", set: {c: {s: "RestoreObject, 7 days"}}}
+- {t: "In Deep Archive this usually takes up to 12 hours. [[O|Standard retrievals typically finish within 12 hours for the S3 Glacier Deep Archive storage class]]", on: "t a", set: {t: {v: 11, tone: dirty}, a: {cells: "data^"}, c: {s: "waits"}}}
+- {t: "The copy is there. Now GET works. [[T|The restored object copy is available only for the duration that you specify in the restore request.]]", on: "c k", fl: "k>c", set: {t: {v: 0, tone: idle}, k: {cells: "data+", s: "for 7 days", c: mem}, a: {cells: "data+"}, c: {s: "GET: 200"}}}
+- {t: "After 7 days the copy is gone. The original was in the archive all the time. [[T|After that, Amazon S3 deletes the temporary copy, and the object remains archived]]", on: "k a", set: {k: {cells: ".", s: "deleted", c: ghost}, c: {s: ""}}}
+
+@ lifecycle | Lifecycle rules: moving and deleting by date | Storage classes
+sum: **A rule on the bucket says what happens to objects when they reach an age: move them to a cheaper class, or delete them. S3 does this in the background, once a day, with a delay. But the bill changes on the right day.** [[L|An S3 Lifecycle configuration is a set of rules that define actions that Amazon S3 applies to a group of objects.]] [[H|rounding up the resulting time to the next day at midnight UTC]] [[L|billing changes are applied as soon as the object becomes eligible for the lifecycle action]]
+src: L=u:object-lifecycle-mgmt E=u:lifecycle-expire-general-considerations T=u:lifecycle-transition-general-considerations C=u:lifecycle-conflicts H=u:intro-lifecycle-rules M=u:mpu-abort-incomplete-mpu-lifecycle-config
+rel: storage-classes, glacier, versioning, multipart, object-lock, reclamation, replication, metadata-tables
+par: LifecycleConfiguration.Rules, LifecycleConfiguration.Rules.Expiration.Days, LifecycleConfiguration.Rules.Transitions.Days, LifecycleConfiguration.Rules.Transitions.StorageClass, LifecycleConfiguration.Rules.NoncurrentVersionExpiration.NoncurrentDays, LifecycleConfiguration.Rules.AbortIncompleteMultipartUpload.DaysAfterInitiation, x-amz-transition-default-minimum-object-size
+# plain
+A house rule for the fridge: after three days to the freezer, after three months into the bin. Nobody stands there with a stopwatch. Somebody goes through it once a day. [[L|Transition actions – These actions define when objects transition to another storage class.]] [[L|Expiration actions – These actions define when objects expire.]]
+# ops
+- **Three rules that are worth a look for every bucket.** All of them remove what is easily overlooked but still costs money. [[L|deleting expired objects on your behalf]]
+  - Remove unfinished uploads after 7 days, for example. They are invisible and cost money. [[M|we recommend that you configure a lifecycle rule by using the AbortIncompleteMultipartUpload action to minimize your storage costs]]
+  - With versioning, delete old versions after some time. Otherwise every overwritten object stays forever. [[E|You can use the NoncurrentVersionExpiration action element to direct Amazon S3 to permanently delete noncurrent versions of objects.]]
+  - Remove delete markers that have nothing under them any more. [[E|You can also use the Expiration action to direct Amazon S3 to remove any expired object delete markers.]]
+- **A new rule also applies to old objects.** Whoever sets "delete after 30 days" on a bucket that is five years old loses nearly everything. Try it with a prefix first. [[L|the configuration rules apply to both existing objects and objects that you add later]]
+- **No policy can stop a rule.** Not even one that forbids everything to everybody. So guard the right to change the rules. [[L|even if your bucket policy denies all actions for all principals, your S3 Lifecycle configuration still functions as normal]]
+- **Count before you move.** Each object that moves costs one request. With many small ones this is more than you save. So S3 does not move objects under 128 KB, unless you ask for it. [[T|This means, for smaller objects, the transition costs can outweigh the storage savings.]] [[T|the default behavior prevents objects smaller than 128 KB from being transitioned to any storage class]]
+# dev
+- **How is the day calculated?** Time of creation plus the days, rounded up to the next midnight UTC. An object from 15 January, 10:30, with 3 days is due on 19 January, 0:00. [[H|Amazon S3 calculates the time by adding the number of days specified in the rule to the object creation time and rounding up the resulting time to the next day at midnight UTC.]] [[H|the transition date of the object would be calculated as 1/19/2014 00:00 UTC]]
+- **With versioning an expiry does not delete.** It puts a delete marker on top. Only the rule for older versions deletes for good. [[E|If the current object version is not a delete marker, Amazon S3 adds a delete marker with a unique version ID.]]
+- **If several rules fit,** deleting comes before moving, and moving comes before a delete marker. Otherwise S3 takes what is cheapest for you. [[C|Permanent deletion takes precedence over transition.]] [[C|Transition takes precedence over creation of delete markers.]] [[C|Generally, Amazon S3 Lifecycle optimizes for cost.]]
+- **It only goes downhill.** From Standard to the archive, never back. [[T|Amazon S3 supports a waterfall model for transitioning between storage classes]]
+- **Objects that wait for replication are left alone** until they are copied. [[E|For objects with a Pending or Failed replication status, Amazon S3 doesn't take any action on current or non-current versions of objects.]]
+- **This is not like the expiry of keys in Redis,** which the Redis guide on this site describes. There a key can no longer be read once its time is over. Here an object can still be read after its day, until the work is done. [[E|There may be a delay between the expiration date and the date at which Amazon S3 removes an object.]]
+# scene
+rows: ["t", "s", "i", "g", "x"]
+nodes:
+  t: {t: "Age of the object", s: "", k: gauge, v: 0, max: 400, m: [[30, "30 days"], [365, "365 days"]], tone: idle}
+  s: {t: "Standard", c: mem, k: strip, cells: "log.gz"}
+  i: {t: "Standard-IA", c: disk, k: strip, cells: "."}
+  g: {t: "Deep Archive", c: disk, k: strip, cells: "."}
+  x: {t: "Rules", s: "after 30 days to Standard-IA, after 90 to Deep Archive, after 365 delete"}
+steps:
+- {t: "An object is uploaded. The rules count from now. [[H|adding the number of days specified in the rule to the object creation time]]", on: "t s x"}
+- {t: "After 30 days it is due at midnight. S3 queues it and moves it. [[L|tell Amazon S3 to transition objects to less-expensive storage classes, archive or delete them]]", on: "t s i", fl: "s>i", set: {t: {v: 31}, s: {cells: "."}, i: {cells: "log.gz"}}}
+- {t: "After 90 days to the archive. [[T|Amazon S3 supports a waterfall model for transitioning between storage classes]]", on: "t i g", fl: "i>g", set: {t: {v: 91}, i: {cells: "."}, g: {cells: "log.gz"}}}
+- {t: "After 365 days it expires. Maybe it is still there for a while, but you no longer pay. [[E|You are not charged for expiration or the storage time associated with an object that has expired.]]", on: "t g", set: {t: {v: 366}, g: {cells: "log.gz*"}}}
+- {t: "Then it is removed. [[E|Amazon S3 queues the object for removal and removes it asynchronously, permanently removing the object.]]", on: "g", set: {g: {cells: "."}}}

@@ -1,0 +1,165 @@
+@ put-safe | What a 200 to a PUT promises | Durability and integrity
+sum: **If S3 answers a PUT with success, the data is safely stored, and every read that starts after that finds it.** The documentation describes no weaker kind of PUT that would answer earlier. [[W|If a PUT request is successful, your data is safely stored.]] [[W|Any read (GET or LIST request) that is initiated following the receipt of a successful PUT response will return the data written by the PUT request.]]
+src: W=u:Welcome D=u:DataDurability P=p:shardstore A=a:PutObject M=a:CompleteMultipartUpload C=u:checking-object-integrity-upload I=u:storage-class-intro V=u:Versioning
+rel: life-of-a-put, strong-consistency, soft-updates, eleven-nines, checksums, erasure-coding, versioning
+par: If-None-Match, x-amz-storage-class
+# plain
+You hand in a letter and get a receipt. Without the receipt you do not know anything: perhaps the letter was lost on the way, perhaps only the receipt. So you hand it in again. With the receipt the matter is closed. [[W|If a PUT request is successful, your data is safely stored.]]
+Half of a letter is never accepted. Either the whole object is there, or nothing is. [[A|Amazon S3 never adds partial objects; if you receive a success response, Amazon S3 added the entire object to the bucket.]]
+# ops
+- **No answer does not mean "not stored".** If the connection breaks, the object may be there or not. Send the PUT again: the same key with the same content gives the same result. With versioning there may then be two versions. [[V|if Amazon S3 receives multiple write requests for the same object simultaneously, it stores all of those objects]]
+- **Read the answer to CompleteMultipartUpload to the end.** It can begin with 200 and still contain an error. The SDKs look at this for you. [[M|a 200 OK response can contain either a success or an error]]
+- **Choosing a class is choosing a number of zones.** In the One Zone classes the data lies in a single zone, and a confirmed object can be lost with that zone. [[D|The S3 One Zone-IA storage class stores data redundantly across multiple devices within a single Availability Zone.]] [[I|However, the data is not resilient to the physical loss of the Availability Zone resulting from disasters, such as earthquakes and floods.]]
+# dev
+- **How many zones have the data when the answer comes?** No source that we found says this today. The documentation speaks of at least three zones and of a design that survives the loss of one. It does not say in which order this happens. [[D|redundantly store objects on multiple devices across a minimum of three Availability Zones]] [[D|are all designed to sustain data in the event of the loss of an entire Amazon S3 Availability Zone]]
+- **On a single storage server it is known.** A shard is durable when the data, the entry in the tree and the metadata of the tree are on the disk. The program can ask for this state. How the servers in front use it is not in the paper. [[P|Each put is only durable once both the shard data and the index entry that points to it are durable.]] [[P|Dependencies also have an is_persistent operation that clients can use to poll the persistence of an operation.]]
+- **Before anything is stored, the checksum is compared.** See {checksums}. [[C|Objects are accepted only after confirming data integrity was maintained during transit.]]
+- **The other guides on this site describe a choice here:** the write concern in MongoDB, `synchronous_commit` in PostgreSQL, `appendfsync` in Redis. There you decide how safe a write must be before the answer comes. For S3 the documentation gives one promise for every PUT. [[W|If a PUT request is successful, your data is safely stored.]]
+# scene
+rows: ["c", "s", "i", "a b z"]
+nodes:
+  c: {t: "Your program", s: "", k: actor}
+  s: {t: "S3", s: ""}
+  i: {t: "Index", k: strip, c: mem, cells: "."}
+  a: {t: "Zone 1", c: disk, k: strip, cells: "."}
+  b: {t: "Zone 2", c: disk, k: strip, cells: "."}
+  z: {t: "Zone 3", c: disk, k: strip, cells: "."}
+steps:
+- {t: "The program sends an object with its checksum. [[C|compute a checksum value before data transmission]]", on: "c s", fl: "c>s", set: {c: {s: "PUT, waits"}, s: {s: "calculates the checksum again"}}}
+- {t: "The checksums agree, so the object is accepted. [[C|S3 then independently calculates a checksum of your data and validates it against the provided checksum value.]]", on: "s"}
+- {t: "The pieces go to several devices in several zones. [[D|redundantly store objects on multiple devices across a minimum of three Availability Zones]]", on: "s a b z", fl: "s>a s>b s>z", set: {s: {s: "stores"}, a: {cells: "pieces+"}, b: {cells: "pieces+"}, z: {cells: "pieces+"}}}
+- {t: "The key now leads to the new object, and every read that begins after the answer sees it. [[W|Any read (GET or LIST request) that is initiated following the receipt of a successful PUT response will return the data written by the PUT request.]]", on: "s i", fl: "s>i", set: {i: {cells: "key to new object+"}}}
+- {t: "200. From now on the data is safe. [[W|If a PUT request is successful, your data is safely stored.]]", on: "c s", fl: "s>c", set: {c: {s: "200 OK"}, s: {s: ""}}}
+
+@ eleven-nines | Eleven nines | Durability and integrity
+sum: **S3 is designed so that 99.999999999% of the objects survive a year. Eleven nines are a goal of the design, not a guarantee, and they do not protect you from your own mistakes.** [[D|Designed to provide 99.999999999% durability and 99.99% availability of objects over a given year.]] [[D|With versioning, you can easily recover from both unintended user actions and application failures.]]
+src: D=u:DataDurability B=h:bigsystem I=u:storage-class-intro R=u:disaster-recovery-resiliency
+rel: erasure-coding, node-failure, regions-zones, versioning, replication, object-lock, correctness, storage-classes
+par: VersioningConfiguration.Status
+# plain
+With ten million objects, one would be lost about every ten thousand years. That is what the number means if you calculate with it. But a wrong `delete` takes a second and removes them all, and S3 will do that just as reliably. [[D|Designed to provide 99.999999999% durability]] [[D|unintended user actions]]
+**Durable and available are two things.** Durable means: the data still exists. Available means: you can reach it now. An object can be safe and out of reach for an hour. That is why there are two numbers, and the second has far fewer nines. [[D|99.999999999% durability and 99.99% availability of objects over a given year]]
+# ops
+- **Backups are still your business.** Turn on versioning against mistakes, {object-lock} against attackers, and {replication} against the loss of a whole Region. [[D|Apart from S3 Versioning, you can also use Amazon S3 Object Lock and S3 Replication to protect your data.]] [[R|If you specifically need to replicate your data over greater geographic distances, you can use Replicating objects within and across Regions]]
+- **One zone or three?** The number of nines is the same for One Zone-IA, but only as long as the zone exists. [[I|The S3 One Zone-IA storage class is as durable as S3 Standard-IA, but it is less available and less resilient.]] [[I|However, the data is not resilient to the physical loss of the Availability Zone]]
+- **Availability differs between the classes.** The cheaper ones for rare access promise less. The table is in {storage-classes}. [[I|S3 One Zone-IA (ONEZONE_IA) / Recreatable, infrequently accessed data (once a month) with millisecond access / 99.999999999% / 99.5%]]
+# dev
+- **Where does such a number come from?** The engineers speak of a statistical model. How it calculates, the sources do not say. The engineers add that one thing is not in it but counts just as much: the reviews in which people look for dangers. [[B|It’s a human mechanism that’s not in the statistical 11 9s model, but it’s every bit as important.]]
+- **So changes are reviewed for durability.** Whoever changes something that could endanger the data writes down what could go wrong, and why it does not. [[B|The goal is to provide a summary of the change, a comprehensive list of threats, then describe how the change is resilient to those threats.]]
+- **They look for simple protections against many dangers at once,** not for one remedy for each. The checked model of ShardStore is such a protection: {correctness}. [[B|These are simple mechanisms that protect you from a large class of risks.]] [[B|one guardrail we put in place was to adopt a really exciting set of techniques called “lightweight formal verification”]]
+- **Repair is half of it.** Spare pieces alone are used up at some time. What counts is that lost ones are replaced before the next ones fail. See {node-failure}. [[D|quickly detecting and repairing any lost redundancy]]
+# scene
+rows: ["x", "d", "v", "l r"]
+nodes:
+  x: {t: "What happens?", s: "", k: actor}
+  d: {t: "Your objects", c: disk, k: strip, cells: "a+|b+|c+"}
+  v: {t: "Does the number of nines help?", s: ""}
+  l: {t: "Older versions", s: "off", c: ghost, k: strip, cells: ".|.|."}
+  r: {t: "Copy in another Region", s: "off", c: ghost, k: strip, cells: ".|.|."}
+steps:
+- {t: "Some disks fail. Pieces are missing, others replace them. This is the case that the number is about. [[D|These services are designed to handle concurrent device failures by quickly detecting and repairing any lost redundancy]]", on: "x d v", set: {x: {s: "disks fail"}, v: {s: "yes", c: disk}}}
+- {t: "A whole zone is lost. The classes with three zones are built for this too. [[D|are all designed to sustain data in the event of the loss of an entire Amazon S3 Availability Zone]]", on: "x d v", set: {x: {s: "a zone is lost"}}}
+- {t: "A program deletes the wrong key. S3 does what it is told. [[D|unintended user actions]]", on: "x d v", set: {x: {s: "a wrong DELETE"}, d: {cells: "a+|b~|c+"}, v: {s: "no", c: dirty}}}
+- {t: "With versioning, the older version is still there. [[D|With versioning, you can easily recover from both unintended user actions and application failures.]]", on: "l d", fl: "l>d", set: {l: {s: "on", c: disk, cells: "a+|b+|c+"}, d: {cells: "a+|b+|c+"}, v: {s: "versioning helps", c: mem}}}
+- {t: "And against the loss of a Region, only a copy in another one helps. You have to set that up. [[R|enables automatic, asynchronous copying of objects across buckets in different AWS Regions]]", on: "r d", fl: "d>r", set: {x: {s: "a Region is lost"}, r: {s: "on", c: disk, cells: "a+|b+|c+"}, v: {s: "replication helps", c: mem}}}
+
+@ checksums | Checksums from end to end | Durability and integrity
+sum: **A checksum is a short number that is calculated from the data. Your client sends one along, S3 calculates it again and only takes the object if both agree.** Afterwards the number is kept with the object, so that you can check it when you read. [[U|S3 then independently calculates a checksum of your data and validates it against the provided checksum value.]] [[U|Objects are accepted only after confirming data integrity was maintained during transit.]] [[U|S3 stores both the checksum value as object metadata and the object itself.]]
+src: U=u:checking-object-integrity-upload C=u:checking-object-integrity R=u:checking-object-integrity-at-rest D=u:DataDurability G=a:GetObject P=p:shardstore B=b:ch-checksumming J=k:filesystems/ext4/checksums
+rel: put-safe, etag, multipart, node-failure, shardstore, life-of-a-put, no-file-system
+par: x-amz-checksum-crc64nvme, x-amz-checksum-mode, x-amz-sdk-checksum-algorithm
+# plain
+At the cash desk you count the coins, and the cashier counts them too. If both come to the same sum, nothing was lost on the way. If not, you do not argue about which coin it was, you start again. [[U|If the checksum value calculated by S3 matches your provided value, the request is accepted.]] [[U|If the values don't match, the request is rejected.]]
+# ops
+- **Current SDKs do this by themselves.** If a client sends no checksum, S3 calculates one and keeps it. Then the way to S3 was not checked, but later reads can be. [[C|For uploads, all AWS-owned clients calculate a checksum of the object and send it with the upload request.]] [[U|If you don’t specify a checksum algorithm and the SDK also doesn’t calculate a checksum for you, then S3 automatically chooses the CRC-64/NVME (CRC64NVME) checksum algorithm.]]
+- **The error is called `BadDigest`.** The object was not stored. Send it again. [[U|If the individual checksum value doesn't match the set value of the checksum algorithm, Amazon S3 fails the request with a BadDigest error.]]
+- **Check what is already there without downloading it.** A batch job calculates the checksums of billions of objects in place and writes a report. Compare it with your own list. [[R|without creating new copies of your data, or restoring or downloading any data]] [[R|With the Compute checksum operation, you can efficiently verify billions of objects with a single job request.]]
+- **S3 also checks by itself,** again and again, whether the stored pieces are still intact. [[D|they also regularly verify the integrity of your data using checksums]]
+- **Do not use the ETag for this.** It is the MD5 of the content only in some cases: {etag}. [[U|When an object is uploaded as a multipart upload, the entity tag (ETag) for the object is not an MD5 digest of the entire object.]]
+# dev
+- **Why a CRC and not SHA-256?** Checksums of the CRC family can be put together: from those of the parts S3 can work out the one of the whole object, without reading it again. With SHA or MD5 this is impossible. [[U|Full object checksums in multipart uploads are only available for CRC-based checksums because they can linearize into a full object checksum.]] [[U|In particular, S3 can compute the checksum of the whole object from the part-level checksums.]]
+- **Two kinds for uploads in parts.** "Full object" covers all bytes from the first to the last. "Composite" is a checksum of the checksums of the parts, so it depends on where you cut. SHA-256 exists only as composite. [[U|A full object checksum is calculated based on all of the content of a multipart upload, covering all data from the first byte of the first part to the last byte of the last part.]] [[U|this approach aggregates the part-level checksums (from the first part to the last) to produce a single, combined checksum for the complete object]] [[U|SHA-256 (SHA256) / No / Yes]]
+- **The checksum can come last.** A client that reads from a pipe does not know it at the beginning. It sends it behind the data as a trailer. So nobody has to read the data twice. [[U|When you use a trailing checksum, Amazon S3 generates checksum values for every part using your specified algorithm and appends the checksum value to the end of the chunked upload request.]] [[U|S3 performs the verification and upload in a single pass, improving efficiency.]]
+- **When reading, you must ask for it.** With `x-amz-checksum-mode: ENABLED` the answer contains the stored number. [[G|To retrieve the checksum, this mode must be enabled.]]
+- **Why all this, if disks have checksums too?** Because each layer can only protect what it was given. Btrfs has checksums for data and metadata, ext4 for its own structures. But they are calculated just before the write. What was damaged on the way there gets a correct checksum too. Only one that your client calculates covers the whole way. [[B|Data and metadata are checksummed by default.]] [[B|The checksum is calculated before writing and verified after reading the blocks from devices.]] [[J|metadata checksums were added to all major ext4 and jbd2 data structures]] [[U|compute a checksum value before data transmission]]
+- **On the storage server** ShardStore also works with checksums, and does not trust what it reads from the disk. [[P|we expect ShardStore components to detect and fail operations that involve corruption even in the presence of IO errors (e.g., by validating checksums)]] [[P|we treat data read from disk as untrusted]]
+# scene
+rows: ["c", "n", "s", "o"]
+nodes:
+  c: {t: "Client", s: "", k: actor}
+  n: {t: "On the way", k: strip, cells: "."}
+  s: {t: "S3", s: ""}
+  o: {t: "Stored", s: "object and checksum", c: disk, k: strip, cells: ".|."}
+steps:
+- {t: "The client calculates a checksum before it sends the data. [[U|compute a checksum value before data transmission]]", on: "c", set: {c: {s: "checksum 7A"}}}
+- {t: "On the way, one bit flips. [[C|verify the integrity of the data that you upload or download]]", on: "c n", fl: "c>n", set: {n: {cells: "damaged data*|7A"}}}
+- {t: "S3 calculates for itself and gets another number. It refuses the object. [[U|If the values don't match, the request is rejected.]]", on: "n s", fl: "n>s", set: {s: {s: "I get 31, not 7A: BadDigest"}}}
+- {t: "The client sends the object again. Now the numbers agree. [[U|If the checksum value calculated by S3 matches your provided value, the request is accepted.]]", on: "c n s", fl: "c>n n>s", set: {n: {cells: "data|7A"}, s: {s: "7A, correct"}}}
+- {t: "Both are stored. Whoever reads later can check again. [[U|S3 stores both the checksum value as object metadata and the object itself.]]", on: "s o", fl: "s>o", set: {n: {cells: "."}, o: {cells: "data+|7A+"}}}
+
+@ replication | Copies in another bucket or Region | Durability and integrity
+sum: **S3 never copies an object to another Region by itself. If you want that, you set up replication: S3 then copies every new object in the background.** The PUT does not wait for it. So the copy is always a little behind. [[R|You can use replication to enable automatic, asynchronous copying of objects across Amazon S3 buckets.]] [[G|Objects stored in an AWS Region never leave the Region unless you explicitly transfer or replicate them to another Region.]]
+src: R=u:replication W=u:replication-what-is-isnot-replicated T=u:replication-time-control G=u:Welcome Q=u:replication-requirements
+rel: regions-zones, eleven-nines, versioning, object-lock, events, conditional-requests, lifecycle
+par: VersioningConfiguration.Status, ReplicationConfiguration.Rules, ReplicationConfiguration.Rules.DeleteMarkerReplication.Status, ReplicationConfiguration.Rules.Destination.ReplicationTime.Time.Minutes
+# plain
+A secretary makes a copy of every letter that arrives and sends it to the second office. The letter itself is accepted at once. If the first office burns down, the second one has everything, except perhaps the letters of the last minutes. [[R|automatic, asynchronous copying of objects]]
+# ops
+- **Only what comes later is copied.** What was in the bucket before stays alone until you start a batch job. [[R|Live replication doesn't replicate any objects that existed in the bucket before you set up replication.]] [[R|To replicate existing objects from the source bucket to one or more destination buckets on demand, use S3 Batch Replication.]]
+- **How far behind is the copy?** For normal replication the documentation speaks of 24 to 48 hours and gives no guarantee. With Replication Time Control most objects arrive in seconds, and within 15 minutes nearly all. The documentation names 99.9 percent in some places and 99.99 percent in another. If the number matters to you, look into the contract itself. [[T|S3 RTC replicates most objects that you upload to Amazon S3 in seconds, and 99.9 percent of those objects within 15 minutes.]] [[R|S3 RTC replicates 99.99 percent of new objects stored in Amazon S3 within 15 minutes (backed by a service-level agreement).]] [[R|Replicate objects between different AWS Regions within 24-48 hours (not SLA backed)]]
+- **Deletes are copied only halfway, on purpose.** A plain delete leaves a delete marker, and you can choose whether the marker is copied. If somebody deletes a certain version, this is never copied. So an attacker who deletes here does not delete there. [[W|Amazon S3 does not replicate the delete marker by default]] [[W|In other words, it doesn't delete the same object version from the destination buckets.]] [[W|This protects data from malicious deletions.]]
+- **Both buckets need versioning.** [[Q|Both source and destination buckets must have versioning enabled.]]
+- **It costs requests too.** Each object means up to five reads and one write at the source and one write at each destination. They count towards the limits of {partitions}. [[T|For each object replicated, Amazon S3 replication makes up to five GET/HEAD requests and one PUT request to the source bucket, and one PUT request to each destination bucket.]] [[T|The requests that S3 Replication makes on your behalf count toward this request rate]]
+# dev
+- **A copy keeps its history.** The time of creation and the version ID are those of the original. [[R|make copies of your objects that retain all metadata, such as the original object creation times and version IDs]]
+- **Copies are not copied on.** From A to B and from B to C does not bring A to C. This also prevents circles if two buckets copy to each other. [[W|In this case, objects in bucket B that are replicas of objects in bucket A are not replicated to bucket C.]]
+- **Two buckets are not one cluster.** The copy arrives later, so for a while the two buckets answer differently. A program that reads in Region 2 right after a write in Region 1 may still see the old state. [[R|asynchronous copying of objects across Amazon S3 buckets]]
+- **Archived objects must be fetched back first.** S3 cannot copy what lies in the slow archive classes. [[W|You cannot replicate these objects until you restore them and copy them to a different storage class.]]
+- **Locks go along.** If an object is locked, its copy is locked until the same date. [[W|When Amazon S3 replicates objects that have retention information applied, it applies those same retention controls to your replicas]]
+# scene
+rows: ["c", "a", "q", "b"]
+nodes:
+  c: {t: "Your program", s: "", k: actor}
+  a: {t: "Bucket in Region 1", c: disk, k: strip, cells: "old"}
+  q: {t: "To be copied", k: strip, cells: "."}
+  b: {t: "Bucket in Region 2", c: disk, k: strip, cells: "."}
+steps:
+- {t: "Replication is turned on. The object that was there before is not copied. [[R|Live replication doesn't replicate any objects that existed in the bucket before you set up replication.]]", on: "a b"}
+- {t: "A new object comes. The program gets its answer without waiting for Region 2. [[R|automatic, asynchronous copying of objects]]", on: "c a q", fl: "c>a a>q", set: {c: {s: "200 OK"}, a: {cells: "old|new+"}, q: {cells: "new*"}}}
+- {t: "In the background S3 copies it. [[R|automatically replicate new and updated objects as they are written to the source bucket]]", on: "q b", fl: "q>b", set: {q: {cells: "."}, b: {cells: "new+"}}}
+- {t: "Somebody deletes this version in Region 1. [[W|Amazon S3 deletes that object version in the source bucket]]", on: "c a", fl: "c>a", set: {c: {s: "DELETE with a version ID"}, a: {cells: "old|new~"}}}
+- {t: "Region 2 keeps its copy. [[W|But it doesn't replicate the deletion in the destination buckets.]]", on: "b", set: {a: {cells: "old"}}}
+
+@ object-lock | Locks that even the owner cannot open | Durability and integrity
+sum: **With Object Lock, a version of an object cannot be deleted or overwritten until a date. In the strict mode nobody can shorten this, not even the root user of the account.** It helps with rules that demand unchangeable records, and against deletion by mistake or on purpose. [[O|S3 Object Lock can help prevent Amazon S3 objects from being deleted or overwritten for a fixed or variable amount of time, or indefinitely.]] [[O|In compliance mode, a protected object version can't be overwritten or deleted by any user, including the root user in your AWS account.]] [[O|You can use Object Lock to help meet regulatory requirements that require WORM storage, or to add another layer of protection against object changes or deletion.]]
+src: O=u:object-lock L=u:lifecycle-expire-general-considerations M=u:object-lock-managing
+rel: versioning, replication, lifecycle, eleven-nines, access-decision
+par: ObjectLockConfiguration.ObjectLockEnabled, ObjectLockConfiguration.Rule.DefaultRetention.Mode, ObjectLockConfiguration.Rule.DefaultRetention.Days, x-amz-object-lock-mode, x-amz-object-lock-retain-until-date, x-amz-object-lock-legal-hold, x-amz-bypass-governance-retention
+# plain
+A safe with a clock. You can put things in at any time. But the door opens only on the day that was set, and neither the owner nor a burglar who forces the owner can change that. [[O|When an object is locked in compliance mode, its retention mode can't be changed, and its retention period can't be shortened.]]
+# ops
+- **Two modes.** In "governance" some users with a special permission may still delete. In "compliance" nobody may. Try it in the first mode, because in the second a mistake stays until the date. [[O|users can't overwrite or delete an object version or alter its lock settings unless they have special permissions]] [[O|You can also use governance mode to test retention-period settings before creating a compliance-mode retention period.]]
+- **The only way out of the strict mode** is to delete the whole AWS account. [[O|The only way to delete an object under the compliance mode before its retention date expires is to delete the associated AWS account.]]
+- **A legal hold has no date.** It stays until somebody with the right permission removes it. It is independent of the period. [[O|Instead, a legal hold remains in place until you explicitly remove it.]] [[O|Legal holds are independent from retention periods and are placed on individual object versions.]]
+- **If you do not know the date yet,** let the clock start later: the object is locked while an event hold is on, and the period begins when you release it. [[O|When you release the hold, Amazon S3 sets the retain-until-date to the release time plus the duration.]]
+- **Lifecycle rules stop at the lock.** Older versions that are locked stay, and so does the bill for them. See {lifecycle}. [[L|Amazon S3 doesn't take any action on noncurrent versions of objects that have the S3 Object Lock configuration applied.]]
+- **Once turned on for a bucket, it stays on.** Versioning can then not be paused either. [[M|After you enable Object Lock on a bucket, you can't disable Object Lock or suspend versioning for that bucket.]]
+- **Guard the key too.** If the encryption key is deleted, the locked object still exists, but nobody can read it. [[M|it does not protect against losing access to the encryption keys or encryption keys being deleted]]
+# dev
+- **The version is locked, not the key.** You may write a new version over it, and even put a delete marker on top. Then the object seems to be gone, but the locked version is still there. [[O|Retention periods and legal holds don't prevent new versions of the object from being created, or delete markers to be added on top of the object.]]
+- **That is why it needs versioning.** The lock is a part of the metadata of the version. [[O|Object Lock works only in buckets that have S3 Versioning enabled.]] [[O|When you lock an object version, Amazon S3 stores the lock information in the metadata for that object version.]]
+- **What a delete answers:** with a version ID you get 403. Without one you get 200, and a marker is added. [[O|Amazon S3 returns an Access Denied (403 Forbidden) error when you try to delete the object]] [[O|Amazon S3 returns a 200 OK response and inserts a delete marker in the bucket]]
+- **A default for the bucket** gives every new object a period. S3 adds it to the time of creation. [[O|Amazon S3 calculates a Retain Until Date for the object version by adding the specified duration to the object version's creation timestamp]]
+# scene
+rows: ["u", "v", "l", "t"]
+nodes:
+  u: {t: "Somebody with all rights", s: "", k: actor}
+  v: {t: "Versions of report.pdf", s: "the newest is on the right", c: disk, k: strip, cells: "v1"}
+  l: {t: "Lock on v1", s: "compliance", c: disk}
+  t: {t: "Time until the date", s: "30 days", k: gauge, v: 30, max: 30, m: [[0, "open"]], tone: disk}
+steps:
+- {t: "v1 is stored with a period of 30 days. [[O|specifies a fixed period of time during which an object version remains locked]]", on: "v l t"}
+- {t: "Delete v1, says the user. 403, says S3. [[O|Amazon S3 returns an Access Denied (403 Forbidden) error when you try to delete the object]]", on: "u v l", fl: "u>v", set: {u: {s: "DELETE v1: 403"}}}
+- {t: "A delete without a version is accepted. It only puts a marker on top. [[O|Amazon S3 returns a 200 OK response and inserts a delete marker in the bucket]]", on: "u v", fl: "u>v", set: {u: {s: "DELETE: 200"}, v: {cells: "v1+|delete marker"}}}
+- {t: "Shorten the period? Not in this mode. [[O|its retention period can't be shortened]]", on: "u l t", fl: "u>l", set: {u: {s: "make it 1 day: refused"}, t: {v: 20, s: "20 days"}}}
+- {t: "When the date has passed, v1 can be deleted like any other. [[O|After the retention period expires, the object version can be overwritten or deleted.]]", on: "v l t", set: {u: {s: "DELETE v1: done"}, t: {v: 0, s: "over"}, l: {s: "expired", c: ghost}, v: {cells: "v1~|delete marker"}}}
