@@ -1,6 +1,6 @@
 # Database internals
 
-Illustrated guides to how databases work inside. Every claim links to a quote from its source, such as the official documentation or the source code.
+Illustrated guides to how databases work inside, and the file systems below them. Every claim links to a quote from its source, such as the official documentation or the source code.
 
 | Guide | Covers | Source |
 | --- | --- | --- |
@@ -9,6 +9,7 @@ Illustrated guides to how databases work inside. Every claim links to a quote fr
 | PostgreSQL | PostgreSQL 19.0 | `guides/postgresql` |
 | Redis | Redis 8.12.2 | `guides/redis` |
 | Amazon S3 | Amazon S3 as documented on 1 January 2027 | `guides/s3` |
+| File systems | File systems in general, then ext4, XFS and Btrfs on Linux 7.0, each compared with the others | `guides/file-systems` |
 
 The site: https://dani-co-cn.github.io/database-internals/
 

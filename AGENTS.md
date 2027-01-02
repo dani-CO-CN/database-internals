@@ -1,6 +1,6 @@
 # Instructions for coding agents
 
-This repository holds illustrated guides to how databases work inside, and the pipeline that publishes them to GitHub Pages. Today it covers MongoDB with WiredTiger, Elasticsearch with Lucene, PostgreSQL, Redis, and Amazon S3. More databases will follow.
+This repository holds illustrated guides to how databases work inside, and the pipeline that publishes them to GitHub Pages. Today it covers MongoDB with WiredTiger, Elasticsearch with Lucene, PostgreSQL, Redis, Amazon S3, and the Linux file systems ext4, XFS and Btrfs. More databases will follow.
 
 ## The rule that matters most
 
@@ -66,14 +66,14 @@ A paragraph in plain words. [[M|exact words from the source]]
 ```
 
 - The first line is the topic id, the title and the section. The order of the sections is `ORDER` in `build.py`.
-- `src:` gives a short name to each source file. The kinds (`m:`, `w:`, `r:` and so on) are listed at the top of `srclib.py`. In the Elasticsearch, PostgreSQL, Redis and S3 guides, a short name is one character. In the Elasticsearch and S3 guides, `~` stands for a space in a path.
+- `src:` gives a short name to each source file. The kinds (`m:`, `w:`, `r:` and so on) are listed at the top of `srclib.py`. In the Elasticsearch, PostgreSQL, Redis, S3 and file systems guides, a short name is one character. In the Elasticsearch and S3 guides, `~` stands for a space in a path.
 - `[[M|exact words]]` cites a source. The words must be in one sentence of the source, after formatting marks are removed. To see how the script reads a file: `python3 guides/mongodb/srclib.py -gjournal m:core/journaling`.
 - `rel:` lists related topics. `par:` lists settings by name. They must exist in the settings list.
 - `{checkpoints}` links to a topic and prints its title. `{checkpoints|a checkpoint}` prints your own words.
 - MongoDB guide: every sentence needs a citation. `[[-]]` marks a sentence that claims nothing, such as a comparison, an example set-up or a pointer to another topic. Do not use it to get a claim past the check. Write `¦` for a `|` inside a quote.
-- Elasticsearch, PostgreSQL, Redis and S3 guides: every paragraph, bullet and diagram step needs at least one citation. Still cite every claim in it. A quote cannot contain `|`.
+- Elasticsearch, PostgreSQL, Redis, S3 and file systems guides: every paragraph, bullet and diagram step needs at least one citation. Still cite every claim in it. A quote cannot contain `|`.
 - PostgreSQL guide: `[[C@shared_buffers|exact words]]` names the entry of the manual that holds the sentence. Use it for sentences that occur many times, such as "This parameter can only be set at server start."
-- PostgreSQL, Redis and S3 guides: a line that starts with two spaces and `- ` is a bullet of the second level.
+- PostgreSQL, Redis, S3 and file systems guides: a line that starts with two spaces and `- ` is a bullet of the second level.
 
 ### Diagrams
 
@@ -114,10 +114,21 @@ S3 is a service. Its documentation has no version, and its server code is not pu
 
 Pages on `aws.amazon.com` may not be collected by a script, so the sentences from there stand in `guides/s3/copied/posts/`. The pages on `docs.aws.amazon.com` are licensed for reuse. If no source says how S3 does something inside, the text says so. Do not fill the gap with guesses about how such systems usually work.
 
+## The file systems guide
+
+This guide is about the file systems themselves: first what they have in common, then what is special about ext4, XFS and Btrfs compared with the others. How a database behaves on a file system belongs in the guide of that database. The parts that only this guide has:
+
+- **`# versus`** compares a topic with the two other file systems. Every topic in the sections ext4, XFS and Btrfs must have it, and the other sections must not. The comparison needs quotes for both sides.
+- **`see:`** lists topics of other guides, such as `see: postgresql/fs-xfs`. The build checks that they exist.
+- **Tables.** Lines that start with `| ` form a table. Its first line holds the headings and needs no quote. All rows need the same number of cells, and a cell with no text is not allowed. On a phone each row becomes a card.
+- **Source kinds:** `k:` kernel documentation, `c:` kernel code, `n:` Linux man pages, `e:` e2fsprogs (manual pages and code), `x:` xfsprogs (manual pages and code), `d:` the description of the XFS format on disk, `b:` Btrfs documentation. The versions are at the top of `srclib.py`. The two XFS repositories are read from a mirror on GitHub, because git.kernel.org refuses the download script.
+- **If a feature is missing** in one of the file systems, no sentence says so in most cases. Then quote the place where it would have to be, and mark the sentence as a conclusion.
+- `python3 guides/file-systems/build.py -f 05_xfs.txt` checks one chapter and writes nothing. `settings.py` writes the list of mount and format options, and needs full checkouts of the sources.
+
 ## Licenses
 
 - Never commit third-party source files. The pipeline downloads them. Only the quotes appear on the site.
-- Keep the site non-commercial. The MongoDB manual (CC BY-NC-SA 3.0 US), the Elastic documentation (CC BY-NC-ND 4.0) and the Redis documentation (CC BY-NC-SA 4.0) require it. The AWS documentation is CC BY-SA 4.0.
+- Keep the site non-commercial. The MongoDB manual (CC BY-NC-SA 3.0 US), the Elastic documentation (CC BY-NC-ND 4.0) and the Redis documentation (CC BY-NC-SA 4.0) require it. The AWS documentation is CC BY-SA 4.0, and the description of the XFS format is CC BY-SA 3.0.
 - Do not copy text or drawings from dbinternals.dev or other guides.
 
 ## Publishing

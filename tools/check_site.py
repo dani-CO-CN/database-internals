@@ -14,7 +14,7 @@ for g, T in topics.items():
     if len(ids[g]) != len(T):
         bad.append(f'{g}: two topics share an id')
     for t in T:
-        texts = [t['sum']] + [x.get('p') or x.get('b') or '' for k in ('plain', 'ops', 'dev') for x in t[k]] + [s['t'] for s in t['scene']['steps']]
+        texts = [t['sum']] + [x.get('p') or x.get('b') or x.get('r') or '' for k in ('plain', 'versus', 'ops', 'dev') for x in t.get(k, [])] + [s['t'] for s in t['scene']['steps']]
         used = {int(n) for x in texts for n in re.findall(r'\[\^(\d+)\]', x)}
         if used != set(range(1, len(t['refs']) + 1)):
             bad.append(f'{g}/{t["id"]}: source numbers and source list do not match')

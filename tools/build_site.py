@@ -69,13 +69,13 @@ def page(g):
             sys.exit(f'{f}: must contain exactly once: {old}')
         p = p.replace(old, new)
 
-    links = '<a href="../">All databases</a>' + ''.join(
+    links = '<a href="../">All guides</a>' + ''.join(
         f'<a href="../{x["id"]}/"{" aria-current=page" if x is g else ""}>{esc(x["name"])}</a>' for x in CFG['guides'])
     p = p.replace('<meta name="claude:search"', '<meta name="description"').replace('url(fonts/', 'url(../fonts/')
     swap('</head>', ICON.replace('{c}', g['color'].replace('#', '%23')) + MENU_CSS + '</head>')
     swap(f'<a class="brand" href="#home">{g["brand"]}</a>',
          f'<a class="brand" href="#home">{g["name"]}<span class="long">{g["brand"][len(g["name"]):]}</span></a>'
-         f'<details class="dbs"><summary class="tool">Databases</summary><div>{links}</div></details>')
+         f'<details class="dbs"><summary class="tool">Guides</summary><div>{links}</div></details>')
     swap('</div></footer>', '<p>Quotes and setting descriptions belong to their owners and keep their own licenses: <a href="../notices.html">notices</a>.</p></div></footer>')
     swap('</body>', MENU_JS + '</body>')
     d = OUT / g['id']
@@ -114,7 +114,7 @@ def home():
                 f'<li><a href="{g["id"]}/#{t["id"]}">{esc(t["title"])}</a><span>{esc(lead(t, titles))}</span></li>' for t in T if t['cat'] == c)
             + '</ul></details>' for i, c in enumerate(cats)) + '</div>')
         for t in T:
-            text = ' '.join([t['sum']] + [x.get('p') or x.get('b') or x.get('c') or '' for k in ('plain', 'ops', 'dev') for x in t[k]])
+            text = ' '.join([t['sum']] + [x.get('p') or x.get('b') or x.get('r') or x.get('c') or '' for k in ('plain', 'versus', 'ops', 'dev') for x in t.get(k, [])])
             search.append([gi, '#' + t['id'], t['title'], lead(t, titles), 0, plain(text, titles).lower()])
         for x in P:
             search.append([gi, g['settings_link'].format(name=x['n'], slug=slug(x['n'])), x['n'], '', 1])

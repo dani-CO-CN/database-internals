@@ -59,6 +59,18 @@
       "settings": "settings.json",
       "settings_word": "settings",
       "settings_link": "#setting-{slug}"
+    },
+    {
+      "id": "file-systems",
+      "name": "File systems",
+      "brand": "File systems atlas",
+      "covers": "What a file system does in general, and what sets ext4, XFS and Btrfs on Linux 7.0 apart.",
+      "color": "#c9b6ff",
+      "ink": "#1c1233",
+      "scene": "journaling",
+      "settings": "settings.json",
+      "settings_word": "options",
+      "settings_link": "#setting-{slug}"
     }
   ],
   "elsewhere": [
