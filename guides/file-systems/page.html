@@ -1,0 +1,472 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>File systems atlas</title>
+<meta name="claude:search" content="Visual guide to how file systems work inside, with ext4, XFS and Btrfs as examples: inodes, directories, extents, free space, delayed allocation, page cache, fsync, journaling, copy on write, checksums, reflinks, snapshots, allocation groups, B+ trees, delayed logging, online repair, subvolumes, chunks, RAID profiles, compression, scrub and balance. Step-by-step diagrams, a live model of the same change on all three, a catalog of mount and format options, and a quoted source for every claim.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+@font-face{font-family:Archivo;src:url(fonts/archivo.woff2) format("woff2");font-weight:100 900;font-stretch:62% 125%;font-display:swap}
+@font-face{font-family:JBMono;src:url(fonts/mono.woff2) format("woff2");font-weight:100 800;font-display:swap}
+:root{
+--bg:#fff;--ink:#14171c;--soft:#545b66;--line:#d6d9de;--panel:#f3f4f6;--hero:#c9b6ff;--on-hero:#1c1233;--mark:#e7deff;--link:#1d4db8;
+--dirty:#ffb38a;--dirty-l:#bf4300;--disk:#a5dfc4;--disk-l:#0a6c49;--mem:#c2d5fb;--mem-l:#2456c4;--idle:#e8eaed;--idle-l:#7f8794;--paper:#fff;
+color-scheme:light}
+:root[data-look=dark]{
+--bg:#111418;--ink:#eef1f5;--soft:#aab2bf;--line:#333a44;--panel:#1a1f26;--hero:#c9b6ff;--on-hero:#1c1233;--mark:#46357f;--link:#9dbdff;
+--dirty:#8a3509;--dirty-l:#ff9763;--disk:#0f553b;--disk-l:#4fce9c;--mem:#213f83;--mem-l:#86abff;--idle:#2b313a;--idle-l:#8b94a3;--paper:#151920;
+color-scheme:dark}
+:root[data-look=outline]{
+--bg:#13141c;--ink:#f0f1f6;--soft:#b0b4c6;--line:#383b4d;--panel:#1a1c27;--hero:#13141c;--on-hero:#f0f1f6;--mark:transparent;--link:#cdbcff;
+--dirty:transparent;--dirty-l:#ff9763;--disk:transparent;--disk-l:#4fdba5;--mem:transparent;--mem-l:#8fb4ff;--idle:transparent;--idle-l:#8b90a6;--paper:#13141c;
+color-scheme:dark}
+*{box-sizing:border-box}
+html{scroll-padding-top:76px;-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.6 Archivo,"Helvetica Neue",Arial,sans-serif}
+a{color:var(--link);text-underline-offset:3px;text-decoration-thickness:1px}
+h1,h2,h3{font-stretch:112%;line-height:1.12;text-wrap:balance;margin:0}
+h1{font-weight:780;letter-spacing:-.02em;font-size:clamp(2.1rem,5vw,3.5rem)}
+h2{font-weight:720;font-size:1.55rem}
+h3{font-weight:680;font-size:1.1rem}
+code,pre{font-family:JBMono,Menlo,Consolas,monospace}
+code{font-size:.86em;overflow-wrap:anywhere}
+button,input,select{font:inherit;color:inherit}
+button{cursor:pointer}
+:focus-visible{outline:3px solid var(--mem-l);outline-offset:2px;border-radius:4px}
+.wrap{max-width:1240px;margin:0 auto;padding:0 24px}
+header.top{position:sticky;top:0;z-index:20;background:var(--hero);color:var(--on-hero)}
+:root[data-look=outline] header.top{border-bottom:1px solid var(--line)}
+header.top .wrap{display:flex;align-items:center;gap:4px 18px;min-height:60px}
+header.top a{color:inherit;text-decoration:none;display:inline-flex;align-items:center;min-height:44px}
+header.top nav a:hover{text-decoration:underline}
+.brand{font-weight:780;font-stretch:112%;font-size:1.06rem;margin-right:auto;white-space:nowrap}
+header nav{display:flex;gap:18px}
+.tool{background:transparent;border:1.5px solid currentColor;border-radius:8px;min-height:44px;padding:0 14px}
+select.tool{font-size:16px;padding:0 8px}
+select.tool option{color:#1c1233;background:#fff}
+.hero{background:var(--hero);color:var(--on-hero);padding:34px 0 44px}
+.hero .wrap{display:grid;grid-template-columns:minmax(0,1fr);gap:24px}
+.hero h1{max-width:17ch}
+.hero .lead{max-width:60ch;margin:14px 0 0;font-size:1.12rem;line-height:1.5}
+.intro{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(0,1fr);gap:12px 48px;align-items:end}.intro .lead{margin:0 0 6px}
+.hero .lead a{color:inherit;font-weight:650}
+.sim{background:var(--paper);color:var(--ink);border-radius:14px;padding:20px 22px}
+:root[data-look=outline] .sim{border:1px solid var(--line)}
+.sim h2{font-size:1.15rem;margin-bottom:2px}
+.sim p{margin:0}
+.see{font-size:1.3rem;line-height:1.35;font-weight:560;border:2px solid var(--ink);border-radius:10px;padding:10px 14px;margin:0 0 18px!important;min-height:2.1em}
+.see span{color:var(--soft);font-size:1rem;font-weight:400;display:block}
+.tri{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:22px 32px}
+.fs{min-width:0}
+.dk{display:grid;grid-template-columns:repeat(8,1fr);gap:4px;margin:8px 0 10px}
+.dk i{height:32px;border-radius:5px;background:none;border:1.5px solid var(--line);font:600 14px/29px Archivo,Arial,sans-serif;text-align:center;font-variant-numeric:tabular-nums;overflow:hidden;white-space:nowrap}
+.dk i.f{background:var(--disk);border-color:var(--disk-l)}
+.dk i.s{box-shadow:inset 0 -5px 0 var(--mem-l)}
+.dk i.n{background:var(--mem);border-color:var(--mem-l)}
+.dk i.o{background:var(--idle);border-color:var(--idle-l)}
+.dk i.w{background:var(--dirty);border-color:var(--dirty-l)}
+.dk i.h{background:linear-gradient(105deg,var(--dirty) 50%,var(--disk) 50%);border:2.5px dashed var(--dirty-l);line-height:27px}
+.fs.cut .dk{opacity:.4}
+.now2{min-height:4.4em;font-weight:560;line-height:1.42}
+.sub{font-size:.88rem;color:var(--soft);line-height:1.4;margin-top:8px!important;font-variant-numeric:tabular-nums}
+.gap{margin-top:18px}
+.say{min-height:3.1em;margin-top:16px!important;font-weight:560;border-top:1px solid var(--line);padding-top:12px}
+.ctl{display:flex;flex-wrap:wrap;gap:10px 14px;align-items:center;margin-top:8px}
+.btn{background:var(--ink);color:var(--bg);border:1.5px solid var(--ink);border-radius:8px;min-height:44px;padding:0 16px;font-weight:600}
+.btn.alt{background:transparent;color:var(--ink)}
+.btn:disabled{opacity:.45;cursor:default}
+.ctl label{display:flex;align-items:center;gap:10px;min-height:44px}
+.ctl select{min-height:44px;border:1.5px solid var(--idle-l);border-radius:8px;background:var(--bg);padding:0 8px;font-size:16px}
+.ctl label,.ctl select{min-width:0;max-width:100%}.ctl select option{color:#1c1233;background:#fff}
+input[type=range]{accent-color:var(--dirty-l);width:150px;height:44px}
+.legend{display:flex;flex-wrap:wrap;gap:4px 18px;font-size:.88rem;color:var(--soft);margin:12px 0 0;padding:0;list-style:none}
+.legend i{display:inline-block;width:14px;height:14px;border-radius:3px;border:1.5px solid;margin-right:7px;vertical-align:-2px}
+.legend .d{background:var(--dirty);border-color:var(--dirty-l)}.legend .k{background:var(--disk);border-color:var(--disk-l)}.legend .m{background:var(--mem);border-color:var(--mem-l)}.legend .f{background:transparent;border:2.5px solid var(--ink)}.legend .g{background:transparent;border:1.5px dashed var(--idle-l)}.legend .h{background:linear-gradient(105deg,var(--dirty) 50%,var(--disk) 50%);border:2px dashed var(--dirty-l)}.legend .s{background:var(--disk);border-color:var(--disk-l);box-shadow:inset 0 -4px 0 var(--mem-l)}.legend .i{background:var(--idle);border-color:var(--idle-l)}
+.sec{display:grid;grid-template-columns:minmax(180px,3fr) 9fr;gap:8px 40px;padding:34px 0;border-top:1px solid var(--line)}
+.sec:first-child{border-top:0}
+.sec ul{list-style:none;margin:0;padding:0;columns:2;column-gap:40px}
+.sec li{break-inside:avoid;padding:0 0 18px}
+.sec li a{font-weight:660;font-size:1.06rem;display:inline-block;padding:4px 0;color:var(--ink);text-decoration-color:var(--idle-l)}
+.sec li a:hover{background:var(--mark)}
+.sec li span{display:block;color:var(--soft);font-size:.96rem;line-height:1.45}
+.page{display:grid;grid-template-columns:230px minmax(0,1fr);gap:48px;padding-top:28px;padding-bottom:60px}
+.side{position:sticky;top:78px;max-height:calc(100vh - 90px);overflow:auto;font-size:.95rem;align-self:start;padding-right:8px}
+.side details{border-bottom:1px solid var(--line)}
+.side summary{cursor:pointer;padding:9px 0;font-weight:640}
+.side a{display:block;padding:5px 0 5px 14px;color:var(--soft);text-decoration:none;line-height:1.35}
+.side a:hover{color:var(--ink);text-decoration:underline}
+.side a[aria-current]{color:var(--ink);font-weight:680}
+.crumb{font-size:.95rem;color:var(--soft);margin:0 0 10px}
+.sum strong,.see b{background:var(--mark);-webkit-box-decoration-break:clone;box-decoration-break:clone;padding:.06em .18em;margin:0 -.1em;border-radius:3px;font-weight:660}
+:root[data-look=outline] .sum strong{border-bottom:2px solid var(--hl,#cdbcff);border-radius:0}
+.sum{font-size:1.2rem;line-height:1.5;max-width:62ch;margin:16px 0 28px}
+.scene{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:28px;background:var(--panel);border-radius:14px;padding:22px;margin:0 0 40px}
+:root[data-look=outline] .scene{border:1px solid var(--line)}
+.stage svg{display:block;width:100%;height:auto;overflow:visible}
+.steps{list-style:none;margin:0;padding:0;font-size:1rem;line-height:1.45}
+.steps li{display:grid;grid-template-columns:44px 1fr;gap:4px;border-radius:10px;padding:4px 10px 4px 0;color:var(--soft)}
+.steps li>button{width:44px;height:44px;border:0;background:transparent;font-weight:680;border-radius:10px;font-variant-numeric:tabular-nums}
+.steps li>div{padding:10px 0 8px;cursor:pointer}
+.steps li.now{background:var(--bg);color:var(--ink)}
+.steps li.now>button{color:var(--link)}
+.bar{display:flex;gap:10px;margin-top:14px;align-items:center;flex-wrap:wrap}
+.bar span{font-size:.92rem;color:var(--soft)}
+.body{display:grid;grid-template-columns:minmax(0,68ch) minmax(190px,1fr);gap:44px}
+.tier{margin:0 0 38px}
+.tier h2{margin-bottom:12px}
+.tier p{margin:0 0 14px}
+.tier ul{margin:0;padding:0 0 0 20px}
+.tier li{margin:0 0 12px;padding-left:2px}
+.tier li.in{margin-left:24px}.tier li::marker{color:var(--dirty-l)}
+table.cmp{border-collapse:collapse;width:100%;margin:16px 0;font-size:.97rem;line-height:1.45}
+.cmp th,.cmp td{text-align:left;vertical-align:top;padding:10px 14px 10px 0;border-bottom:1px solid var(--line);overflow-wrap:break-word}
+.cmp thead th{border-bottom:2.5px solid var(--ink);font-weight:680}.cmp tbody th{font-weight:640}
+pre{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px 16px;overflow-x:auto;font-size:.86rem;line-height:1.55;margin:16px 0}
+.cite{border:0;background:transparent;color:var(--link);font-size:13px;font-weight:660;line-height:1;padding:7px 4px;margin:-7px 0;vertical-align:super;text-decoration:underline;text-underline-offset:2px;font-variant-numeric:tabular-nums}
+.cite[aria-expanded=true]{background:var(--link);color:var(--bg);border-radius:4px}
+aside.rail{font-size:.96rem}
+.rail h2{font-size:1.05rem;margin:0 0 6px}
+.rail section{margin-bottom:28px}
+.rail a{display:block;padding:7px 0;line-height:1.35;overflow-wrap:anywhere}
+.refs{padding-left:30px;margin:12px 0 0;font-size:.95rem;line-height:1.5}
+.refs li{margin-bottom:16px;padding-left:4px}
+.refs q{display:block;color:var(--ink);overflow-wrap:anywhere}
+.refs .from{color:var(--soft);overflow-wrap:anywhere}
+.pn{display:flex;justify-content:space-between;gap:20px;border-top:1px solid var(--line);padding-top:18px;margin-top:36px;flex-wrap:wrap}
+.pn a{min-height:44px;display:inline-flex;align-items:center;font-weight:640}
+#pop{position:absolute;z-index:40;width:min(420px,calc(100vw - 32px));background:var(--bg);color:var(--ink);border:1.5px solid var(--ink);border-radius:12px;padding:16px 18px;font-size:.98rem;line-height:1.5;box-shadow:0 10px 30px rgba(0,0,0,.22)}
+#pop q{display:block;margin-bottom:8px;overflow-wrap:anywhere;max-height:40vh;overflow:auto}
+#pop p{margin:0;color:var(--soft);overflow-wrap:anywhere}
+#pop .x{float:right;border:0;background:transparent;min-width:44px;min-height:44px;margin:-12px -14px 0 4px}
+.filters{display:flex;flex-wrap:wrap;gap:12px;margin:22px 0}
+.field{min-height:48px;border:1.5px solid var(--idle-l);border-radius:8px;background:var(--bg);padding:0 14px;font-size:17px;min-width:0}
+.filters input{flex:1 1 280px}
+.filters select{flex:0 1 260px}
+.prm{border-top:1px solid var(--line);padding:16px 0;display:grid;grid-template-columns:minmax(0,5fr) minmax(0,3fr);gap:4px 32px}
+.prm p{overflow-wrap:anywhere}.prm h2{font:640 .98rem/1.4 JBMono,Menlo,monospace;overflow-wrap:anywhere;letter-spacing:0}
+.prm p{margin:4px 0 0}
+.prm dl{margin:0;font-size:.95rem;display:grid;grid-template-columns:auto 1fr;gap:2px 12px;align-content:start}
+.prm dt{color:var(--soft)}.prm dd{margin:0;overflow-wrap:anywhere}
+.simple{padding-top:36px;padding-bottom:70px}
+.simple>p{max-width:68ch}
+.srcs{list-style:none;padding:0;margin:14px 0 36px}
+.srcs li{border-top:1px solid var(--line);padding:12px 0;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 20px}
+.srcs span{color:var(--soft);overflow-wrap:anywhere}
+.srcs div{overflow-wrap:anywhere}
+dialog{border:1.5px solid var(--ink);border-radius:14px;background:var(--bg);color:var(--ink);width:min(680px,calc(100vw - 32px));padding:18px;margin-top:9vh;max-height:78vh}
+dialog::backdrop{background:rgba(10,12,16,.55)}
+dialog .row{display:flex;gap:10px}
+dialog input{flex:1}
+.hits{list-style:none;margin:12px 0 0;padding:0}
+.hits a{display:block;padding:10px 8px;color:inherit;text-decoration:none;border-radius:8px}
+.hits a:hover,.hits a:focus{background:var(--panel)}
+.hits b{display:block}.hits span{color:var(--soft);font-size:.94rem;display:block;overflow-wrap:anywhere}
+footer{border-top:1px solid var(--line);padding:26px 0 50px;color:var(--soft);font-size:.96rem}
+footer p{max-width:76ch;margin:0 0 8px}
+#app:focus{outline:none}
+svg text{font-family:Archivo,"Helvetica Neue",Arial,sans-serif;fill:var(--ink)}
+svg .t{font-size:15px;font-weight:660}svg .s{font-size:14px;fill:var(--soft)}svg .cl{font-size:14px;font-variant-numeric:tabular-nums}
+svg .s.dk{fill:var(--ink)}
+svg .edge{fill:none;stroke:var(--ink);stroke-width:2.5;stroke-dasharray:7 6;animation:run .7s linear infinite}
+@keyframes run{to{stroke-dashoffset:-13}}
+svg rect{transition:fill .3s,stroke .3s,width .4s}
+@media (max-width:1080px){.page{grid-template-columns:minmax(0,1fr)}.side{display:none}}
+@media (max-width:900px){
+.intro{grid-template-columns:minmax(0,1fr)}.sec{grid-template-columns:1fr;padding:28px 0}.body{grid-template-columns:minmax(0,1fr);gap:0}
+.scene{grid-template-columns:minmax(0,1fr);padding:16px}
+.tri{grid-template-columns:minmax(0,1fr)}.dk{grid-template-columns:repeat(12,1fr)}.now2{min-height:2.9em}
+.steps li:not(.now){display:none}.steps{min-height:120px}
+.prm{grid-template-columns:minmax(0,1fr)}}
+@media (max-width:740px){header.top .wrap{flex-wrap:wrap;padding-top:6px;padding-bottom:6px;gap:6px 10px}header nav{order:3;flex:1 1 calc(100% - 120px);justify-content:space-between;gap:8px}#look{order:4}header.top{position:static}}
+@media (max-width:640px){
+.wrap{padding-left:16px;padding-right:16px}.sec ul{columns:1}
+.brand{font-size:.95rem;letter-spacing:-.01em}header.top .wrap{gap:6px 8px}header.top{position:static}.hero{padding:20px 0 28px}
+.sim{padding:16px 14px;border-radius:12px}.see{font-size:1.12rem}.dk{gap:3px}.dk i{height:26px;font-size:12px;line-height:23px}.dk i.h{line-height:21px}
+.cmp,.cmp tbody,.cmp tr,.cmp th,.cmp td{display:block}.cmp th,.cmp td{overflow-wrap:anywhere}.cmp thead{display:none}.cmp tr{border-bottom:1px solid var(--line);padding:12px 0}.cmp th,.cmp td{border:0;padding:3px 0}
+.cmp tbody th{font-size:1.06rem}.cmp td::before{content:attr(data-h) ": ";font-weight:660}
+}
+@media (prefers-reduced-motion:reduce){svg .edge{animation:none}*{transition:none!important}}
+</style>
+<script>
+(function(){var r=document.documentElement,k=null;try{k=localStorage.getItem('look')}catch(e){}
+function auto(){var t=r.getAttribute('data-theme');return t==='dark'||t==='light'?t:(matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light')}
+window.setLook=function(v){k=v;try{v?localStorage.setItem('look',v):localStorage.removeItem('look')}catch(e){}r.setAttribute('data-look',v||auto())};
+window.getLook=function(){return k||''};
+r.setAttribute('data-look',k||auto());
+new MutationObserver(function(){if(!k)r.setAttribute('data-look',auto())}).observe(r,{attributes:true,attributeFilter:['data-theme']});
+matchMedia('(prefers-color-scheme:dark)').addEventListener('change',function(){if(!k)r.setAttribute('data-look',auto())});
+})();
+</script>
+</head>
+<body>
+<header class="top"><div class="wrap">
+<a class="brand" href="#home">File systems atlas</a>
+<nav aria-label="Main"><a href="#topics">Topics</a><a href="#all-settings">Options</a><a href="#sources">Sources</a></nav>
+<button class="tool" id="find">Search</button>
+<select class="tool" id="look" aria-label="Theme"><option value="">Auto</option><option value="light">Light</option><option value="dark">Dark</option><option value="outline">Outline</option></select>
+</div></header>
+<main id="app" tabindex="-1"></main>
+<footer><div class="wrap">
+<p>Written for Linux 7.0 with e2fsprogs 1.47.4, xfsprogs 7.0.1 and the documentation of btrfs-progs 7.3. Other versions can behave differently.</p>
+<p>This is an unofficial learning project and is not affiliated with the developers of Linux, ext4, XFS or Btrfs. The idea of the format comes from <a href="https://dbinternals.dev/">DB Internals Atlas</a>, which covers PostgreSQL. Text and drawings here are new.</p>
+</div></footer>
+<dialog id="dlg" aria-label="Search"><div class="row"><input class="field" id="q" type="search" placeholder="inode, journal, snapshot" aria-label="Search topics and options" autocomplete="off"><button class="btn alt" id="dx">Close</button></div><ul class="hits" id="hits"></ul></dialog>
+<script>
+(function(){
+'use strict';
+var $=function(s,r){return (r||document).querySelector(s)},$$=function(s,r){return [].slice.call((r||document).querySelectorAll(s))};
+var app=$('#app'),T=[],byId={},P=null,PP=null,stop=[],still=matchMedia('(prefers-reduced-motion:reduce)').matches;
+var esc=function(s){return String(s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})};
+function md(s,nocite){
+ return s.split(/(`[^`]+`)/).map(function(p){
+  if(p[0]==='`'&&p.length>1)return '<code>'+esc(p.slice(1,-1))+'</code>';
+  return esc(p).replace(/\{([a-z0-9-]+)(?:\|([^}]*))?\}/g,function(m,id,t){return byId[id]?'<a href="#'+id+'">'+(t||byId[id].title.toLowerCase())+'</a>':(t||id)})
+   .replace(/\s*\[\^(\d+)\]/g,function(m,n){return nocite?'':'\u2060<button class="cite" data-n="'+n+'" aria-expanded="false" aria-label="Source '+n+'">'+n+'</button>'});
+ }).join('').replace(/\*\*(.+?)\*\*/g,'<strong>$1</strong>').replace(/(^|[^*])\*([^*\s][^*]*?)\*/g,'$1<em>$2</em>')}
+function plain(s){return s.replace(/\s*\[\^\d+\]/g,'').replace(/\{([a-z0-9-]+)(?:\|([^}]*))?\}/g,function(m,i,t){return t||(byId[i]?byId[i].title:i)}).replace(/\*\*?|`/g,'')}
+function lead(t){var m=t.sum.match(/\*\*(.+?)\*\*/);return plain(m?m[1]:t.sum)}
+var CATS=[];
+function slug(n){return 'setting-'+n.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'')}
+/* ---------- scene ---------- */
+var cv=document.createElement('canvas').getContext('2d');
+function tw(s,size,w){cv.font=(w||400)+' '+size+'px Archivo,"Helvetica Neue",Arial,sans-serif';return cv.measureText(s).width}
+function wrapT(s,max,size,w){var out=[],l='';String(s).split(' ').forEach(function(x){if(tw(x,size,w)>max){var pc=x.split(/(?<=[-_.])|(?=[A-Z][a-z])/),q='';pc.forEach(function(y,i){if(tw(q+y,size,w)>max&&q){if(l){out.push(l);l=''}out.push(q);q=y}else q+=y});x=q}var t=l?l+' '+x:x;if(l&&tw(t,size,w)>max){out.push(l);l=x}else l=t});if(l)out.push(l);return out}
+function cellsOf(n){return String(n.cells==null?'':n.cells).split('|').map(function(c){if(c==='.')return {t:'',e:1};var m=c.match(/^(.*?)([*+~^])$/);return m&&m[1]?{t:m[1].trim(),k:m[2]}:{t:c.trim()}})}
+function marks(n){var o=[],m=n.m||{};Object.keys(m).forEach(function(k){if(typeof m[k]==='number')o.push([m[k],k]);else o.push([+k,m[k]])});return o.sort(function(a,b){return a[0]-b[0]})}
+function Scene(sc,el){
+ var ids=Object.keys(sc.nodes),states=[],cur={};
+ ids.forEach(function(i){cur[i]=Object.assign({},sc.nodes[i])});
+ states.push(cur);
+ sc.steps.forEach(function(s){var n={};ids.forEach(function(i){n[i]=Object.assign({},cur[i],(s.set||{})[i]||{});if((s.show||[]).indexOf(i)>=0)n[i].hide=false});cur=n;states.push(n)});
+ var W=0,geo={},H=0;
+ function kind(n){return n.k||'box'}
+ function hgt(n,w){
+  var h=10,k=kind(n),tl=wrapT(n.t||'',w-20,15,660).length;
+  h+=tl*18;if(n.s)h+=wrapT(n.s,w-20,14).length*18;
+  if(k==='strip'){var g=grid(n,w);h+=6+g.rows*32}
+  if(k==='gauge'||k==='line')h+=24+labRows(n,w)*17;
+  return Math.max(h+10,k==='strip'?64:46)}
+ function grid(n,w){var c=cellsOf(n),need=26;c.forEach(function(x){need=Math.max(need,tw(x.t,14)+12)});var iw=w-20,per=Math.max(1,Math.min(c.length,Math.floor((iw+3)/(need+3))));if(per<c.length){var r=Math.ceil(c.length/per);per=Math.ceil(c.length/r)}return {c:c,per:per,rows:Math.ceil(c.length/per),cw:(iw-3*(per-1))/per}}
+ function place(n,w){var mx=n.max||100,iw=w-20,ends=[],out=[];marks(n).forEach(function(m){var x=10+iw*Math.min(1,m[0]/mx),l=tw(m[1],14),a=Math.max(10,Math.min(w-10-l,x-l/2)),r=0;while(ends[r]!=null&&ends[r]>a-8)r++;ends[r]=a+l;out.push({x:x,a:a,r:r,t:m[1]})});return {o:out,rows:Math.max(1,ends.length)}}
+ function labRows(n,w){return place(n,w).rows}
+ function layout(){
+  W=Math.max(270,Math.min(640,el.clientWidth||560));var mg=W<420?13:20,y=4;geo={};
+  sc.rows.forEach(function(r,ri){
+   var ws=r.map(function(x){var p=x.split(':');return [p[0],+(p[1]||1)]}),tot=ws.reduce(function(a,b){return a+b[1]},0),gp=ws.length>2?(W<330?6:14):22,av=W-2*mg-gp*(ws.length-1),x=mg,hh=0;
+   ws.forEach(function(q){var w=av*q[1]/tot;if(q[0]!=='.'){var h=0;states.forEach(function(s){h=Math.max(h,hgt(s[q[0]],w))});geo[q[0]]={x:x,w:w,r:ri,y:y};hh=Math.max(hh,h)}x+=w+gp});
+   ws.forEach(function(q){if(geo[q[0]])geo[q[0]].h=hh});y+=hh+30});
+  H=y-24}
+ var C={mem:['--mem','--mem-l'],disk:['--disk','--disk-l'],dirty:['--dirty','--dirty-l'],idle:['--idle','--idle-l'],ghost:['--paper','--idle-l']};
+ function node(i,n,on){
+  if(n.hide)return '';var g=geo[i],k=kind(n),o='',c=C[n.c]||['--paper','--idle-l'],strip=k==='strip'||k==='gauge'||k==='line';
+  if(strip)c=['--paper','--idle-l'];
+  var tc=on.indexOf(i)>=0;
+  o+='<g transform="translate('+g.x+','+g.y+')"><rect width="'+g.w+'" height="'+g.h+'" rx="'+(k==='actor'?Math.min(22,g.h/2):9)+'" style="fill:var('+c[0]+');stroke:var('+(tc?'--ink':c[1])+')" stroke-width="'+(tc?3:1.5)+'"'+(n.c==='ghost'?' stroke-dasharray="5 4"':'')+'/>';
+  var tl=wrapT(n.t||'',g.w-20,15,660),sl=n.s?wrapT(n.s,g.w-20,14):[],ty,hh=(tl.length+sl.length)*18;
+  ty=strip?24:(g.h-hh)/2+14;
+  tl.forEach(function(l){o+='<text class="t" x="'+(strip?10:g.w/2)+'" y="'+ty+'"'+(strip?'':' text-anchor="middle"')+'>'+esc(l)+'</text>';ty+=18});
+  sl.forEach(function(l){o+='<text class="s'+(c[0]!=='--paper'?' dk':'')+'" x="'+(strip?10:g.w/2)+'" y="'+ty+'"'+(strip?'':' text-anchor="middle"')+'>'+esc(l)+'</text>';ty+=18});
+  if(k==='strip'){var q=grid(n,g.w),y0=ty-8;
+   q.c.forEach(function(x,j){var cx=10+(j%q.per)*(q.cw+3),cy=y0+Math.floor(j/q.per)*32,f=x.e?['--paper','--line']:C[n.c]||C.idle,ex='';
+    if(x.k==='*')f=C.dirty;if(x.k==='+')f=C.disk;if(x.k==='~')f=['--paper','--idle-l'],ex=' stroke-dasharray="4 3"';if(x.k==='^')f=C.mem;
+    o+='<rect x="'+cx+'" y="'+cy+'" width="'+q.cw+'" height="28" rx="5" style="fill:var('+f[0]+');stroke:var('+f[1]+')" stroke-width="'+(x.k==='^'?2.5:1.5)+'"'+ex+'/>';
+    if(x.t)o+='<text class="cl" x="'+(cx+q.cw/2)+'" y="'+(cy+19)+'" text-anchor="middle"'+(x.k==='~'?' text-decoration="line-through"':'')+'>'+esc(x.t)+'</text>'})}
+  if(k==='gauge'||k==='line'){var by=ty-4,iw=g.w-20,pl=place(n,g.w),mx=n.max||100;
+   if(k==='gauge'){o+='<rect x="10" y="'+by+'" width="'+iw+'" height="12" rx="6" style="fill:var(--idle);stroke:var(--idle-l)"/>';var f2=C[n.tone]||C.mem;o+='<rect x="10" y="'+by+'" width="'+Math.max(2,iw*Math.min(1,(n.v||0)/mx))+'" height="12" rx="6" style="fill:var('+f2[0]+');stroke:var('+f2[1]+')" stroke-width="1.5"/>'}
+   else o+='<path d="M10 '+(by+6)+'H'+(g.w-10)+'" style="stroke:var(--idle-l)" stroke-width="3"/>';
+   pl.o.forEach(function(m){o+='<path d="M'+m.x+' '+(by-3)+'V'+(by+16)+'" style="stroke:var(--ink)" stroke-width="2"/><text class="cl" x="'+m.a+'" y="'+(by+31+m.r*17)+'">'+esc(m.t)+'</text>'})}
+  return o+'</g>'}
+ function edge(f,ix){
+  var p=f.split('>'),a=geo[p[0]],b=geo[p[1]],d;if(!a||!b)return '';
+  var ac=a.x+a.w/2,bc=b.x+b.w/2,down=b.r>a.r;
+  if(a.r===b.r){var L=a.x<b.x?a:b,R=L===a?b:a,mid=Object.keys(geo).some(function(i){var g=geo[i];return g.r===a.r&&g.x>L.x&&g.x<R.x});
+   if(!mid)d=a.x<b.x?'M'+(a.x+a.w)+' '+(a.y+a.h/2)+'H'+(b.x-3):'M'+a.x+' '+(a.y+a.h/2)+'H'+(b.x+b.w+3);
+   else d='M'+ac+' '+(a.y+a.h)+'v13H'+bc+'v-10'}
+  else if(Math.abs(a.r-b.r)===1){var lo=Math.max(a.x,b.x)+16,hi=Math.min(a.x+a.w,b.x+b.w)-16,x=lo<=hi?Math.max(lo,Math.min(hi,(a.w<b.w?ac:bc)+(ix%2?10:-10)*(lo+30<hi?1:0))):null;
+   var y1=down?a.y+a.h:a.y,y2=down?b.y-3:b.y+b.h+3;
+   if(x!=null)d='M'+x+' '+y1+'V'+y2;else{var ym=(y1+y2)/2;d='M'+ac+' '+y1+'V'+ym+'H'+bc+'V'+y2}}
+  else{var left=(ac+bc)/2<W/2,gx=left?(W<420?3:6)+(ix%2)*5:W-(W<420?3:6)-(ix%2)*5,rowA=Object.keys(geo).some(function(i){var g=geo[i];return g.r===a.r&&(left?g.x<a.x:g.x>a.x)}),rowB=Object.keys(geo).some(function(i){var g=geo[i];return g.r===b.r&&(left?g.x<b.x:g.x>b.x)});
+   var s=rowA?'M'+ac+' '+(down?a.y+a.h:a.y)+'v'+(down?14:-14)+'H'+gx:'M'+(left?a.x:a.x+a.w)+' '+(a.y+a.h/2)+'H'+gx;
+   var e=rowB?'V'+(down?b.y-15:b.y+b.h+15)+'H'+bc+'V'+(down?b.y-3:b.y+b.h+3):'V'+(b.y+b.h/2)+'H'+(left?b.x-3:b.x+b.w+3);d=s+e}
+  return '<path class="edge" d="'+d+'" marker-end="url(#ah)"/>'}
+ var at=1;
+ function draw(){var st=states[at],s=sc.steps[at-1];
+  el.innerHTML='<svg viewBox="0 0 '+W+' '+H+'" role="img" aria-label="'+esc('Diagram, step '+at+': '+plain(s.t))+'"><defs><marker id="ah" viewBox="0 0 8 8" refX="6" refY="4" markerWidth="4.5" markerHeight="4.5" orient="auto-start-reverse"><path d="M0 0L8 4L0 8Z" style="fill:var(--ink)"/></marker></defs>'+
+  ids.map(function(i){return geo[i]?node(i,st[i],s.on):''}).join('')+s.fl.map(edge).join('')+'</svg>'}
+ return {n:sc.steps.length,go:function(i){at=i;draw()},fit:function(){layout();draw()},at:function(){return at},box:function(){return geo}}}
+function mountScene(t){
+ var box=$('.scene'),st=$('.stage>div',box),S=Scene(t.scene,st),lis=$$('.steps li',box),pl=$('.play',box),tm=null,info=$('.bar span',box);
+ function go(i){S.go(i);lis.forEach(function(l,j){l.classList.toggle('now',j===i-1);var b=$('button',l);if(j===i-1)b.setAttribute('aria-current','step');else b.removeAttribute('aria-current')});info.textContent='Step '+i+' of '+S.n;$('.prev',box).disabled=i<2;$('.next',box).disabled=i>=S.n}
+ function halt(){clearInterval(tm);tm=null;pl.textContent='Play'}
+ S.fit();go(1);
+ lis.forEach(function(l,j){l.addEventListener('click',function(e){if(e.target.closest('.cite,a'))return;halt();go(j+1)})});
+ $('.prev',box).onclick=function(){halt();go(Math.max(1,S.at()-1))};$('.next',box).onclick=function(){halt();go(Math.min(S.n,S.at()+1))};
+ pl.onclick=function(){if(tm)return halt();if(S.at()>=S.n)go(1);pl.textContent='Pause';tm=setInterval(function(){if(S.at()>=S.n)return halt();go(S.at()+1);if(S.at()>=S.n)halt()},4200)};
+ var w=st.clientWidth,ro=new ResizeObserver(function(){if(Math.abs(st.clientWidth-w)>3){w=st.clientWidth;S.fit()}});ro.observe(st);
+ if(document.fonts&&document.fonts.ready)document.fonts.ready.then(function(){if(document.contains(st))S.fit()});
+ stop.push(function(){halt();ro.disconnect()})}
+/* ---------- views ---------- */
+function refs(t){return '<section class="tier" id="refs"><h2>Sources</h2><ol class="refs">'+t.refs.map(function(r){return '<li><q>'+esc(r.q)+'</q><span class="from">'+from(r)+'</span></li>'}).join('')+'</ol></section>'}
+/* w: place in the source, u: address of the page, g: address of the line in a pinned file */
+function from(r){var a=function(u,t){return '<a href="'+esc(u)+'" target="_blank" rel="noopener">'+t+'</a>'};return esc(r.n)+(r.w?', '+esc(r.w):'')+'. '+(r.u?a(r.u,'Read the page')+(r.g?' or '+a(r.g,'see the line on GitHub'):''):a(r.g,'See the line on GitHub'))}
+function tier(h,a){return '<section class="tier"><h2>'+h+'</h2>'+block(a)+'</section>'}
+function block(a){var o='',ul=0,hd;a.forEach(function(x,i){if(x.b!=null){if(!ul){o+='<ul>';ul=1}o+='<li'+(x.n?' class="in"':'')+'>'+md(x.b)+'</li>'}else if(x.r!=null){if(ul){o+='</ul>';ul=0}var c=x.r.split(' | ');if(x.h){hd=c;o+='<table class="cmp"><thead><tr>'+c.map(function(y){return '<th scope="col">'+md(y)+'</th>'}).join('')+'</tr></thead><tbody>'}else o+='<tr>'+c.map(function(y,j){return j?'<td data-h="'+esc(hd[j])+'">'+md(y)+'</td>':'<th scope="row">'+md(y)+'</th>'}).join('')+'</tr>';if(!a[i+1]||a[i+1].r==null)o+='</tbody></table>'}else{if(ul){o+='</ul>';ul=0}o+=x.c!=null?'<pre tabindex="0"><code>'+esc(x.c)+'</code></pre>':'<p>'+md(x.p)+'</p>'}});return o+(ul?'</ul>':'')}
+var LEG='<ul class="legend"><li><i class="d"></i>changed, or not safe yet</li><li><i class="k"></i>safe on disk, or done</li><li><i class="m"></i>in memory, or being read</li><li><i class="g"></i>gone or not used</li></ul>';
+function topic(t){
+ var ix=T.indexOf(t),pv=T[ix-1],nx=T[ix+1];
+ app.innerHTML='<div class="wrap page"><nav class="side" aria-label="Topics">'+CATS.map(function(c){return '<details'+(c===t.cat?' open':'')+'><summary>'+c+'</summary>'+T.filter(function(x){return x.cat===c}).map(function(x){return '<a href="#'+x.id+'"'+(x===t?' aria-current="page"':'')+'>'+esc(x.title)+'</a>'}).join('')+'</details>'}).join('')+'</nav><article>'+
+ '<p class="crumb"><a href="#topics">Topics</a> / '+t.cat+'</p><h1>'+esc(t.title)+'</h1><p class="sum">'+md(t.sum)+'</p>'+
+ '<div class="scene"><div class="stage"><div></div><div class="bar"><button class="btn play">Play</button><button class="btn alt prev">Back</button><button class="btn alt next">Next</button><span aria-live="polite"></span></div>'+LEG+'</div><ol class="steps">'+t.scene.steps.map(function(s,i){return '<li><button aria-label="Go to step '+(i+1)+'">'+(i+1)+'</button><div>'+md(s.t)+'</div></li>'}).join('')+'</ol></div>'+
+ '<div class="body"><div>'+tier('In plain words',t.plain)+(t.versus?tier('Compared with the others',t.versus):'')+tier('For operators',t.ops)+tier('For developers: how it works inside',t.dev)+refs(t)+'</div><aside class="rail">'+
+ (t.par.length?'<section><h2>Options that shape this</h2>'+t.par.map(function(p){return '<a href="#'+slug(p)+'"><code>'+esc(p)+'</code></a>'}).join('')+'</section>':'')+
+ '<section><h2>Related topics</h2>'+t.rel.map(function(r){return '<a href="#'+r+'">'+esc(byId[r].title)+'</a>'}).join('')+'</section>'+(t.see.length?'<section><h2>In the database guides</h2>'+t.see.map(function(s){return '<a href="'+esc(s.u)+'">'+esc(s.t)+'</a>'}).join('')+'</section>':'')+'</aside></div>'+
+ '<nav class="pn" aria-label="Previous and next">'+(pv?'<a href="#'+pv.id+'">Previous: '+esc(pv.title)+'</a>':'<span></span>')+(nx?'<a href="#'+nx.id+'">Next: '+esc(nx.title)+'</a>':'')+'</nav></article></div>';
+ mountScene(t);
+ var cu=$('.side [aria-current]');if(cu)$('.side').scrollTop=Math.max(0,cu.offsetTop-200)}
+function home(){
+ var n=T.reduce(function(a,t){return a+t.refs.length},0);
+ app.innerHTML='<section class="hero"><div class="wrap"><div class="intro"><h1>Where your files go, and how they survive</h1><p class="lead">'+T.length+' illustrated topics on file systems in general, and on what sets ext4, XFS and Btrfs apart, with '+n.toLocaleString('en')+' quoted sources. New here? Begin with <a href="#big-picture">the big picture</a>.</p></div>'+
+ '<div class="sim" id="sim"><p class="see"><b id="vis"></b> <span id="inv"></span></p><div class="tri">'+FS.map(function(f,i){return '<section class="fs" id="fs'+i+'"><h2><a href="#'+f.id+'-idea">'+f.n+'</a></h2><p class="sub" id="st'+i+'"></p><div class="dk" id="dk'+i+'" role="img" aria-label="Disk with '+f.n+'"></div><p class="now2" id="nw'+i+'"></p></section>'}).join('')+'</div>'+
+ '<div class="ctl"><button class="btn" id="b1">Change a part</button><button class="btn" id="b2">Add a part</button><button class="btn" id="b3">Copy the file</button><button class="btn" id="b4">Cut the power</button><button class="btn alt" id="rs">Start again</button><button class="btn alt" id="pp">Pause</button></div>'+
+ '<ul class="legend"><li><i class="k"></i>parts of the file, numbered</li><li><i class="s"></i>shared with the copy</li><li><i class="d"></i>being written</li><li><i class="h"></i>half old, half new</li><li><i class="m"></i>notes: J journal, L log, T trees, S superblock</li><li><i class="i"></i>other files</li></ul>'+
+ '<p class="sub">A simplified model in its default mode. Each square stands for 64 KB, and the steps are slowed down a lot. Parts that belong only to the copy are marked with a b. Details: <a href="#one-block">one block changes</a>, <a href="#big-copy">a copy of a large file</a>, <a href="#crash">what a power cut can break</a>, <a href="#journaling">the journal</a>, <a href="#copy-on-write">copy on write</a>, <a href="#at-a-glance">all three at a glance</a>.</p></div></div></section>'+
+ '<div class="wrap" id="topics">'+CATS.map(function(c){return '<section class="sec"><h2>'+c+'</h2><ul>'+T.filter(function(x){return x.cat===c}).map(function(x){return '<li><a href="#'+x.id+'">'+esc(x.title)+'</a><span>'+esc(lead(x))+'</span></li>'}).join('')+'</ul></section>'}).join('')+'</div>';
+ sim()}
+/* ---------- live model: the same commands on three file systems ---------- */
+/* cow: 0 never, 1 only for shared parts, 2 always. clone: a copy can share parts. nt: where the notes lie at the start */
+var FS=[{id:'ext4',n:'ext4',cow:0,clone:0,nt:[0,1,2],m:'J',log:'journal'},{id:'xfs',n:'XFS',cow:1,clone:1,nt:[24,25,26],m:'L',log:'log'},{id:'btrfs',n:'Btrfs',cow:2,clone:1,nt:[2,3],m:'T',log:'trees'}];
+function sim(){
+ var N=48,LEN=10,MAX=15,S,act,t,cutT,run=!still,el=[],i,pos,turn;
+ /* what happens by itself. x: cut the power in this phase of the step */
+ var SHOW=[{k:'chg',b:3},{k:'chg',b:6},{k:'add'},{k:'chg',b:5,x:1},{k:'chg',b:5},{k:'cpy'},{k:'chg',b:2},{k:'chg',b:8},{k:'add',x:2},{k:'add'}];
+ FS.forEach(function(f,i){var p=$('#dk'+i);el.push([]);for(var j=0;j<N;j++){var e=document.createElement('i');p.appendChild(e);el[i].push(e)}});
+ function reset(){t=0;act=null;cutT=0;pos=0;turn=0;S=FS.map(function(f){var s={A:[],B:null,nt:f.nt.slice(),other:[17,18,19,20,21,33,34],half:{},w:{},cur:f.cow===2?22:15,say:'The file lies in one piece.'};for(var j=0;j<LEN;j++)s.A.push(5+j);if(f.cow===2)s.sb=0;return s})}
+ function used(s){var u={};s.A.concat(s.B||[],s.nt,s.other,s.sb==null?[]:[s.sb]).forEach(function(c){if(c>=0)u[c]=1});Object.keys(s.w).forEach(function(c){u[c]=1});return u}
+ /* the next free squares, from a wish or from the place of the last write */
+ function room(s,n,wish){var u=used(s),o=[],c=wish==null?s.cur:wish;for(var j=0;j<N&&o.length<n;j++){var x=(c+j)%N;if(!u[x]&&x>2)o.push(x)}if(o.length)s.cur=o[o.length-1]+1;return o}
+ function runs(a){var r=a.length?1:0;for(var j=1;j<a.length;j++)if(a[j]!==a[j-1]+1)r++;return r}
+ function begin(k,b){if(act||cutT)return false;
+  if(k==='add'&&S[0].A.length>=MAX)k='chg';if(k==='cpy'&&S[0].B)k='chg';
+  if(k==='chg'&&b==null){b=(turn*3+1)%S[0].A.length;turn++}
+  act={k:k,b:k==='add'?S[0].A.length:b,ph:0,to:[[],[],[]]};
+  S.forEach(function(s){s.say=k==='cpy'?'Asked to copy the file.':k==='add'?'Part '+(act.b+1)+' exists only in memory.':'Part '+(b+1)+' is changed in memory. The disk still has the old one.'});return true}
+ function shared(s){return s.B&&s.B.indexOf(s.A[act.b])>=0}
+ function inPlace(s,f){return act.k==='chg'&&(f.cow===0||f.cow===1&&!shared(s))}
+ function next(){act.ph++;
+  S.forEach(function(s,i){var f=FS[i],to=act.to[i];
+   if(act.ph===1){s.w={};
+    if(act.k==='chg'){if(inPlace(s,f)){to.push(s.A[act.b]);s.say='The new part goes over the old one.'}else{to.push(room(s,1)[0]);s.say=f.cow===1?'The copy shares this part, so the new one goes to a free place.':'The new part goes to a free place. The old one stays.'}}
+    else if(act.k==='add'){var l=s.A[s.A.length-1];to.push(room(s,1,f.cow===2?null:l+1)[0]);s.say=to[0]===l+1?'The new part goes right behind the last one.':'The new part goes to the next free place.'}
+    else if(f.clone)s.say='No data to copy. Both files will use the same parts.';
+    else{room(s,s.A.length,22).forEach(function(c){to.push(c)});s.say='It cannot share parts. All '+s.A.length+' are read and written again.'}
+    to.forEach(function(c){s.w[c]=1})}
+   else if(act.ph===2){var ip=inPlace(s,f);s.w={};if(ip)delete s.half[to[0]];s.hold=to.slice();
+    if(f.cow===2){s.nn=[];to.forEach(function(c){s.w[c]=1});for(var j=0;j<2;j++){var c=room(s,1)[0];s.nn.push(c);s.w[c]=1}s.w={};s.nn.forEach(function(c){s.w[c]=1});s.say='The trees that point to it are written anew, also in free places.'}
+    else{s.w[s.nt[pos%3]]=1;s.say='The '+f.log+' notes '+(act.k==='cpy'?(f.clone?'that two files use these parts.':'the new file and its places.'):act.k==='add'?'the new length and the place.':ip?'the new time. The place is the same as before.':'the new place.')}}
+   else{var old=act.k==='chg'?s.A[act.b]:-1;s.w={};s.hold=null;
+    if(act.k==='chg')s.A[act.b]=to[0];else if(act.k==='add')s.A.push(to[0]);else s.B=f.clone?s.A.slice():to.slice();
+    if(f.cow===2){s.nt=s.nn;s.nn=null;s.say='The superblock points to the new trees. '+(act.k==='chg'?(s.B&&s.B.indexOf(old)>=0?'The old part stays for the copy.':'The old part is free again.'):'The old trees are free again.')}
+    else s.say=act.k==='cpy'?(f.clone?'Done. The copy needs almost no room.':'Done. The copy needs as much room as the file.'):inPlace0(act,i)?'Done. The file lies where it was.':'Done. '+(f.cow===1&&act.k==='chg'?'The old part stays for the copy.':'The file is one part longer.')}
+  });
+  if(act.ph===1)act.ip=S.map(function(s,i){return inPlace(s,FS[i])});
+  if(act.ph===3){pos++;act=null}}
+ function inPlace0(a,i){return a.k==='chg'&&a.ip[i]}
+ function cut(){if(cutT)return;cutT=3;
+  S.forEach(function(s,i){var f=FS[i];
+   if(!act)s.say='Nothing was under way. Nothing is missing.';
+   else if(act.ph===0)s.say=act.k==='cpy'?'The copy had not begun.':'The change was only in memory. It is gone, and the file is as before.';
+   else if(act.ph===1){if(inPlace(s,f)){s.half[s.A[act.b]]=1;s.say='Part '+(act.b+1)+' is half old, half new. The '+f.log+' does not cover the content of files.'}else s.say=(act.to[i].length?'The new part'+(act.to[i].length>1?'s were':' was')+' not in use yet. ':'')+'The file is as before.'}
+   else s.say=act.k==='chg'&&inPlace(s,f)?'The new part is there. Only the note about the time is lost.':f.cow===2?'The superblock still points to the old trees. The file is as before.':'The note in the '+f.log+' was not complete, so it does not count. The file is as before.';
+   s.w={};s.hold=s.nn=null});
+  act=null}
+ function tick(){t++;
+  if(cutT){cutT--;paint();return}
+  if(act){var d=act.demo;if(d&&d.x===act.ph){cut();paint();return}next()}
+  else if(auto){if(pos0>=SHOW.length){pos0=0;reset()}else{var d=SHOW[pos0++];if(begin(d.k,d.b))act.demo=d}}
+  paint()}
+ var auto=true,pos0=0;
+ var NAME={chg:function(){return 'Change part '+(act.b+1)+'.'},add:function(){return 'Add a part at the end.'},cpy:function(){return 'Copy the file.'}},PH=['First in memory only.','Now the content is written.','Now the notes are written.'];
+ function paint(){
+  $('#vis').textContent=cutT?'The power is gone.':act?NAME[act.k]():'One file, three file systems.';
+  $('#inv').textContent=cutT?'What is left on the disk? Each file system says it below its squares.':act?PH[act.ph]:'All three get the same commands. Watch where the parts end up.';
+  S.forEach(function(s,i){var f=FS[i],L=[],c;for(c=0;c<N;c++)L.push(['','']);
+   s.other.forEach(function(c){L[c]=['o','']});s.nt.forEach(function(c){L[c]=['n',f.m]});if(s.sb!=null)L[s.sb]=['n','S'];
+   (s.B||[]).forEach(function(c,j){L[c]=['f','b'+(j+1)]});
+   s.A.forEach(function(c,j){L[c]=['f'+(s.B&&s.B.indexOf(c)>=0?' s':''),j+1]});
+   Object.keys(s.half).forEach(function(c){if(s.A.indexOf(+c)>=0)L[c][0]='h'});
+   (s.hold||[]).forEach(function(c,j){if(s.A.indexOf(c)<0)L[c]=['f',act&&act.k==='cpy'?'b'+(j+1):act.b+1]});
+   Object.keys(s.w).forEach(function(c){var q=act?act.to[i].indexOf(+c):-1;L[c]=['w',q<0?(L[c][1]||f.m):act.k==='cpy'?'b'+(q+1):act.b+1]});
+   L.forEach(function(x,c){el[i][c].className=x[0];el[i][c].textContent=x[1]});
+   var r=runs(s.A),sp={};s.A.concat(s.B||[]).forEach(function(c){sp[c]=1});
+   $('#st'+i).textContent='File in '+(r===1?'one piece':r+' pieces')+', '+Object.keys(sp).length+' squares in use'+(s.B?' with the copy':'');
+   $('#nw'+i).textContent=s.say;$('#fs'+i).classList.toggle('cut',!!cutT)})}
+ var pp=$('#pp');function go(){run=true;pp.textContent='Pause'}
+ reset();paint();
+ var iv=setInterval(function(){if(run&&!document.hidden)tick()},1500);
+ pp.textContent=run?'Pause':'Run';pp.onclick=function(){run=!run;if(run&&!act)auto=true;pp.textContent=run?'Pause':'Run';if(run)tick()};
+ /* a command by hand ends the show. A step that is under way is finished first */
+ function hand(k){auto=false;go();cutT=0;var g=0;while(act&&g++<5)next();begin(k);paint()}
+ $('#b1').onclick=function(){hand('chg')};$('#b2').onclick=function(){hand('add')};$('#b3').onclick=function(){hand('cpy')};
+ $('#b4').onclick=function(){auto=false;go();cut();paint()};
+ $('#rs').onclick=function(){go();auto=true;pos0=0;reset();paint()};
+ stop.push(function(){clearInterval(iv)})}
+/* ---------- settings ---------- */
+function loadP(){return PP||(PP=fetch('settings.json').then(function(r){if(!r.ok)throw 0;return r.json()}).then(function(d){P=d;return d}).catch(function(e){PP=null;throw e}))}
+function params(h){
+ app.innerHTML='<div class="wrap simple"><h1>Options</h1><p>What you can set: the mount options of ext4, XFS and Btrfs, the options and features that are chosen when a file system is created, and the sysctls of XFS. The list comes from the documentation of Linux 7.0, e2fsprogs 1.47.4, xfsprogs 7.0.1 and btrfs-progs 7.3. Where the source names a default inside the description, it stands there. Options that every file system understands, such as <code>noatime</code>, are described in the manual page of mount.</p><p id="pc">Loading…</p></div>';
+ loadP().then(function(){
+  if(!/^#(all-settings|setting-)/.test(location.hash))return;
+  var one=h!=='all-settings'&&P.filter(function(p){return slug(p.n)===h})[0],cats=[];P.forEach(function(p){if(cats.indexOf(p.c)<0)cats.push(p.c)});cats.sort();
+  $('#pc').outerHTML='<div class="filters"><input class="field" id="pf" type="search" aria-label="Filter options" placeholder="Filter by name or description" value="'+esc(one?one.n:'')+'"><select class="field" id="ps" aria-label="Category"><option value="">All categories</option>'+cats.map(function(c){return '<option>'+esc(c)+'</option>'}).join('')+'</select></div><p id="pn" aria-live="polite"></p><div id="pl"></div>';
+  var used={};T.forEach(function(t){t.par.forEach(function(p){(used[p]=used[p]||[]).push(t)})});
+  var lim=40;function show(){var q=$('#pf').value.trim().toLowerCase(),c=$('#ps').value,r=P.filter(function(p){return (!c||p.c===c)&&(!q||(p.n+' '+p.d).toLowerCase().indexOf(q)>=0)});
+   if(q)r.sort(function(a,b){return (b.n.toLowerCase()===q)-(a.n.toLowerCase()===q)||(b.n.toLowerCase().indexOf(q)>=0)-(a.n.toLowerCase().indexOf(q)>=0)});
+   $('#pn').textContent=r.length+' of '+P.length+' options'+(r.length>lim?', first '+lim+' shown':'')+'.';
+   $('#pl').innerHTML=(r.slice(0,lim).map(function(p){return '<div class="prm"><div><h2>'+esc(p.n)+'</h2><p>'+esc(p.d||'The source gives no description.')+'</p>'+(used[p.n]?'<p>See '+used[p.n].map(function(t){return '<a href="#'+t.id+'">'+esc(t.title)+'</a>'}).join(', ')+'</p>':'')+'</div><dl>'+(p.v?'<dt>'+(p.s==='sysctl'?'Range':p.s==='format'?'Notes':'Written as')+'</dt><dd>'+esc(p.v)+'</dd>':'')+(p.df?'<dt>Default</dt><dd>'+esc(p.df)+'</dd>':'')+'<dt>Set</dt><dd>'+{mount:'when mounting',format:'when creating the file system',sysctl:'while running'}[p.s]+'</dd><dt>Source</dt><dd><a target="_blank" rel="noopener" href="'+esc(p.p)+'">'+esc(p.f)+'</a> or <a target="_blank" rel="noopener" href="'+esc(p.u)+'">see the line on GitHub</a></dd></dl></div>'}).join('')||'<p>No option matches. Try a shorter word.</p>')+(r.length>lim?'<p><button class="btn alt" id="more">Show 100 more</button></p>':'');
+   var m=$('#more');if(m)m.onclick=function(){lim+=100;show()}}
+  $('#pf').oninput=$('#ps').onchange=function(){lim=40;show()};show()
+ }).catch(function(){var e=$('#pc');if(e)e.textContent='The list of options could not be loaded. Reload the page to try again.'})}
+/* ---------- sources ---------- */
+function sources(){
+ var m={};T.forEach(function(t){t.refs.forEach(function(r){var s=m[r.n]||(m[r.n]={n:r.n,u:(r.u||r.g).replace(/\?plain=1/,'').replace(/#(:~:text=|page=|L\d).*$/,''),c:0,t:[]});s.c++;if(s.t.indexOf(t)<0)s.t.push(t)})});
+ var g=[['Linux kernel docs','The documentation that comes with the Linux kernel, at tag v7.0.'],['Linux kernel source','The code of ext4, XFS, Btrfs and the layers above them, at tag v7.0.'],['XFS Algorithms & Data Structures','The description of the format of XFS on disk, written by its developers. Commit 7d07fb9, April 2025.'],['Btrfs docs','The official documentation of Btrfs, from btrfs-progs 7.3.'],['Linux man pages','The manual pages for system calls.'],['e2fsprogs man pages','The manual pages of the tools for ext4, version 1.47.4.'],['e2fsprogs source','The code and the default configuration of the same tools.'],['xfsprogs man pages','The manual pages of the tools for XFS, version 7.0.1.'],['xfsprogs source','The code of the same tools.']];
+ app.innerHTML='<div class="wrap simple"><h1>Sources</h1><p>Every paragraph, bullet, table row and diagram step in the topics carries at least one number. Select it to read the sentence behind it. A script matched each quote to its source. Formatting marks were removed from the quotes, and long ones were shortened.</p><p>Comparisons and example values in the drawings are made up to explain the idea.</p>'+g.map(function(x){var l=Object.keys(m).filter(function(k){return k.indexOf(x[0]+':')===0}).map(function(k){return m[k]}).sort(function(a,b){return b.c-a.c});return l.length?'<h2>'+x[0]+'</h2><p>'+x[1]+'</p><ul class="srcs">'+l.map(function(s){return '<li><div><a href="'+esc(s.u)+'" target="_blank" rel="noopener">'+esc(s.n.slice(x[0].length+2))+'</a></div><span>'+s.c+(s.c===1?' quote':' quotes')+'</span><div>'+s.t.map(function(t){return '<a href="#'+t.id+'">'+esc(t.title)+'</a>'}).join(', ')+'</div></li>'}).join('')+'</ul>':''}).join('')+'</div>'}
+/* ---------- popover, search, routing ---------- */
+var pop=null,popB=null;
+function shut(){if(pop){pop.remove();pop=null;popB.setAttribute('aria-expanded','false');popB=null}}
+document.addEventListener('click',function(e){
+ var b=e.target.closest('.cite');if(b){var same=popB===b;shut();if(same)return;var t=byId[location.hash.slice(1)];if(!t)return;var r=t.refs[+b.dataset.n-1];
+  pop=document.createElement('div');pop.id='pop';pop.setAttribute('role','dialog');pop.setAttribute('aria-label','Source '+b.dataset.n);pop.innerHTML='<button class="x" aria-label="Close">Close</button><q>'+esc(r.q)+'</q><p>'+from(r)+'</p>';document.body.appendChild(pop);
+  var g=b.getBoundingClientRect(),w=pop.offsetWidth,h=pop.offsetHeight,x=Math.max(16,Math.min(document.documentElement.clientWidth-w-16,g.left-30)),y=g.bottom+8;if(y+h>innerHeight&&g.top-h-8>0)y=g.top-h-8;pop.style.left=x+scrollX+'px';pop.style.top=y+scrollY+'px';b.setAttribute('aria-expanded','true');popB=b;$('.x',pop).focus({preventScroll:true});return}
+ if(pop&&(!pop.contains(e.target)||e.target.closest('.x'))){var o=popB;shut();if(e.target.closest('.x'))o.focus({preventScroll:true})}});
+document.addEventListener('keydown',function(e){if(e.key==='Escape'&&pop){var b=popB;shut();b.focus()}
+ if(e.key==='/'&&!/INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName)){e.preventDefault();openS()}});
+var dlg=$('#dlg');function openS(){dlg.showModal();$('#q').value='';hits();$('#q').focus();loadP().then(hits).catch(function(){})}
+/* read-ahead is also found as readahead */
+function unh(x){return x+' '+(x.match(/[a-z]+-[a-z-]+/g)||[]).join(' ').replace(/-/g,'')}
+function hits(){var q=$('#q').value.trim().toLowerCase(),o=[];
+ if(!q){o=T.slice(0,6).map(function(t){return [t.id,t.title,lead(t)]})}
+ else{var sc=T.map(function(t){t._x=t._x||unh(plain([t.sum].concat(t.plain,t.versus||[],t.ops,t.dev).map(function(x){return typeof x==='string'?x:(x.p||x.b||x.r||x.c||'')}).join(' ')).toLowerCase());var ti=t.title.toLowerCase(),w=q.split(/\s+/),s=0;if(ti.indexOf(q)>=0)s+=50;if(ti.indexOf(q)===0)s+=20;if(lead(t).toLowerCase().indexOf(q)>=0)s+=10;if(w.every(function(x){return (ti+' '+t._x).indexOf(x)>=0}))s+=1+Math.min(9,t._x.split(w[0]).length-1);return [s,t]}).filter(function(x){return x[0]}).sort(function(a,b){return b[0]-a[0]});
+  o=sc.slice(0,8).map(function(x){return [x[1].id,x[1].title,lead(x[1])]});
+  if(P)P.filter(function(p){return p.n.toLowerCase().indexOf(q)>=0}).slice(0,8).forEach(function(p){o.push([slug(p.n),p.n,p.d.slice(0,140)])})}
+ $('#hits').innerHTML=o.map(function(x){return '<li><a href="#'+esc(x[0])+'"><b>'+esc(x[1])+'</b><span>'+esc(x[2])+'</span></a></li>'}).join('')||'<li>Nothing found. Try another word.</li>'}
+$('#find').onclick=openS;$('#dx').onclick=function(){dlg.close()};$('#q').oninput=hits;
+$('#q').onkeydown=function(e){if(e.key==='Enter'){var a=$('#hits a');if(a){a.click()}}};
+$('#hits').onclick=function(e){if(e.target.closest('a'))dlg.close()};
+$('#look').value=getLook();$('#look').onchange=function(){setLook(this.value)};
+var first=true;
+function route(){
+ shut();stop.forEach(function(f){f()});stop=[];
+ var h=decodeURIComponent(location.hash.slice(1)),b='File systems atlas';
+ if(byId[h]){topic(byId[h]);document.title=byId[h].title+' · '+b}
+ else if(h==='all-settings'||h.indexOf('setting-')===0){params(h);document.title='Options · '+b}
+ else if(h==='sources'){sources();document.title='Sources · '+b}
+ else{home();document.title=b}
+ if(h==='topics'){var e=$('#topics');e.scrollIntoView()}else scrollTo(0,0);
+ if(!first)app.focus({preventScroll:true});first=false}
+app.innerHTML='<div class="wrap simple"><p>Loading the topics…</p></div>';
+fetch('topics.json').then(function(r){if(!r.ok)throw 0;return r.json()}).then(function(d){T=d;d.forEach(function(t){byId[t.id]=t;if(CATS.indexOf(t.cat)<0)CATS.push(t.cat)});window.addEventListener('hashchange',route);route()}).catch(function(){app.innerHTML='<div class="wrap simple"><h1>The topics could not be loaded</h1><p>Reload the page to try again.</p></div>'});
+})();
+</script>
+</body>
+</html>
